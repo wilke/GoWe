@@ -238,3 +238,20 @@ For GoWe's BV-BRC executor, the glob pattern is not evaluated by a filesystem --
 - **Required for output resolution** -- without them, GoWe cannot locate job outputs
 
 The CWL tool generator should always include these as inputs, and the GoWe executor should always pass them to `start_app`.
+
+### Directory outputs (folder per output)
+
+Some apps write one subfolder per output in the result folder (e.g. ModularService's `ModularStep`:
+`.{output_file}/<output>[/<sample>]/...`). A CWL output declared as `Directory` (or `Directory?` /
+`["null", "Directory"]`) with a plain-name glob resolves to that subfolder:
+
+```yaml
+outputs:
+  alignment:
+    type: Directory?
+    outputBinding: {glob: alignment}     # -> ws://{output_path}/.{output_file}/alignment
+```
+
+The executor lists the result folder once and sets the output only if a folder of that name exists (otherwise it
+stays unresolved, i.e. null for an optional output). This applies whether or not `query_tasks` returned
+`output_files` (`resolveDirectoryOutputs` in `internal/executor/bvbrc.go`).

@@ -303,6 +303,9 @@ func (e *BVBRCExecutor) Status(ctx context.Context, task *model.Task) (model.Tas
 	if state == model.TaskStateSuccess {
 		if len(jobInfo.OutputFiles) > 0 {
 			outputs := e.buildOutputs(task, jobInfo.OutputFiles, jobInfo.Parameters.OutputPath, jobInfo.Parameters.OutputFile)
+			if err := e.resolveDirectoryOutputs(ctx, task, outputs, jobInfo.Parameters.OutputPath, jobInfo.Parameters.OutputFile); err != nil {
+				return state, fmt.Errorf("task %s: resolve Directory outputs: %w", task.ID, err)
+			}
 			if len(outputs) > 0 {
 				task.Outputs = outputs
 			}
@@ -318,6 +321,11 @@ func (e *BVBRCExecutor) Status(ctx context.Context, task *model.Task) (model.Tas
 				// reaching a terminal state — that mirrors the existing
 				// Status() error-handling convention, not a new one.
 				return state, fmt.Errorf("task %s: resolve outputs from glob patterns: %w", task.ID, globErr)
+			}
+			if outputs != nil {
+				if err := e.resolveDirectoryOutputs(ctx, task, outputs, jobInfo.Parameters.OutputPath, jobInfo.Parameters.OutputFile); err != nil {
+					return state, fmt.Errorf("task %s: resolve Directory outputs: %w", task.ID, err)
+				}
 			}
 			if len(outputs) > 0 {
 				task.Outputs = outputs
@@ -415,6 +423,9 @@ func (e *BVBRCExecutor) buildOutputsFromGlobs(ctx context.Context, task *model.T
 			wildcards = append(wildcards, wildcardOutput{id: id, pattern: pattern, def: def})
 			return
 		}
+		if outputTypeIsDirectory(def) {
+			return // resolved against the folder listing by resolveDirectoryOutputs
+		}
 		outputs[id] = map[string]any{
 			"class":    "File",
 			"location": "ws://" + resultFolder + "/" + pattern,
@@ -487,6 +498,84 @@ func (e *BVBRCExecutor) buildOutputsFromGlobs(ctx context.Context, task *model.T
 	}
 
 	return outputs, nil
+}
+
+// resolveDirectoryOutputs resolves outputs declared as Directory (or
+// Directory?) with a concrete glob to the subfolder of that name in the job's
+// result folder: ws://<output_path>/.<output_file>/<glob>. Apps that write one
+// folder per output (e.g. ModularStep: <result>/<port>[/<sample>]/...) need
+// this; matching files by basename (buildOutputs) or building File objects
+// from globs (buildOutputsFromGlobs) can't express a folder output.
+//
+// Only folders that exist in the listing are set, so an output the app did
+// not produce stays unresolved (null for an optional output). An empty
+// listing (the result folder not indexed yet) is skipped with a WARN, like
+// wildcard globs. It replaces anything buildOutputs matched to the same id.
+func (e *BVBRCExecutor) resolveDirectoryOutputs(ctx context.Context, task *model.Task, outputs map[string]any, outputPath, outputFile string) error {
+	if task.Tool == nil || outputs == nil || outputPath == "" || outputFile == "" {
+		return nil
+	}
+	want := map[string]string{} // folder name -> output id
+	iterateOutputGlobs(task.Tool, func(id, glob string, def map[string]any) {
+		if id == "result_folder" || id == "result" || glob == "." || !outputTypeIsDirectory(def) {
+			return
+		}
+		name := strings.ReplaceAll(glob, "$(inputs.output_file)", outputFile)
+		if name == "" || strings.ContainsAny(name, "*?[/\\") || strings.Contains(name, "$(") {
+			return // only plain folder names directly in the result folder
+		}
+		want[name] = id
+	})
+	if len(want) == 0 {
+		return nil
+	}
+	resultFolder := outputPath + "/." + outputFile
+	listing, err := e.listResultFolder(ctx, task, resultFolder)
+	if err != nil {
+		return fmt.Errorf("list result folder %s for Directory outputs: %w", resultFolder, err)
+	}
+	if len(listing) == 0 {
+		e.logger.Warn("empty workspace listing while resolving Directory outputs; leaving them unresolved",
+			"task_id", task.ID, "result_folder", resultFolder, "directory_outputs", len(want))
+		return nil
+	}
+	for _, obj := range listing {
+		if obj.Type != bvbrcpkg.WorkspaceTypeFolder {
+			continue
+		}
+		id, ok := want[obj.Name]
+		if !ok {
+			continue
+		}
+		outputs[id] = map[string]any{
+			"class":    "Directory",
+			"location": "ws://" + resultFolder + "/" + obj.Name,
+			"basename": obj.Name,
+		}
+	}
+	return nil
+}
+
+// outputTypeIsDirectory reports whether a CWL output's type is Directory, optionally nullable
+// ("Directory", "Directory?", or ["null", "Directory"]).
+func outputTypeIsDirectory(def map[string]any) bool {
+	switch t := def["type"].(type) {
+	case string:
+		return t == "Directory" || t == "Directory?"
+	case []any:
+		dir := false
+		for _, x := range t {
+			switch x {
+			case "Directory":
+				dir = true
+			case "null":
+			default:
+				return false
+			}
+		}
+		return dir
+	}
+	return false
 }
 
 // listResultFolder lists a BV-BRC result folder via Workspace.ls, using the
