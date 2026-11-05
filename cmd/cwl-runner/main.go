@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/me/gowe/internal/hostres"
 	"github.com/me/gowe/internal/toolexec"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/me/gowe/internal/cwlrunner"
 	"github.com/me/gowe/internal/validate"
+	"github.com/me/gowe/pkg/model"
 	"github.com/spf13/cobra"
 )
 
@@ -311,6 +313,13 @@ func validateCmd() *cobra.Command {
 
 			ctx := context.Background()
 			if err := runner.Validate(ctx, cwlPath); err != nil {
+				// Print the field errors; the error itself only says "CWL validation failed".
+				var apiErr *model.APIError
+				if errors.As(err, &apiErr) {
+					for _, d := range apiErr.Details {
+						fmt.Fprintf(os.Stderr, "  %s: %s\n", d.Field, d.Message)
+					}
+				}
 				return err
 			}
 			fmt.Println("Document is valid")

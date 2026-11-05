@@ -462,7 +462,9 @@ func (p *Parser) parseBareWorkflow(raw map[string]any, version string, defs *sch
 				if exprTools == nil {
 					exprTools = make(map[string]*cwl.ExpressionTool)
 				}
-				exprTools[exprTool.ID] = exprTool
+				// Keyed by the file-name ID the step's run reference resolves to (validateToolRefs, execution),
+				// even when the document declares its own id.
+				exprTools[toolID] = exprTool
 				p.logger.Debug("loaded external expression tool", "path", step.Run, "id", exprTool.ID)
 
 			case "Workflow":
@@ -489,8 +491,11 @@ func (p *Parser) parseBareWorkflow(raw map[string]any, version string, defs *sch
 				if tool.ID == "" {
 					tool.ID = toolID
 				}
-				tools[tool.ID] = tool
-				p.logger.Debug("loaded external tool", "path", step.Run, "id", tool.ID)
+				// Keyed by the file-name ID the step's run reference resolves to, even when the tool declares
+				// its own id (that id used to become the key, so `run: tools/x.cwl` with `id: y` failed
+				// validation with "run reference not found in $graph").
+				tools[toolID] = tool
+				p.logger.Debug("loaded external tool", "path", step.Run, "id", tool.ID, "key", toolID)
 			}
 		}
 	}
