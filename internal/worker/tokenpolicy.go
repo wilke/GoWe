@@ -117,6 +117,11 @@ type digestCache struct {
 	mu   sync.Mutex
 	m    map[string]string
 	hash func(string) (string, error) // defaults to hashFileSHA256
+
+	// persist, when set (--image-digest-file), is consulted on a memory miss
+	// and updated after hashing, so other worker processes skip the hash.
+	persist *DigestFile
+	logger  *slog.Logger
 }
 
 func (c *digestCache) digest(path string) (string, error) {
@@ -138,6 +143,34 @@ func (c *digestCache) digest(path string) (string, error) {
 	if hit {
 		return d, nil
 	}
+	var pkey string
+	var pok bool
+	if c.persist != nil {
+		if pkey, pok = digestFileKey(path); pok {
+			d, hit, err := c.persist.Lookup(path)
+			switch {
+			case err != nil:
+				// An unusable file is never trusted: fall back to hashing.
+				if c.logger != nil {
+					c.logger.Warn("image digest file unusable; hashing the image", "error", err)
+				}
+			case hit:
+				c.mu.Lock()
+				if c.m == nil {
+					c.m = make(map[string]string)
+				}
+				c.m[key] = d
+				c.mu.Unlock()
+				if c.logger != nil {
+					c.logger.Info("image digest from digest file", "image", path, "file", c.persist.Path())
+				}
+				return d, nil
+			}
+		}
+	}
+	if c.logger != nil {
+		c.logger.Info("hashing image for the token check", "image", path)
+	}
 	d, err := hash(path)
 	if err != nil {
 		return "", err
@@ -153,7 +186,28 @@ func (c *digestCache) digest(path string) (string, error) {
 	}
 	c.m[key] = d
 	c.mu.Unlock()
+	if c.persist != nil && pok {
+		if k2, ok := digestFileKey(path); ok && k2 == pkey {
+			if err := c.persist.Record(pkey, path, d); err != nil && c.logger != nil {
+				c.logger.Warn("could not record image digest", "error", err)
+			}
+		}
+	}
 	return d, nil
+}
+
+// RecordImageDigest returns the sha256 of the image at path (symlinks
+// resolved), taken from df when its identity matches a recorded entry and
+// hashed (then recorded) otherwise. It backs `gowe-worker
+// --record-image-digest`, which seeds the file ahead of the first worker.
+func RecordImageDigest(df *DigestFile, path string, logger *slog.Logger) (realPath, digest string, err error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", "", err
+	}
+	c := &digestCache{persist: df, logger: logger}
+	d, err := c.digest(real)
+	return real, d, err
 }
 
 // verifyImageForToken checks that the image a token-bearing task is about to

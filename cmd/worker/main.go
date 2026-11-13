@@ -73,6 +73,9 @@ func main() {
 	flag.StringVar(&cfg.ImageDir, "image-dir", "", "Base directory for resolving relative .sif image paths in DockerRequirement")
 
 	// Pre-staged reference data.
+	var imageDigestFile, recordImageDigest string
+	flag.StringVar(&imageDigestFile, "image-digest-file", "", "Persistent sha256 cache for image files, shared by worker processes: an image whose identity (path, inode, size, mtime, ctime) matches an entry is not hashed again for the token check. Regular file owned by the worker uid, mode 0600, outside every path bound into tools; created on first write")
+	flag.StringVar(&recordImageDigest, "record-image-digest", "", "Hash this image (unless --image-digest-file already has it), record it in --image-digest-file, print 'sha256 <digest> <real path>' and exit; seeds the cache ahead of the first worker")
 	var preStageDir string
 	var extraBindPaths []string
 	var datasetAliases map[string]string
@@ -167,6 +170,25 @@ func main() {
 
 	logger := logging.NewLogger(logging.ParseLevel(*logLevel), *logFormat)
 
+	if recordImageDigest != "" {
+		if imageDigestFile == "" {
+			fmt.Fprintln(os.Stderr, "--record-image-digest needs --image-digest-file")
+			os.Exit(2)
+		}
+		df, err := worker.OpenDigestFile(imageDigestFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		real, digest, err := worker.RecordImageDigest(df, recordImageDigest, logger)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "record image digest: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("sha256 %s %s\n", digest, real)
+		os.Exit(0)
+	}
+
 	// Resolve the worker key (file or env only; argv is refused).
 	workerKeyOnArgv := false
 	flag.Visit(func(f *flag.Flag) {
@@ -226,8 +248,11 @@ func main() {
 	cfg.ExtraBinds = extraBindPaths
 	cfg.Datasets = datasetAliases
 
-	// The key file must not be readable by tools: they run as the worker uid.
-	if workerKeyFile != "" {
+	// The key file and the digest file must not be reachable by tools: they run
+	// as the worker uid (a tool that could edit the digest file could vouch for
+	// a swapped image).
+	cfg.ImageDigestFile = imageDigestFile
+	if workerKeyFile != "" || imageDigestFile != "" {
 		workDir := cfg.WorkDir
 		if workDir == "" {
 			workDir = filepath.Join(os.TempDir(), "gowe-worker")
@@ -237,9 +262,17 @@ func main() {
 		for _, p := range cfg.Datasets {
 			bound = append(bound, p)
 		}
-		if err := checkKeyFileNotBound(workerKeyFile, bound); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
+		if workerKeyFile != "" {
+			if err := checkKeyFileNotBound(workerKeyFile, bound); err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				os.Exit(1)
+			}
+		}
+		if imageDigestFile != "" {
+			if err := checkKeyFileNotBound(imageDigestFile, bound); err != nil {
+				fmt.Fprintf(os.Stderr, "%s\n", strings.Replace(err.Error(), "worker key file", "image digest file", 1))
+				os.Exit(1)
+			}
 		}
 	}
 

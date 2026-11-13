@@ -71,6 +71,9 @@ type Config struct {
 	GPU       GPUWorkerConfig      // GPU configuration
 	Resources ResourceWorkerConfig // Resource limits
 	ImageDir  string               // Base directory for resolving relative .sif image paths
+	// ImageDigestFile is a persistent sha256 cache for image files (see
+	// DigestFile); empty keeps the in-memory, per-process cache only.
+	ImageDigestFile string
 
 	// DockerHostPathMap maps container paths to Docker host paths.
 	// Needed for Docker-in-Docker scenarios where the worker container
@@ -335,7 +338,16 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		logger.Info("registered datasets", "datasets", datasets)
 	}
 
+	var digestFile *DigestFile
+	if cfg.ImageDigestFile != "" {
+		if digestFile, err = OpenDigestFile(cfg.ImageDigestFile); err != nil {
+			return nil, err
+		}
+		logger.Info("image digest file", "path", digestFile.Path())
+	}
+
 	return &Worker{
+		imageDigests:      digestCache{persist: digestFile, logger: logger},
 		client:            client,
 		runtime:           rt,
 		containerRuntime:  model.PreferredContainerRuntime(model.ContainerRuntime(cfg.Runtime)),
