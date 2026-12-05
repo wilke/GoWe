@@ -455,6 +455,7 @@ func (s *Server) routes() {
 			r.Route("/{id}", func(r chi.Router) {
 				r.Put("/heartbeat", s.handleWorkerHeartbeat)
 				r.Get("/work", s.handleWorkerCheckout)
+				r.Get("/services", s.handleWorkerServices)
 				r.Delete("/", s.handleDeregisterWorker)
 				r.Route("/tasks/{tid}", func(r chi.Router) {
 					r.Put("/status", s.handleWorkerTaskStatus)

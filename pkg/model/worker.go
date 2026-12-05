@@ -72,6 +72,12 @@ type Worker struct {
 	// (gowe:Service). CheckoutTask offers it service tasks only, and service
 	// tasks only to such workers.
 	ServiceMode bool `json:"service_mode,omitempty"`
+	// Incarnation is the value the server issued to the process that last
+	// registered this service-mode row with "resumable": true (empty: none,
+	// every row of a worker that does not send the field). While it is set,
+	// every /workers/{id}/* request must carry it in the X-Worker-Incarnation
+	// header. Never serialized: only the registration answer returns it.
+	Incarnation string `json:"-"`
 }
 
 // WorkerRemovalSilence is how long a worker must have sent no heartbeat
@@ -214,6 +220,22 @@ type HeartbeatRequest struct {
 // have (a longer list is ignored as a whole, with a WARN; the rest of the
 // heartbeat is processed).
 const MaxHeartbeatServices = 64
+
+// AssignedService is one entry of the answer of GET
+// /api/v1/workers/{id}/services: a RUNNING service task the server holds the
+// worker responsible for. Task is the task as checkout hands it out, without
+// any credential or secret (RuntimeHints.ScrubSecrets, HTTP headers
+// dropped): a service the worker takes up again after a restart is never
+// given a staging token again.
+type AssignedService struct {
+	Task *Task `json:"task"`
+	// StopRequested is true when the task has a stop request
+	// (Task.ServiceStopRequestedAt): the worker should stop it.
+	StopRequested bool `json:"stop_requested"`
+	// SubmissionLive is false when the task's submission row is missing or
+	// in a terminal state (COMPLETED, FAILED, CANCELLED).
+	SubmissionLive bool `json:"submission_live"`
+}
 
 // HeartbeatResponse is the server's reply to a heartbeat. CancelTasks lists task
 // IDs the worker is running whose submission has been cancelled — the worker

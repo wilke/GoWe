@@ -2776,7 +2776,7 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -2786,14 +2786,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
-		w.PeerAddr, serviceMode,
+		w.PeerAddr, serviceMode, nullableText(w.Incarnation),
 	)
 	return err
 }
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -2818,13 +2818,16 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var maxCPUs, maxMem sql.NullInt64
 	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
-	var gpusJSON, usageJSON, usageAt *string
+	var gpusJSON, usageJSON, usageAt, incarnation *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
-		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode); err != nil {
+		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation); err != nil {
 		return nil, err
+	}
+	if incarnation != nil {
+		w.Incarnation = *incarnation
 	}
 	w.State = model.WorkerState(state)
 	w.Runtime = model.ContainerRuntime(runtime)
@@ -2907,6 +2910,14 @@ func nullableInt[T int | int64](p *T) any {
 		return nil
 	}
 	return int64(*p)
+}
+
+// nullableText maps an empty string to SQL NULL.
+func nullableText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // nullableBool maps a nil flag to SQL NULL and true/false to 1/0.
@@ -3051,10 +3062,7 @@ func (s *SQLStore) TouchWorker(ctx context.Context, id string, state model.Worke
 	if n == 0 {
 		return fmt.Errorf("worker %s not found", id)
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE tasks SET service_lost_at = NULL
-		 WHERE state = 'RUNNING' AND executor_type = 'worker' AND is_service = 1
-		   AND external_id = ? AND service_lost_at IS NOT NULL`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, clearLostServicesSQL, id); err != nil {
 		return fmt.Errorf("touch worker: clear lost services: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -3062,6 +3070,13 @@ func (s *SQLStore) TouchWorker(ctx context.Context, id string, state model.Worke
 	}
 	return nil
 }
+
+// clearLostServicesSQL clears service_lost_at of the RUNNING service tasks
+// of a worker that has been seen again (TouchWorker, ResumeServiceWorker).
+// Args: workerID.
+const clearLostServicesSQL = `UPDATE tasks SET service_lost_at = NULL
+	 WHERE state = 'RUNNING' AND executor_type = 'worker' AND is_service = 1
+	   AND external_id = ? AND service_lost_at IS NOT NULL`
 
 // DeleteWorker removes the worker row and, in the same transaction, requeues
 // the worker's RUNNING worker-executor tasks (same reset as RequeueWorkerTasks)

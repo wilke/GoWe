@@ -275,6 +275,22 @@ type Store interface {
 	// for them. A stored ready_at is never cleared or changed; without one the
 	// report's is taken, or now when the reported state is ready.
 	UpdateServiceStatuses(ctx context.Context, workerID string, reports []model.ServiceReport, now time.Time) (ignored []string, err error)
+	// ResumeServiceWorker updates the worker row w.ID in place with w's
+	// registration values (incarnation included), in one transaction and
+	// only while that row is a service-mode row with w's name, group and
+	// non-empty host_id whose key_id is expectedKeyID (checked in the UPDATE
+	// itself; else ResumeOutcomeNoMatch) and, when it holds a RUNNING service
+	// charged GPUs, w's GPU inventory contains every GPU UUID of the stored
+	// one (else ResumeOutcomeRefusedGPUs); it then clears service_lost_at
+	// (not service_missing_at) of the row's RUNNING service tasks (no other
+	// task change) and counts them. Nothing changes unless the outcome is
+	// ResumeOutcomeResumed.
+	ResumeServiceWorker(ctx context.Context, w *model.Worker, expectedKeyID string) (*ServiceWorkerResume, error)
+	// RunningServicesForWorker returns at most limit RUNNING service tasks
+	// of workerID (by external_id), oldest start first, with their secrets
+	// scrubbed, whether each has a stop request, and whether its submission
+	// row exists and is not terminal.
+	RunningServicesForWorker(ctx context.Context, workerID string, limit int) ([]model.AssignedService, error)
 
 	// Worker key operations (per-worker authentication, hashed at rest)
 	CreateWorkerKey(ctx context.Context, k *model.WorkerKey) error

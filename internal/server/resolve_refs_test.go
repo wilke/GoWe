@@ -201,6 +201,12 @@ func (m *mockStore) CancelledTasksForWorker(context.Context, string, []string) (
 func (m *mockStore) UpdateServiceStatuses(context.Context, string, []model.ServiceReport, time.Time) ([]string, error) {
 	return nil, nil
 }
+func (m *mockStore) ResumeServiceWorker(context.Context, *model.Worker, string) (*store.ServiceWorkerResume, error) {
+	return nil, nil
+}
+func (m *mockStore) RunningServicesForWorker(context.Context, string, int) ([]model.AssignedService, error) {
+	return nil, nil
+}
 
 func (m *mockStore) CreateWorkerKey(context.Context, *model.WorkerKey) error { return nil }
 func (m *mockStore) GetWorkerKeyByID(context.Context, string) (*model.WorkerKey, error) {
