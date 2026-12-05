@@ -645,6 +645,14 @@ var alterStatements = []struct {
 		column:   "service_mode",
 		alterSQL: "ALTER TABLE workers ADD COLUMN service_mode INTEGER NOT NULL DEFAULT 0",
 	},
+	// incarnation: the value issued to the process that last registered a
+	// service-mode row with "resumable": true; the worker routes require it
+	// in X-Worker-Incarnation while it is set (NULL = none).
+	{
+		table:    "workers",
+		column:   "incarnation",
+		alterSQL: "ALTER TABLE workers ADD COLUMN incarnation TEXT",
+	},
 }
 
 // migrate executes all schema DDL statements, alter migrations, and post-migration indexes.

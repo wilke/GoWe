@@ -1031,6 +1031,24 @@ Response (201):
 
 The server records the worker's [peer address](#worker-peer-address) at registration; it is not part of this answer.
 
+A service-mode registration with `"resumable": true` is issued an incarnation: the answer carries `"incarnation"`, the
+row stores it, and from then on every `/api/v1/workers/{id}/...` request for that row must send it in the
+`X-Worker-Incarnation` header, else 409 (`this worker row was taken up by a newer registration`); a row registered
+without `resumable` (every released worker) needs no header.
+
+A service-mode worker restarted while its services kept running may send `"worker_id": "wrk_..."` (its previous id),
+with `"resumable": true`, to take its row up again. The row is resumed only when the registration has
+`service_mode: true` and `resumable: true` with a key that names the group, `worker_id` has the form of a worker id,
+the stored row exists, is in service mode and has the same `name`, `group` and non-empty `host_id`, and the row is
+bound to the calling key, to no key, or to a key that can no longer authenticate (deleted, disabled, expired, or no longer naming the group): another
+key of the group never takes over a row whose key still works. While the row holds a RUNNING service charged GPUs, the
+registration's GPU inventory must also contain every GPU UUID of the stored one (it may hold more). The row is then
+updated in place with the registration's values and a new incarnation (the previous one gets 409 from then on); its
+RUNNING services stay RUNNING with their charges and their `service_lost_at` is cleared (`service_missing_at` stays
+until a heartbeat lists the service). The answer is the usual one plus `"resumed": true`. Otherwise the worker is
+registered as a new row exactly as without the field (the old row is left alone, the server logs one WARN with the
+reason, and the answer carries the new id and no `resumed`).
+
 #### `GET /api/v1/workers`
 
 List all registered workers with state, group, runtime, GPU, and dataset info, plus the latest heartbeat usage
@@ -1108,6 +1126,24 @@ curl http://localhost:8080/api/v1/workers/wrk_abc123/work \
 Response (200): Full task object with CWL tool, inputs, runtime hints.
 
 Response (204): No content — no work available.
+
+#### `GET /api/v1/workers/{id}/services`
+
+The services the server holds a service-mode worker responsible for: its RUNNING service tasks (at most 64, oldest
+first). Authorized like the heartbeat (the key bound to the worker, and its incarnation header if the row has one); a
+key that may no longer join the worker's group gets 403, as on `/work`, and so does a worker row that is not in service
+mode.
+
+```json
+[
+  {"task": { ... }, "stop_requested": false, "submission_live": true}
+]
+```
+
+`task` is the task as `/work` hands it out, but without any credential or secret (a resumed service is never given a
+staging token again). `stop_requested` is true when the task has a stop request; `submission_live` is false when its
+submission row is missing or terminal. In both cases the worker should stop the service (the heartbeat's
+`cancel_tasks` lists it too).
 
 #### `PUT /api/v1/workers/{id}/tasks/{tid}/status`
 

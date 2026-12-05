@@ -64,6 +64,19 @@ type WorkerKeyEntry struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
+// IsActive reports whether the static key may authenticate at time now: it
+// must not be disabled and must not be past its expiry (if one is set). The
+// decision Authenticate and KeyIDAuthenticates make for a static key.
+func (e *WorkerKeyEntry) IsActive(now time.Time) bool {
+	if e.Disabled {
+		return false
+	}
+	if e.ExpiresAt != nil && !now.Before(*e.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
 // hashSentinelPrefix lets operators store a key by its hash in config instead of
 // the raw secret, e.g. {"sha256:<hex>": {"groups": [...]}}. Keys given as raw
 // secrets are hashed on load, so the raw value never needs to leave config.
@@ -266,12 +279,12 @@ func (a *WorkerKeyAuthenticator) Authenticate(ctx context.Context, raw string) *
 	// 1. Static config (file/env). Legacy keys, matched by hash.
 	if a.static != nil {
 		if entry := a.static.ValidateKey(raw); entry != nil {
-			if entry.Disabled {
-				a.logger.Warn("disabled worker key used", "key_id", entry.ID, "key_hash", hashKey(raw))
-				return nil
-			}
-			if entry.ExpiresAt != nil && !now.Before(*entry.ExpiresAt) {
-				a.logger.Warn("expired worker key used", "key_id", entry.ID, "key_hash", hashKey(raw))
+			if !entry.IsActive(now) {
+				if entry.Disabled {
+					a.logger.Warn("disabled worker key used", "key_id", entry.ID, "key_hash", hashKey(raw))
+				} else {
+					a.logger.Warn("expired worker key used", "key_id", entry.ID, "key_hash", hashKey(raw))
+				}
 				return nil
 			}
 			id := entry.ID
@@ -303,6 +316,49 @@ func (a *WorkerKeyAuthenticator) Authenticate(ctx context.Context, raw string) *
 	}
 
 	return nil
+}
+
+// KeyIDAuthenticates reports whether a worker key whose KeyID (as
+// Authenticate gives it: a static entry's ID, or hashKey of its secret when
+// the entry has none, or a DB key's id) is keyID can still authenticate now
+// and run services of group: a static entry or a DB key with that id exists,
+// is active (WorkerKeyEntry.IsActive, model.WorkerKey.IsActive:
+// Authenticate's decisions) and its group list explicitly names group (the
+// rule of WorkerAuthContext.NamesGroup, which a service-mode registration
+// needs). When both sources hold the id, either one counts. An id that
+// resolves to no key cannot authenticate (false). An error is a failed DB
+// lookup.
+func (a *WorkerKeyAuthenticator) KeyIDAuthenticates(ctx context.Context, keyID, group string) (bool, error) {
+	if a == nil || keyID == "" {
+		return false, nil
+	}
+	now := time.Now()
+	if a.static != nil {
+		if a.static.hashIndex == nil {
+			a.static.build()
+		}
+		for hash, entry := range a.static.hashIndex {
+			id := entry.ID
+			// hashKey(raw) is the first 16 hex digits of the key's sha256,
+			// the index key of a raw or sha256: entry.
+			if id == "" && len(hash) >= 16 {
+				id = hash[:16]
+			}
+			if id == keyID && entry.IsActive(now) && slices.Contains(entry.Groups, group) {
+				return true, nil
+			}
+		}
+	}
+	if a.store != nil {
+		wk, err := a.store.GetWorkerKeyByID(ctx, keyID)
+		if err != nil {
+			return false, fmt.Errorf("read worker key %s: %w", keyID, err)
+		}
+		if wk != nil && wk.IsActive(now) && slices.Contains(wk.Groups, group) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // workerAuthMiddleware validates the X-Worker-Key header for worker endpoints.

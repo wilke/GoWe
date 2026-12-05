@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +62,15 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// The worker runs services (gowe:Service) and takes only those;
 		// optional (the Go worker does not send it yet).
 		ServiceMode bool `json:"service_mode"`
+		// The id of the service-mode worker row to resume (a worker
+		// restarted while its services kept running); optional, absent or
+		// empty registers a new row. See checkServiceWorkerResume.
+		WorkerID string `json:"worker_id"`
+		// A service-mode worker that sends "resumable": true is issued an
+		// incarnation (answer field "incarnation") that its requests must
+		// carry in X-Worker-Incarnation; a resume requires it. Optional:
+		// released workers never send it and get none.
+		Resumable bool `json:"resumable"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -97,14 +107,14 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	// caller the anonymous context: 403), and only a key whose group list
 	// explicitly names the worker's group may register one (a key with an
 	// empty group list joins any group, but may not run services).
-	if req.ServiceMode && (workerAuth == nil || workerAuth.Anonymous) {
-		respondError(w, reqID, http.StatusForbidden, &model.APIError{
-			Code:    model.ErrForbidden,
-			Message: ServiceModeNeedsWorkerAuth,
-		})
-		return
-	}
-	if req.ServiceMode && !workerAuth.NamesGroup(group) {
+	if req.ServiceMode && !keyMayRunServices(workerAuth, group) {
+		if workerAuth == nil || workerAuth.Anonymous {
+			respondError(w, reqID, http.StatusForbidden, &model.APIError{
+				Code:    model.ErrForbidden,
+				Message: ServiceModeNeedsWorkerAuth,
+			})
+			return
+		}
 		respondError(w, reqID, http.StatusForbidden, &model.APIError{
 			Code: model.ErrForbidden,
 			Message: fmt.Sprintf("a service-mode worker needs a worker key whose groups explicitly name group %q; "+
@@ -234,24 +244,174 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	if worker.Datasets == nil {
 		worker.Datasets = map[string]string{}
 	}
-
-	if err := s.store.CreateWorker(r.Context(), worker); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
-			model.NewInternalError(err.Error()))
-		return
+	// One process per row: a resumable service-mode registration gets a new
+	// incarnation, written with the row (new or resumed) and returned once.
+	if req.ServiceMode && req.Resumable {
+		worker.Incarnation = uuid.New().String()
 	}
 
-	s.logger.Info("worker registered", "id", worker.ID, "name", worker.Name, "group", worker.Group, "runtime", worker.Runtime, "gpu", worker.GPUEnabled, "gpu_device", worker.GPUDevice, "datasets", len(worker.Datasets),
-		"max_cpus", capLog(worker.MaxCPUs), "max_mem_mb", capLog(worker.MaxMemMB),
-		"default_task_cores", capLog(worker.DefaultTaskCores), "default_task_ram_mb", capLog(worker.DefaultTaskRamMB),
-		"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
-		"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode)
+	// A worker_id asks to resume that service-mode row. When it may not be
+	// resumed the registration goes on as a new row (a worker whose row an
+	// admin removed must still start); the answer's new id tells the worker.
+	var resume *store.ServiceWorkerResume
+	var old *model.Worker
+	if req.WorkerID != "" {
+		var reason string
+		var err error
+		old, reason, err = s.checkServiceWorkerResume(r.Context(), req.WorkerID, worker, workerAuth, req.Resumable)
+		if err != nil {
+			respondError(w, reqID, http.StatusInternalServerError,
+				model.NewInternalError(err.Error()))
+			return
+		}
+		if reason == "" {
+			resumed := *worker
+			resumed.ID = old.ID
+			resumed.RegisteredAt = old.RegisteredAt
+			resumed.CurrentTask = old.CurrentTask
+			// The key the check found on the row: a row whose key changed
+			// since is not resumed.
+			res, err := s.store.ResumeServiceWorker(r.Context(), &resumed, old.KeyID)
+			if err != nil {
+				respondError(w, reqID, http.StatusInternalServerError,
+					model.NewInternalError(err.Error()))
+				return
+			}
+			switch {
+			case res != nil && res.Outcome == store.ResumeOutcomeResumed:
+				resume = res
+				worker = &resumed
+			case res != nil && res.Outcome == store.ResumeOutcomeRefusedGPUs:
+				reason = "the registration's GPU inventory does not contain the GPUs of the worker's running services"
+			default:
+				reason = "the worker row was removed or changed meanwhile"
+			}
+		}
+		if reason != "" {
+			s.logger.Warn("worker registration: not resumed under the requested worker id; registering a new worker",
+				"requested_worker_id", truncateUTF8(printableASCII(req.WorkerID), maxLoggedTaskID),
+				"name", worker.Name, "group", worker.Group, "reason", reason, "new_worker_id", worker.ID)
+		}
+	}
+
+	if resume == nil {
+		if err := s.store.CreateWorker(r.Context(), worker); err != nil {
+			respondError(w, reqID, http.StatusInternalServerError,
+				model.NewInternalError(err.Error()))
+			return
+		}
+
+		s.logger.Info("worker registered", "id", worker.ID, "name", worker.Name, "group", worker.Group, "runtime", worker.Runtime, "gpu", worker.GPUEnabled, "gpu_device", worker.GPUDevice, "datasets", len(worker.Datasets),
+			"max_cpus", capLog(worker.MaxCPUs), "max_mem_mb", capLog(worker.MaxMemMB),
+			"default_task_cores", capLog(worker.DefaultTaskCores), "default_task_ram_mb", capLog(worker.DefaultTaskRamMB),
+			"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
+			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode)
+	} else {
+		// Key ids only, never key material or the incarnation.
+		s.logger.Info("service-mode worker resumed under its worker id",
+			"id", worker.ID, "name", worker.Name, "group", worker.Group, "running_services", resume.RunningServices,
+			"previous_key_id", old.KeyID, "key_id", worker.KeyID, "was_online", resume.WasOnline,
+			"peer_addr", worker.PeerAddr)
+	}
 	s.warnGPUOverlap(r.Context(), worker)
 	// The caller is a worker, never a server admin or group manager: the
 	// peer address is not shown to it.
 	resp := *worker
 	resp.PeerAddr = ""
+	if resume != nil || worker.Incarnation != "" {
+		respondCreated(w, reqID, &registeredWorkerResponse{
+			Worker: resp, Resumed: resume != nil, IssuedIncarnation: worker.Incarnation,
+		})
+		return
+	}
 	respondCreated(w, reqID, &resp)
+}
+
+// registeredWorkerResponse is the registration answer of a resumed or a
+// resumable service-mode worker: the usual worker record plus "resumed":
+// true when the row was resumed and "incarnation" when one was issued. No
+// other registration answer carries either field.
+type registeredWorkerResponse struct {
+	model.Worker
+	Resumed           bool   `json:"resumed,omitempty"`
+	IssuedIncarnation string `json:"incarnation,omitempty"`
+}
+
+// keyMayRunServices reports whether the calling worker key may register a
+// service-mode worker of group (or resume one): worker authentication is on
+// (not the anonymous context) and the key's group list explicitly names
+// group.
+func keyMayRunServices(wa *WorkerAuthContext, group string) bool {
+	return wa != nil && !wa.Anonymous && wa.NamesGroup(group)
+}
+
+// validWorkerID reports whether id has the form of the worker ids
+// handleRegisterWorker generates: "wrk_" and a UUID in its canonical
+// lower-case form.
+func validWorkerID(id string) bool {
+	rest, ok := strings.CutPrefix(id, "wrk_")
+	if !ok || len(rest) != 36 {
+		return false
+	}
+	u, err := uuid.Parse(rest)
+	return err == nil && u.String() == rest
+}
+
+// checkServiceWorkerResume decides whether the registration of worker (built
+// from the request: service mode, name, group, host id; its id not yet
+// chosen), made with worker key wa, may resume the worker row id. It returns
+// the stored row and "" when it may, else why not (logged by the caller;
+// never the key). The conditions: the registration is in service mode and
+// carries "resumable": true (resumable); the key may run services in the
+// group (keyMayRunServices: a service-mode registration without it has
+// already been refused); id has the form of a worker id (checked before any
+// lookup); the row exists, is a service-mode row and has the registration's
+// name, group and host id, both non-empty; the row's key is the caller's,
+// or none, or one that can no longer authenticate (KeyIDAuthenticates:
+// deleted, disabled, expired, unknown or no longer naming the group), so a
+// second key of the group
+// cannot take over a row whose key still works. ResumeServiceWorker repeats
+// the row conditions (the key: the returned row's) in its write and checks
+// the GPU inventory. An error is a failed lookup.
+func (s *Server) checkServiceWorkerResume(ctx context.Context, id string, worker *model.Worker, wa *WorkerAuthContext, resumable bool) (*model.Worker, string, error) {
+	switch {
+	case !worker.ServiceMode:
+		return nil, "the registration is not in service mode", nil
+	case !resumable:
+		return nil, `the registration does not carry "resumable": true`, nil
+	case !keyMayRunServices(wa, worker.Group):
+		return nil, "worker authentication is off or the worker key does not name the group", nil
+	case !validWorkerID(id):
+		return nil, "worker_id is not a worker id", nil
+	}
+	old, err := s.store.GetWorker(ctx, id)
+	if err != nil {
+		return nil, "", fmt.Errorf("read worker %s: %w", id, err)
+	}
+	switch {
+	case old == nil:
+		return nil, "no worker with this id", nil
+	case !old.ServiceMode:
+		return nil, "the worker is not a service-mode worker", nil
+	case old.Name != worker.Name:
+		return nil, "the worker has another name", nil
+	case old.Group != worker.Group:
+		return nil, "the worker is in another group", nil
+	case old.HostID == "" || worker.HostID == "":
+		return nil, "the worker or the registration has no host id", nil
+	case old.HostID != worker.HostID:
+		return nil, "the worker has another host id", nil
+	}
+	if old.KeyID != "" && old.KeyID != wa.KeyID {
+		live, err := s.workerAuth.KeyIDAuthenticates(ctx, old.KeyID, old.Group)
+		if err != nil {
+			return nil, "", fmt.Errorf("check the key of worker %s: %w", id, err)
+		}
+		if live {
+			return nil, "the worker row is bound to another worker key that is still valid", nil
+		}
+	}
+	return old, "", nil
 }
 
 // warnGPUOverlap logs a WARN for every online worker on the registering GPU
@@ -748,6 +908,72 @@ func usageInt(n json.Number, limit int64) (int64, bool) {
 	return v, true
 }
 
+// ServicesNeedServiceMode is the 403 message of GET
+// /api/v1/workers/{id}/services for a worker row not in service mode.
+const ServicesNeedServiceMode = "only a service-mode worker has services"
+
+// handleWorkerServices answers which services the server holds the worker
+// responsible for: its RUNNING service tasks (at most
+// model.MaxHeartbeatServices), each as checkout hands a task out but without
+// any credential or secret, with whether a stop was requested and whether
+// its submission is live. Authorized like the heartbeat (authorizeWorker),
+// and like checkout a key that may no longer join the worker's group gets
+// 403; only a service-mode worker row may ask (403 otherwise).
+// GET /api/v1/workers/{id}/services
+func (s *Server) handleWorkerServices(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	id := chi.URLParam(r, "id")
+
+	worker, ok := s.authorizeWorker(w, r, id)
+	if !ok {
+		return
+	}
+	if !s.keyStillJoinsGroup(w, r, worker, "services") {
+		return
+	}
+	if !worker.ServiceMode {
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code:    model.ErrForbidden,
+			Message: ServicesNeedServiceMode,
+		})
+		return
+	}
+
+	// One more than the limit tells a cut list from a full one.
+	services, err := s.store.RunningServicesForWorker(r.Context(), worker.ID, model.MaxHeartbeatServices+1)
+	if err != nil {
+		respondError(w, reqID, http.StatusInternalServerError,
+			model.NewInternalError(err.Error()))
+		return
+	}
+	if len(services) > model.MaxHeartbeatServices {
+		s.logger.Warn("worker services: more running services than one answer holds; answering the oldest",
+			"worker_id", worker.ID, "limit", model.MaxHeartbeatServices)
+		services = services[:model.MaxHeartbeatServices]
+	}
+	if services == nil {
+		services = []model.AssignedService{}
+	}
+	respondOK(w, reqID, services)
+}
+
+// keyStillJoinsGroup reports whether the calling worker key may still join
+// worker's group (a key whose groups were narrowed after registration may
+// not). When it may not, it logs a WARN naming route and answers 403.
+func (s *Server) keyStillJoinsGroup(w http.ResponseWriter, r *http.Request, worker *model.Worker, route string) bool {
+	wa := WorkerAuthFromContext(r.Context())
+	if wa == nil || wa.CanJoinGroup(worker.Group) {
+		return true
+	}
+	s.logger.Warn("worker "+route+" denied: key no longer allows group",
+		"worker_id", worker.ID, "key_id", wa.KeyID, "group", worker.Group)
+	respondError(w, RequestIDFromContext(r.Context()), http.StatusForbidden, &model.APIError{
+		Code:    model.ErrForbidden,
+		Message: "worker key does not allow group: " + worker.Group,
+	})
+	return false
+}
+
 // handleWorkerCheckout finds and assigns a QUEUED worker task to the worker.
 // GET /api/v1/workers/{id}/work
 // Returns 200 with task or 204 No Content if no work available.
@@ -762,13 +988,7 @@ func (s *Server) handleWorkerCheckout(w http.ResponseWriter, r *http.Request) {
 
 	// A key whose groups were narrowed after registration must stop receiving
 	// tasks for the group it can no longer join.
-	if wa := WorkerAuthFromContext(r.Context()); wa != nil && !wa.CanJoinGroup(worker.Group) {
-		s.logger.Warn("worker checkout denied: key no longer allows group",
-			"worker_id", id, "key_id", wa.KeyID, "group", worker.Group)
-		respondError(w, reqID, http.StatusForbidden, &model.APIError{
-			Code:    model.ErrForbidden,
-			Message: "worker key does not allow group: " + worker.Group,
-		})
+	if !s.keyStillJoinsGroup(w, r, worker, "checkout") {
 		return
 	}
 
@@ -1208,6 +1428,9 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 //     join the worker's group and, for a service-mode row, explicitly names
 //     it (the rule registration applies) (CAS, so exactly one adopter wins);
 //   - anything else: 403 (404 is returned for unknown ids, as before).
+//
+// A request allowed so far on a row with an incarnation must also carry it
+// in the X-Worker-Incarnation header (checkIncarnation), else 409.
 func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id string) (*model.Worker, bool) {
 	reqID := RequestIDFromContext(r.Context())
 
@@ -1233,10 +1456,10 @@ func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id stri
 		return nil, false
 	}
 	if wa.Anonymous {
-		return worker, true
+		return s.checkIncarnation(w, r, worker)
 	}
 	if worker.KeyID == wa.KeyID {
-		return worker, true
+		return s.checkIncarnation(w, r, worker)
 	}
 
 	if worker.KeyID == "" && wa.CanJoinGroup(worker.Group) && (!worker.ServiceMode || wa.NamesGroup(worker.Group)) {
@@ -1250,11 +1473,11 @@ func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id stri
 			worker.KeyID = wa.KeyID
 			s.logger.Info("legacy worker adopted by key",
 				"worker_id", id, "key_id", wa.KeyID, "group", worker.Group)
-			return worker, true
+			return s.checkIncarnation(w, r, worker)
 		}
 		// Lost the race: re-read and compare against the winner.
 		if cur, err := s.store.GetWorker(r.Context(), id); err == nil && cur != nil && cur.KeyID == wa.KeyID {
-			return cur, true
+			return s.checkIncarnation(w, r, cur)
 		}
 	}
 
@@ -1263,6 +1486,36 @@ func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id stri
 	respondError(w, reqID, http.StatusForbidden, &model.APIError{
 		Code:    model.ErrForbidden,
 		Message: "worker key is not authorized for worker " + id,
+	})
+	return nil, false
+}
+
+// WorkerIncarnationHeader carries the incarnation the registration answer
+// issued (field "incarnation") on every /workers/{id}/* request.
+const WorkerIncarnationHeader = "X-Worker-Incarnation"
+
+// WorkerRowTakenOver is the 409 message of a worker request whose
+// X-Worker-Incarnation is missing or not the row's.
+const WorkerRowTakenOver = "this worker row was taken up by a newer registration"
+
+// checkIncarnation passes worker through when it has no incarnation or the
+// request's X-Worker-Incarnation header is exactly it (constant-time
+// compare); otherwise it answers 409 WorkerRowTakenOver and returns
+// ok=false. Neither the stored nor the sent value is ever logged or
+// answered.
+func (s *Server) checkIncarnation(w http.ResponseWriter, r *http.Request, worker *model.Worker) (*model.Worker, bool) {
+	if worker.Incarnation == "" {
+		return worker, true
+	}
+	sent := r.Header.Get(WorkerIncarnationHeader)
+	if subtle.ConstantTimeCompare([]byte(sent), []byte(worker.Incarnation)) == 1 {
+		return worker, true
+	}
+	s.logger.Warn("worker request refused: the worker row has another incarnation",
+		"worker_id", worker.ID, "header_sent", sent != "", "method", r.Method, "path", r.URL.Path)
+	respondError(w, RequestIDFromContext(r.Context()), http.StatusConflict, &model.APIError{
+		Code:    model.ErrConflict,
+		Message: WorkerRowTakenOver,
 	})
 	return nil, false
 }
