@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.0](https://github.com/wilke/GoWe/compare/v0.34.0...v0.35.0) (2026-12-05)
+
+
+### Features
+
+* **server:** a service-mode worker takes its row up again after a restart ([#400](https://github.com/wilke/GoWe/issues/400)) ([996f858](https://github.com/wilke/GoWe/commit/996f8581847ec46a19ab5b0d53d2f7151124ef6a))
+
 ## [0.34.0](https://github.com/wilke/GoWe/compare/v0.33.0...v0.34.0) (2026-11-27)
 
 
