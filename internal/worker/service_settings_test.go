@@ -40,6 +40,8 @@ func TestResolveServiceSettings(t *testing.T) {
 		{name: "concurrency above the heartbeat service limit", hostname: "gpu01", hostID: "h1", slots: model.MaxHeartbeatServices + 1, wantErr: "at most --concurrency 64"},
 		{name: "concurrency at the heartbeat service limit", hostname: "gpu01", hostID: "h1", slots: model.MaxHeartbeatServices, wantHost: "gpu01", lo: 20000, hi: 20999},
 		{name: "service settings without service mode", cfg: func(c *Config) { *c = Config{AdvertiseHost: "gpu01"} }, slots: 1, wantErr: "require --service-mode"},
+		{name: "keep services without service mode", cfg: func(c *Config) { *c = Config{KeepServices: true} }, slots: 1, wantErr: "--keep-services requires --service-mode"},
+		{name: "keep services with service mode", cfg: func(c *Config) { c.KeepServices = true }, hostname: "gpu01", hostID: "h1", slots: 1, wantHost: "gpu01", lo: 20000, hi: 20999},
 		{name: "batch mode", cfg: func(c *Config) { *c = Config{Runtime: "none", InheritHostEnv: true} }, slots: 1},
 	}
 	for _, tt := range tests {

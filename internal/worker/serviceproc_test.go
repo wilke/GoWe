@@ -25,7 +25,7 @@ func TestParseProcStat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseProcStat: %v", err)
 			}
-			if want := (procStat{ppid: 1234, pgrp: 5678, startTime: 987654321}); st != want {
+			if want := (procStat{state: "S", ppid: 1234, pgrp: 5678, startTime: 987654321}); st != want {
 				t.Errorf("got %+v, want %+v", st, want)
 			}
 		})

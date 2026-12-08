@@ -203,6 +203,33 @@ func (w *Worker) lockWorkDir() {
 	}
 }
 
+// checkSoleWorkDirUser is the start-up check of --keep-services: this worker
+// must hold the owner lock of its workdir and no other worker process may
+// hold the sharer lock (checked by taking the sweep lock once, without
+// blocking, and releasing it at once), so no other worker process uses the
+// directory and two workers never take up the same services' state files.
+// It returns the refusal, nil when the directory is this worker's alone.
+func (w *Worker) checkSoleWorkDirUser() error {
+	l := w.wdLock
+	if l == nil {
+		return fmt.Errorf("--keep-services: the work directory %s could not be locked (see the WARN above), so this worker cannot tell whether another worker process uses it; refusing to take up services", w.workDir)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.owner == nil {
+		return fmt.Errorf("--keep-services: another worker process holds the work directory %s; a worker that keeps its services needs a work directory of its own (stop the other worker or use another --workdir)", w.workDir)
+	}
+	f, err := l.lockSweep()
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("--keep-services: another worker process shares the work directory %s; a worker that keeps its services needs a work directory of its own (stop the other worker or use another --workdir)", w.workDir)
+	}
+	if err != nil {
+		return fmt.Errorf("--keep-services: cannot check whether another worker process uses the work directory %s: %w", w.workDir, err)
+	}
+	_ = unlockFile(f)
+	return nil
+}
+
 // lockWorkDirForSweep reports whether a sweep may run now and, when ok, takes
 // the sweep lock; release must then be called once the directories are moved
 // aside (before they are deleted). ok is false when there is no workdir lock

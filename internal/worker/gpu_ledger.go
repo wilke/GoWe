@@ -103,6 +103,40 @@ func (l *gpuLedger) takeLocked(n int) []string {
 	return out
 }
 
+// hold marks exactly the named devices held (a service taken up after a
+// worker restart keeps the devices it was launched with), all or none: it
+// fails, marking nothing, when a device is unknown, already held or named
+// twice. Release them with release.
+func (l *gpuLedger) hold(devices []string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	idx := make([]int, 0, len(devices))
+	seen := make(map[int]bool, len(devices))
+	for _, d := range devices {
+		i := -1
+		for j, id := range l.devices {
+			if id == d {
+				i = j
+				break
+			}
+		}
+		switch {
+		case i < 0:
+			return fmt.Errorf("GPU device %s is not in this worker's inventory", d)
+		case seen[i]:
+			return fmt.Errorf("GPU device %s is named twice", d)
+		case l.held[i]:
+			return fmt.Errorf("GPU device %s is already held by another task of this worker", d)
+		}
+		seen[i] = true
+		idx = append(idx, i)
+	}
+	for _, i := range idx {
+		l.held[i] = true
+	}
+	return nil
+}
+
 // release frees devices (from acquire) and wakes the waiting acquirers.
 // Unknown or already free devices are ignored.
 func (l *gpuLedger) release(devices []string) {

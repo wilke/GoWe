@@ -46,6 +46,12 @@ const (
 // directory and its marker, the end of runTask writes none.
 const runOutcomeSuccess = "success"
 
+// runOutcomeDetached is the outcome recorded for a service left running at
+// the worker's shutdown (--keep-services): it has not ended, so its task dir,
+// still in use, gets no marker (the run that takes it up writes one when it
+// ends).
+const runOutcomeDetached = "detached"
+
 // minKeptTaskDirTTL is the smallest positive --kept-task-dir-ttl, so a typo
 // (e.g. "30m" meant as days) cannot delete fresh evidence.
 const minKeptTaskDirTTL = time.Hour
@@ -209,7 +215,8 @@ func (w *Worker) removeKeptMarker(base string) {
 
 // markUnsuccessfulRun is called at the end of every run of task taskID that
 // created its task dir (deferred in runTask, panic included). Unless the run
-// reported SUCCESS — cleanupTaskDir then decided — the task dir gets a marker
+// reported SUCCESS — cleanupTaskDir then decided — or left its service
+// running (runOutcomeDetached), the task dir gets a marker
 // if it is still the one this run created (ownsTaskDir): "cancelled" when the
 // run ended through cancellation (SKIPPED on a server cancel, or left for
 // requeue at shutdown), "failed" otherwise (a FAILED report, or no report at
@@ -217,7 +224,7 @@ func (w *Worker) removeKeptMarker(base string) {
 func (w *Worker) markUnsuccessfulRun(taskID string) {
 	reason := keptReasonFailed
 	switch w.active.outcome(taskID) {
-	case runOutcomeSuccess:
+	case runOutcomeSuccess, runOutcomeDetached:
 		return
 	case keptReasonCancelled:
 		reason = keptReasonCancelled

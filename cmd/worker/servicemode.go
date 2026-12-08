@@ -12,6 +12,7 @@ import (
 // looks at.
 type serviceModeFlags struct {
 	serviceMode      bool
+	keepServices     bool   // --keep-services
 	portRangeSet     bool   // --service-port-range given
 	advertiseHostSet bool   // --advertise-host given
 	portRange        string // --service-port-range value (or its default)
@@ -33,6 +34,9 @@ func checkServiceModeFlags(f serviceModeFlags) (lo, hi int, err error) {
 	if !f.serviceMode {
 		if f.portRangeSet || f.advertiseHostSet {
 			return 0, 0, errors.New("--service-port-range and --advertise-host require --service-mode")
+		}
+		if f.keepServices {
+			return 0, 0, errors.New(worker.KeepServicesNeedsServiceMode)
 		}
 		return 0, 0, nil
 	}

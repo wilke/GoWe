@@ -45,6 +45,8 @@ func TestCheckServiceModeFlags(t *testing.T) {
 		{"fewer ports than concurrency", func(f *serviceModeFlags) { f.portRange = "20000-20000" }, "fewer than --concurrency 2", 0, 0},
 		{"port range without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{portRangeSet: true} }, "require --service-mode", 0, 0},
 		{"advertise host without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{advertiseHostSet: true} }, "require --service-mode", 0, 0},
+		{"keep services without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{keepServices: true} }, "--keep-services requires --service-mode", 0, 0},
+		{"keep services with service mode", func(f *serviceModeFlags) { f.keepServices = true }, "", 20000, 20999},
 		{"batch mode untouched", func(f *serviceModeFlags) {
 			*f = serviceModeFlags{portRange: "20000-20999", declaredRuntime: "none", installedRuntime: "none", inheritHostEnv: true, noContainall: true}
 		}, "", 0, 0},
