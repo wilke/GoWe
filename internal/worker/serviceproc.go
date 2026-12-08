@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Parsers for the /proc files service mode reads (serviceproc_linux.go):
@@ -18,6 +19,7 @@ import (
 
 // procStat holds the fields of /proc/<pid>/stat that service mode uses.
 type procStat struct {
+	state     string // field 3: R, S, D, Z (zombie), X (dead), ...
 	ppid      int    // field 4
 	pgrp      int    // field 5: process group id
 	startTime uint64 // field 22: start time in clock ticks since boot
@@ -48,7 +50,7 @@ func parseProcStat(line string) (procStat, error) {
 	if err != nil {
 		return procStat{}, fmt.Errorf("proc stat: starttime: %w", err)
 	}
-	return procStat{ppid: ppid, pgrp: pgrp, startTime: start}, nil
+	return procStat{state: rest[0], ppid: ppid, pgrp: pgrp, startTime: start}, nil
 }
 
 // tcpStateListen is the st column of a socket in LISTEN state in
@@ -267,6 +269,13 @@ func processTree(src procSource, root int) []int {
 		}
 	}
 	return out
+}
+
+// procGone reports whether err, from reading /proc/<pid>/stat, says that the
+// process does not exist (ENOENT, or ESRCH when it ended during the read).
+// Any other error says nothing about the process.
+func procGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // pathErrCause returns the cause of a *fs.PathError (e.g. "permission

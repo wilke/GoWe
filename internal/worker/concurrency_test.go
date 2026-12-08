@@ -63,6 +63,20 @@ type fakeServer struct {
 	// Set them before the worker starts.
 	onHeartbeat    func(body []byte)
 	beforeComplete func(taskID string)
+
+	// --keep-services: assigned is the answer of GET /workers/{id}/services
+	// (event "services"; a servicesStatus other than 0 is answered instead,
+	// with an error body); onServices, when set, runs first (it may block).
+	// With takenOver every /workers/{id}/* request is answered 409
+	// WorkerRowTakenOver (event "refused:<method>"), and so is every one for
+	// which takenOverOn returns true. incarnations holds the
+	// X-Worker-Incarnation header of every request but the registration.
+	assigned       []model.AssignedService
+	servicesStatus int
+	onServices     func(r *http.Request)
+	takenOver      bool
+	takenOverOn    func(method, path string) bool
+	incarnations   []string
 }
 
 func newFakeServer(t *testing.T, regResp string, tasks ...*model.Task) *fakeServer {
@@ -77,7 +91,41 @@ func (fs *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	w.Header().Set("Content-Type", "application/json")
 	path := r.URL.Path
+	if strings.HasPrefix(path, "/api/v1/workers/") {
+		fs.mu.Lock()
+		fs.incarnations = append(fs.incarnations, r.Header.Get(WorkerIncarnationHeader))
+		takenOver := fs.takenOver || (fs.takenOverOn != nil && fs.takenOverOn(r.Method, path))
+		if takenOver {
+			fs.events = append(fs.events, "refused:"+r.Method)
+		}
+		fs.mu.Unlock()
+		if takenOver {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprintf(w, `{"status":"error","error":{"code":"CONFLICT","message":%q}}`, WorkerRowTakenOver)
+			return
+		}
+	}
 	switch {
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/services"):
+		fs.mu.Lock()
+		fs.events = append(fs.events, "services")
+		status := fs.servicesStatus
+		assigned := fs.assigned
+		hook := fs.onServices
+		fs.mu.Unlock()
+		if hook != nil {
+			hook(r)
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			fmt.Fprint(w, `{"status":"error","error":{"code":"ERROR","message":"boom"}}`)
+			return
+		}
+		if assigned == nil {
+			assigned = []model.AssignedService{}
+		}
+		data, _ := json.Marshal(assigned)
+		fmt.Fprintf(w, `{"status":"ok","data":%s}`, data)
 	case r.Method == http.MethodPost && path == "/api/v1/workers":
 		fs.mu.Lock()
 		_ = json.Unmarshal(body, &fs.regBody)

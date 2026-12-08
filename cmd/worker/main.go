@@ -82,6 +82,7 @@ func main() {
 	var servicePortRange string
 	flag.StringVar(&servicePortRange, "service-port-range", worker.DefaultServicePortRange, "Ports given to services, LO-HI within 1024-65535, at least --concurrency of them (with --service-mode only)")
 	flag.StringVar(&cfg.AdvertiseHost, "advertise-host", "", "Host name or address reported for this worker's services (default: the hostname; with --service-mode only)")
+	flag.BoolVar(&cfg.KeepServices, "keep-services", false, "Leave running services running when the worker shuts down, and take them up again at its next start on the same --workdir (with --service-mode only; needs a server of GoWe 0.35.0 or later and a work directory no other worker process uses; see docs/tools/worker.md)")
 
 	// Image directory for local SIF files.
 	flag.StringVar(&cfg.ImageDir, "image-dir", "", "Base directory for resolving relative .sif image paths in DockerRequirement")
@@ -233,6 +234,7 @@ func main() {
 	// (worker.New checks host id, GPU inventory and the advertised host).
 	portLo, portHi, err := checkServiceModeFlags(serviceModeFlags{
 		serviceMode:      cfg.ServiceMode,
+		keepServices:     cfg.KeepServices,
 		portRangeSet:     portRangeSet,
 		advertiseHostSet: advertiseHostSet,
 		portRange:        servicePortRange,
@@ -437,7 +439,9 @@ func main() {
 	// mode the second signal is caught instead (registered before the first
 	// handler is dropped, so no signal falls through to the default action
 	// in between): the services' process groups are SIGKILLed before the
-	// process exits, so none is left running with nothing watching it.
+	// process exits, so none is left running with nothing watching it; with
+	// --keep-services, services left running for the next start are not
+	// (worker.KillServices).
 	go func() {
 		<-ctx.Done()
 		if !cfg.ServiceMode {
@@ -466,8 +470,14 @@ func main() {
 		"image_dir", cfg.ImageDir,
 		"kept_task_dir_ttl", cfg.KeptTaskDirTTL,
 		"service_mode", cfg.ServiceMode,
+		"keep_services", cfg.KeepServices,
 	)
 
+	// Non-zero also when a newer process of this worker took up its row
+	// (--keep-services): this one stopped without deregistering; and when a
+	// --keep-services start leaves its kept services alone and stops (the
+	// server did not take its row up while they run, or could not be asked
+	// which services it holds).
 	if err := w.Run(ctx, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "worker error: %v\n", err)
 		os.Exit(1)

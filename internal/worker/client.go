@@ -5,13 +5,34 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/me/gowe/pkg/model"
 )
+
+// WorkerIncarnationHeader carries the incarnation a resumable registration
+// was issued on every request of the worker. The same name as
+// server.WorkerIncarnationHeader (internal/server/handler_workers.go; the
+// worker does not import the server package, a test compares them).
+const WorkerIncarnationHeader = "X-Worker-Incarnation"
+
+// WorkerRowTakenOver is the text of the server's 409 answer to a worker
+// request whose incarnation is not the row's: a newer process of the same
+// worker registered the row again. A copy of server.WorkerRowTakenOver
+// (internal/server/handler_workers.go); a test fails if they differ.
+const WorkerRowTakenOver = "this worker row was taken up by a newer registration"
+
+// IsWorkerRowTakenOver reports whether err is the server's 409
+// WorkerRowTakenOver answer: this process is an older one of its worker.
+func IsWorkerRowTakenOver(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusConflict && strings.Contains(se.Body, WorkerRowTakenOver)
+}
 
 // Client communicates with the GoWe server API on behalf of a worker.
 type Client struct {
@@ -19,6 +40,12 @@ type Client struct {
 	httpClient *http.Client
 	workerID   string
 	workerKey  string // Optional: shared secret for worker authentication
+
+	// Set by Register, before any other request. incarnation is the value a
+	// resumable registration was issued, sent in X-Worker-Incarnation on
+	// every request; it is a credential of this process and never logged.
+	incarnation string
+	resumed     bool // the server resumed the requested worker row
 }
 
 // NewClient creates a new worker API client with connection pooling.
@@ -50,6 +77,18 @@ func (c *Client) WorkerID() string {
 	return c.workerID
 }
 
+// Incarnation returns the incarnation the registration answer issued ("" when
+// none: not resumable, or a server without it). Never log it.
+func (c *Client) Incarnation() string {
+	return c.incarnation
+}
+
+// Resumed reports whether the registration answer said "resumed": true (the
+// server took up the requested worker row with its running services).
+func (c *Client) Resumed() bool {
+	return c.resumed
+}
+
 // RegisterOptions holds optional fields for worker registration.
 type RegisterOptions struct {
 	GPUEnabled bool
@@ -74,6 +113,12 @@ type RegisterOptions struct {
 	// ServiceMode declares a worker that runs services only
 	// (--service-mode); false is not sent.
 	ServiceMode bool
+	// WorkerID asks the server to resume that service-mode worker row
+	// (--keep-services); "" is not sent.
+	WorkerID string
+	// Resumable asks for an incarnation (--keep-services); false is not
+	// sent.
+	Resumable bool
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -134,6 +179,12 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		if opts[0].ServiceMode {
 			reg["service_mode"] = true
 		}
+		if opts[0].WorkerID != "" {
+			reg["worker_id"] = opts[0].WorkerID
+		}
+		if opts[0].Resumable {
+			reg["resumable"] = true
+		}
 	}
 	body, err := json.Marshal(reg)
 	if err != nil {
@@ -145,12 +196,27 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		return nil, fmt.Errorf("register: %w", err)
 	}
 
+	data, err := readResponseData(resp)
+	if err != nil {
+		return nil, fmt.Errorf("register: %w", err)
+	}
 	var worker model.Worker
-	if err := decodeResponseData(resp, &worker); err != nil {
+	if err := json.Unmarshal(data, &worker); err != nil {
+		return nil, fmt.Errorf("register: %w", err)
+	}
+	// Worker.Incarnation is never (de)serialized: the answer's fields of a
+	// resumable registration are read on their own.
+	var issued struct {
+		Resumed     bool   `json:"resumed"`
+		Incarnation string `json:"incarnation"`
+	}
+	if err := json.Unmarshal(data, &issued); err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
 
 	c.workerID = worker.ID
+	c.incarnation = issued.Incarnation
+	c.resumed = issued.Resumed
 	return &worker, nil
 }
 
@@ -221,10 +287,7 @@ func (c *Client) Checkout(ctx context.Context) (*model.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Add worker authentication header if set.
-	if c.workerKey != "" {
-		req.Header.Set("X-Worker-Key", c.workerKey)
-	}
+	c.setWorkerHeaders(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -238,7 +301,9 @@ func (c *Client) Checkout(ctx context.Context) (*model.Task, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("checkout: HTTP %d: %s", resp.StatusCode, body)
+		// "checkout: HTTP <code>: <body>", with the status kept for
+		// IsWorkerRowTakenOver.
+		return nil, fmt.Errorf("checkout: %w", &StatusError{StatusCode: resp.StatusCode, Body: string(body)})
 	}
 
 	var task model.Task
@@ -316,6 +381,34 @@ func (c *Client) Deregister(ctx context.Context) error {
 	return nil
 }
 
+// AssignedServices asks the server which services it holds this
+// (service-mode) worker responsible for: GET /api/v1/workers/{id}/services,
+// its RUNNING services with their stop request and whether their submission
+// is live.
+func (c *Client) AssignedServices(ctx context.Context) ([]model.AssignedService, error) {
+	resp, err := c.doRequest(ctx, http.MethodGet,
+		fmt.Sprintf("/api/v1/workers/%s/services", c.workerID), nil)
+	if err != nil {
+		return nil, fmt.Errorf("assigned services: %w", err)
+	}
+	var services []model.AssignedService
+	if err := decodeResponseData(resp, &services); err != nil {
+		return nil, fmt.Errorf("assigned services: %w", err)
+	}
+	return services, nil
+}
+
+// setWorkerHeaders sets the worker's authentication headers on req: the
+// worker key and, once a registration issued one, the incarnation.
+func (c *Client) setWorkerHeaders(req *http.Request) {
+	if c.workerKey != "" {
+		req.Header.Set("X-Worker-Key", c.workerKey)
+	}
+	if c.incarnation != "" {
+		req.Header.Set(WorkerIncarnationHeader, c.incarnation)
+	}
+}
+
 // doRequest executes an HTTP request and returns the response.
 func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	var bodyReader io.Reader
@@ -330,10 +423,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	// Add worker authentication header if set.
-	if c.workerKey != "" {
-		req.Header.Set("X-Worker-Key", c.workerKey)
-	}
+	c.setWorkerHeaders(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -364,6 +454,16 @@ func (e *StatusError) Error() string {
 
 // decodeResponseData extracts the data field from the API response envelope.
 func decodeResponseData(resp *http.Response, dest any) error {
+	data, err := readResponseData(resp)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dest)
+}
+
+// readResponseData reads the API response envelope and returns its data
+// field undecoded (the envelope's error, if it has one). It closes the body.
+func readResponseData(resp *http.Response) (json.RawMessage, error) {
 	defer resp.Body.Close()
 
 	var envelope struct {
@@ -372,11 +472,10 @@ func decodeResponseData(resp *http.Response, dest any) error {
 		Error  *model.APIError `json:"error"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return fmt.Errorf("decode response: %w", err)
+		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	if envelope.Error != nil {
-		return envelope.Error
+		return nil, envelope.Error
 	}
-
-	return json.Unmarshal(envelope.Data, dest)
+	return envelope.Data, nil
 }

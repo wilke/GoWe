@@ -137,7 +137,10 @@ func (c *healthChecker) get(ctx context.Context, path string) (string, error) {
 
 // healthTracker turns check results into the service state: starting until
 // the first good check, then ready; failureThreshold consecutive failed
-// checks after that make it unhealthy, the next good one ready again.
+// checks after that make it unhealthy, the next good one ready again. A
+// tracker started with a readyAt (a service taken up after a restart that was
+// ready before) is starting until its first check, and unhealthy after
+// failureThreshold failed ones.
 type healthTracker struct {
 	threshold int
 	state     string
@@ -161,7 +164,7 @@ func (t *healthTracker) observe(ok bool, now time.Time) (state string, changed b
 		}
 	} else {
 		t.failures++
-		if t.state == model.ServiceStateReady && t.failures >= t.threshold {
+		if (t.state == model.ServiceStateReady || t.readyAt != nil) && t.failures >= t.threshold {
 			t.state = model.ServiceStateUnhealthy
 		}
 	}

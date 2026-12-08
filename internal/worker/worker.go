@@ -74,6 +74,10 @@ type Worker struct {
 	services          *serviceRegistry         // Running services and their ports; nil unless serviceMode
 	svcStateDir       string                   // <workdir>/.gowe-services: service state files (servicestate.go); "" until Run in service mode
 	svcIdent          serviceIdentity          // Host, boot and process written into service state files
+	keepServices      bool                     // --keep-services: services survive a restart (serviceadopt.go); service mode only
+	workerIDUnsaved   atomic.Bool              // --keep-services: worker.json could not be written, so no service is kept (keepsServices)
+	superseded        atomic.Bool              // a newer process of this worker took up its row (409 WorkerRowTakenOver)
+	stopRun           context.CancelFunc       // cancels Run's context (set by Run; shutdown of a superseded process)
 	logger            *slog.Logger
 }
 
@@ -192,6 +196,11 @@ type Config struct {
 	// AdvertiseHost is the host name or address reported for the services
 	// (--advertise-host). Empty means the hostname. Only with ServiceMode.
 	AdvertiseHost string
+
+	// KeepServices leaves running services running at shutdown and takes
+	// them up again at the next start on the same work directory
+	// (--keep-services; serviceadopt.go). Only with ServiceMode.
+	KeepServices bool
 }
 
 // GPUWorkerConfig holds GPU settings for the worker.
@@ -322,6 +331,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 			"port_range", fmt.Sprintf("%d-%d", svc.portLo, svc.portHi),
 			"advertise_host", svc.advertiseHost,
 			"max_services", slots,
+			"keep_services", cfg.KeepServices,
 		)
 	}
 
@@ -496,6 +506,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		serviceMode:       cfg.ServiceMode,
 		advertiseHost:     svc.advertiseHost,
 		services:          services,
+		keepServices:      cfg.ServiceMode && cfg.KeepServices,
 		logger:            logger.With("component", "worker"),
 	}, nil
 }
@@ -646,20 +657,40 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	if err := os.MkdirAll(w.workDir, 0o755); err != nil {
 		return fmt.Errorf("create workdir %s: %w", w.workDir, err)
 	}
+	// A superseded process (noteSuperseded) shuts down through this context.
+	ctx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	w.stopRun = stopRun
 	// Lock on the workdir for the life of the process, with or without
 	// --kept-task-dir-ttl: the owner lock if no other worker process holds it,
 	// otherwise the sharer lock, which the owner's sweep sees and skips
 	// (workdirlock.go).
 	w.lockWorkDir()
+	savedWorkerID := ""
 	if w.serviceMode {
+		// --keep-services: no other worker process may use the work
+		// directory (two workers must never take up the same state files).
+		if w.keepServices {
+			if err := w.checkSoleWorkDirUser(); err != nil {
+				return err
+			}
+		}
 		// The state directory and this worker's identity for the services'
 		// state files; then services a dead worker process left running here
 		// (crash, SIGKILL, shutdown wait expired) are stopped before this one
-		// registers and takes new ones.
+		// registers and takes new ones. With --keep-services they are taken
+		// up after the registration instead, or stopped then (takeUpServices).
 		if err := w.initServiceState(); err != nil {
 			return err
 		}
-		w.sweepLeftoverServices()
+		if w.keepServices {
+			if err := w.checkNoLiveStateWriter(); err != nil {
+				return err
+			}
+			savedWorkerID = w.savedWorkerID(cfg.Name, cfg.Group)
+		} else {
+			w.sweepLeftoverServices()
+		}
 	}
 
 	regOpts := RegisterOptions{
@@ -686,8 +717,15 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		regOpts.DefaultTaskRamMB = w.shareRamMB
 	}
 	regOpts.ServiceMode = w.serviceMode
+	if w.keepServices {
+		// An incarnation, and the row of the earlier process to take up.
+		regOpts.Resumable = true
+		regOpts.WorkerID = savedWorkerID
+	}
 	worker, err := w.client.Register(ctx, cfg.Name, cfg.Hostname, cfg.Group, cfg.Runtime, regOpts)
 	if err != nil {
+		// --keep-services: the services an earlier process left keep running
+		// with their state files, for the next start (as after a crash).
 		return fmt.Errorf("register: %w", err)
 	}
 	if w.serviceMode && !worker.ServiceMode {
@@ -698,6 +736,8 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 			w.logger.Warn("deregister after refused service mode failed", "error", derr)
 		}
 		cancel()
+		// --keep-services: services an earlier process left keep running with
+		// their state files (a wrong --server must not stop them).
 		return errors.New("register: the server did not confirm service mode (no service_mode: true in its registration response; it is older than this worker): upgrade the server or start without --service-mode")
 	}
 	if w.concurrency > 1 && worker.DefaultTaskCores == nil {
@@ -716,6 +756,21 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		"max_mem_mb", w.resources.MaxMemMB,
 		"concurrency", w.slotLimit(),
 	)
+
+	// One slot per running task. --keep-services: the services an earlier
+	// process left are taken up (or stopped) now, holding their slots, GPUs
+	// and ports before the first checkout, and listed by the first heartbeat;
+	// worker.json is written there. No heartbeat has been sent yet: when the
+	// start stops here, the server sees a silent worker.
+	ts := newTaskSlots(max(1, w.concurrency))
+	if w.keepServices {
+		if err := w.takeUpServices(ctx, ts, cfg.Name, cfg.Group, savedWorkerID); err != nil {
+			if errors.Is(err, errStartInterrupted) {
+				return nil // shut down during the start-up (logged)
+			}
+			return err
+		}
+	}
 
 	// Sample host/GPU usage in the background; heartbeats attach the latest
 	// sample without waiting for one (#323).
@@ -741,7 +796,7 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	}
 
 	// Run task polling loop.
-	return w.taskLoop(ctx, stopHeartbeats)
+	return w.taskLoop(ctx, ts, stopHeartbeats)
 }
 
 // heartbeatLoop sends heartbeats at regular intervals until context is cancelled.
@@ -758,6 +813,9 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 			usage := sentUsage.pending(w.usage.latest())
 			resp, err := w.sendHeartbeat(ctx, usage)
 			if err != nil {
+				if w.noteSuperseded(err) {
+					return // a newer process of this worker heartbeats for its row
+				}
 				w.logger.Warn("heartbeat failed", "error", err)
 				continue
 			}
@@ -777,12 +835,43 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 // sendHeartbeat sends one heartbeat with the latest usage sample. In batch
 // mode it is the running task ids (nil, so absent, when none); in service
 // mode the running list is always sent (an empty one included) together with
-// the status of each service (serviceRegistry.reports).
+// the status of each service (serviceRegistry.reports). The running list of
+// a service-mode worker also names the services left running at its shutdown
+// (detached; their task goroutines have returned), so no heartbeat after the
+// detach omits one (the server would start failing it).
 func (w *Worker) sendHeartbeat(ctx context.Context, usage *model.WorkerUsage) (*model.HeartbeatResponse, error) {
 	if !w.serviceMode {
 		return w.client.Heartbeat(ctx, w.active.ids(), usage)
 	}
-	return w.client.ServiceHeartbeat(ctx, w.active.ids(), w.services.reports(w.advertiseHost), usage)
+	// Detached before their goroutine leaves w.active: each is in one list
+	// or the other at any moment.
+	running := mergeTaskIDs(w.active.ids(), w.services.detachedIDs())
+	return w.client.ServiceHeartbeat(ctx, running, w.services.reports(w.advertiseHost), usage)
+}
+
+// mergeTaskIDs returns the sorted union of the sorted lists a and b (a itself
+// when b is empty).
+func mergeTaskIDs(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]string, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		switch {
+		case j == len(b) || (i < len(a) && a[i] < b[j]):
+			out = append(out, a[i])
+			i++
+		case i == len(a) || b[j] < a[i]:
+			out = append(out, b[j])
+			j++
+		default: // equal
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	return out
 }
 
 // shutdownTaskWait bounds how long shutdown waits for running tasks (whose
@@ -790,30 +879,52 @@ func (w *Worker) sendHeartbeat(ctx context.Context, usage *model.WorkerUsage) (*
 // deregistering anyway. A variable so tests can shrink it.
 var shutdownTaskWait = 60 * time.Second
 
-// taskLoop polls for tasks and runs up to slotLimit() of them at once until
-// the context is cancelled. On cancellation it stops polling, waits (bounded)
-// for the running tasks — their contexts derive from ctx, so their tools are
-// being terminated — then calls afterTasks (when not nil: service mode stops
-// its heartbeats there) and deregisters.
-func (w *Worker) taskLoop(ctx context.Context, afterTasks func()) error {
-	ticker := time.NewTicker(w.poll)
-	defer ticker.Stop()
-
-	// slots holds one token per running task: acquired before checkout,
-	// released when the task goroutine returns. Only this goroutine acquires.
-	slots := make(chan struct{}, max(1, w.concurrency))
+// taskSlots are the task slots of the worker loop.
+type taskSlots struct {
+	// slots holds one token per running task: acquired before checkout (or,
+	// at start-up, by a service taken up after a restart), released when the
+	// task goroutine returns. After start-up only taskLoop acquires.
+	slots chan struct{}
 	// freed wakes the loop when a task finishes so a free slot is refilled
 	// without waiting for the next tick.
-	freed := make(chan struct{}, 1)
-	var wg sync.WaitGroup
+	freed chan struct{}
+	// wg counts the task goroutines (and the start-up's background reports
+	// of services not taken up; their stops end before the first checkout).
+	wg sync.WaitGroup
+}
+
+// newTaskSlots returns n free task slots.
+func newTaskSlots(n int) *taskSlots {
+	return &taskSlots{slots: make(chan struct{}, n), freed: make(chan struct{}, 1)}
+}
+
+// taskLoop polls for tasks and runs up to slotLimit() of them at once (in
+// ts) until the context is cancelled. On cancellation it stops polling, waits
+// (bounded) for the running tasks — their contexts derive from ctx, so their
+// tools are being terminated — then calls afterTasks (when not nil: service
+// mode stops its heartbeats there) and deregisters. It does not deregister
+// when services were left running (--keep-services: the next start takes them
+// up) or when a newer process of this worker owns its row (errWorkerSuperseded
+// is returned then).
+func (w *Worker) taskLoop(ctx context.Context, ts *taskSlots, afterTasks func()) error {
+	ticker := time.NewTicker(w.poll)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			w.logger.Info("shutting down: waiting for running tasks", "task_ids", w.active.ids())
-			w.waitForTasks(&wg)
+			w.waitForTasks(&ts.wg)
 			if afterTasks != nil {
 				afterTasks()
+			}
+			if w.superseded.Load() {
+				w.logger.Info("not deregistering: a newer process of this worker owns its row", "services_left_running", w.services.detachedIDs())
+				return errWorkerSuperseded
+			}
+			if kept := w.services.detachedIDs(); len(kept) > 0 {
+				w.logger.Info("services left running for the next start of this worker; not deregistering", "task_ids", kept)
+				return nil
 			}
 			w.logger.Info("deregistering...")
 			// Use a fresh context for deregistration.
@@ -823,6 +934,11 @@ func (w *Worker) taskLoop(ctx context.Context, afterTasks func()) error {
 			var se *StatusError
 			switch {
 			case err == nil:
+				if w.keepServices {
+					w.removeServiceWorkerFile() // the row is gone
+				}
+			case w.noteSuperseded(err):
+				return errWorkerSuperseded
 			case w.serviceMode && errors.As(err, &se) && se.StatusCode == http.StatusConflict:
 				// A service whose stop could not be reported is still RUNNING
 				// on the server, which keeps the worker record for it. No
@@ -835,9 +951,9 @@ func (w *Worker) taskLoop(ctx context.Context, afterTasks func()) error {
 			return nil
 
 		case <-ticker.C:
-			w.fillSlots(ctx, slots, freed, &wg)
-		case <-freed:
-			w.fillSlots(ctx, slots, freed, &wg)
+			w.fillSlots(ctx, ts)
+		case <-ts.freed:
+			w.fillSlots(ctx, ts)
 		}
 	}
 }
@@ -845,7 +961,8 @@ func (w *Worker) taskLoop(ctx context.Context, afterTasks func()) error {
 // waitForTasks waits for the task goroutines, at most shutdownWait(). In
 // service mode, services still running when the wait expires have their
 // process groups SIGKILLed (KillServices) before the caller deregisters, so
-// none outlives the worker.
+// none outlives the worker but those it left running on purpose (detached,
+// --keep-services).
 func (w *Worker) waitForTasks(wg *sync.WaitGroup) {
 	wait := w.shutdownWait()
 	done := make(chan struct{})
@@ -884,7 +1001,8 @@ func (w *Worker) shutdownWait() time.Duration {
 // goroutine. It stops at "no task", a checkout error or cancellation. At one
 // slot the next checkout happens only after the running task has reported
 // and its goroutine returned, as before --concurrency.
-func (w *Worker) fillSlots(ctx context.Context, slots chan struct{}, freed chan<- struct{}, wg *sync.WaitGroup) {
+func (w *Worker) fillSlots(ctx context.Context, ts *taskSlots) {
+	slots, freed, wg := ts.slots, ts.freed, &ts.wg
 	for ctx.Err() == nil {
 		// Task goroutines only release, so a free slot seen here stays free
 		// and the send below never blocks.
@@ -896,7 +1014,8 @@ func (w *Worker) fillSlots(ctx context.Context, slots chan struct{}, freed chan<
 		task, err := w.client.Checkout(ctx)
 		if err != nil || task == nil {
 			<-slots
-			if err != nil && ctx.Err() == nil {
+			// A superseded process shuts down (noteSuperseded cancels ctx).
+			if err != nil && !w.noteSuperseded(err) && ctx.Err() == nil {
 				w.logger.Error("poll error", "error", fmt.Errorf("checkout: %w", err))
 			}
 			return
@@ -1013,7 +1132,7 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// (<workdir>/.gowe-services/<task id>.json): a plain name only, never a
 	// dot name such as the state directory itself.
 	if w.serviceMode && !validServiceTaskID(task.ID) {
-		err := fmt.Errorf("task id %q cannot be used by a service (want [A-Za-z0-9._-], not starting with a dot)", task.ID)
+		err := fmt.Errorf("task id %q cannot be used by a service (want [A-Za-z0-9._-], not starting with a dot, not \"worker\")", task.ID)
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
@@ -1342,6 +1461,11 @@ func (w *Worker) reportComplete(ctx context.Context, taskID string, result TaskR
 		var se *StatusError
 		if errors.As(err, &se) {
 			if se.StatusCode == http.StatusConflict {
+				if w.noteSuperseded(err) {
+					// A newer process of this worker owns the row (and the
+					// service): this one shuts down.
+					return fmt.Errorf("%w: %s", errReportDeclined, WorkerRowTakenOver)
+				}
 				// Deliberate drop: keep the task dir, drop the result.
 				w.logger.Info("server declined report: dropping result, keeping task dir",
 					"task_id", taskID, "detail", se.Body)

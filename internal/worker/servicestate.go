@@ -11,17 +11,21 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/me/gowe/pkg/model"
 )
 
-// Services must not outlive their worker (this version): each running
-// service has a state file in <workdir>/.gowe-services, outside every task
-// dir (so it is never bound into a container), and a service-mode worker that
-// starts on a work directory first stops what a dead worker process left
-// running there (crash, SIGKILL, shutdown wait expired). A state file names
-// its writer (host, boot, worker pid and start time), so a worker never
-// touches the services of another host, of an earlier boot, or of a worker
-// process that is still running: the sweep does not depend on being the only
-// worker on the work directory.
+// Each running service has a state file in <workdir>/.gowe-services, outside
+// every task dir (so it is never bound into a container). Without
+// --keep-services a service must not outlive its worker: a service-mode
+// worker that starts on a work directory first stops what a dead worker
+// process left running there (crash, SIGKILL, shutdown wait expired). With
+// --keep-services the state file also records what a restarted worker needs
+// to take the service up again (serviceadopt.go). A state file names its
+// writer (host, boot, worker pid and start time), so a worker never touches
+// the services of another host, of an earlier boot, or of a worker process
+// that is still running: the sweep does not depend on being the only worker
+// on the work directory.
 
 // serviceStateDirName is the directory of the state files in the workdir. It
 // starts with a dot: never a task id, never a kept-dir base (validKeptBase).
@@ -30,12 +34,21 @@ const serviceStateDirName = ".gowe-services"
 // serviceStateSuffix ends the name "<task id>.json" of a state file.
 const serviceStateSuffix = ".json"
 
+// serviceWorkerFileName is the persistent worker id of a --keep-services
+// worker in the state directory (serviceworkerid.go). It ends in
+// serviceStateSuffix but is no state file: the sweep and the adoption skip it
+// (serviceStateFileNames), and validServiceTaskID refuses the task id
+// "worker", so no task's state file can have its name.
+const serviceWorkerFileName = "worker.json"
+
 // serviceSweepLockName is the lock file in the state directory that keeps two
 // start-up sweeps from running at once. It does not end in serviceStateSuffix.
 const serviceSweepLockName = ".sweep.lock"
 
-// serviceStateMaxBytes caps the size of a state file the sweep reads.
-const serviceStateMaxBytes = 4096
+// serviceStateMaxBytes caps the size of a state file the sweep reads (64 KiB:
+// room for the task dir, the image digest and 64 GPUs, each with its device
+// id and its status entry).
+const serviceStateMaxBytes = 64 * 1024
 
 // leftoverServiceStopWait is how long the start-up sweep waits after SIGTERM
 // before it sends SIGKILL to a left-behind service's process group. A
@@ -73,12 +86,36 @@ type serviceState struct {
 	BootID          string `json:"boot_id"`
 	WorkerPID       int    `json:"worker_pid"`
 	WorkerStartTime uint64 `json:"worker_start_time"`
+
+	// What a restarted --keep-services worker needs to take the service up
+	// again (serviceadopt.go). Optional: a file without them (an older
+	// worker's) is still valid for the sweep, but is never adopted.
+	TaskDir          string             `json:"task_dir,omitempty"`    // absolute
+	GPUDevices       []string           `json:"gpu_devices,omitempty"` // ledger device ids the service holds
+	GPUs             []model.ServiceGPU `json:"gpus,omitempty"`        // as reported in its status
+	ImageSHA256      string             `json:"image_sha256,omitempty"`
+	Scheme           string             `json:"scheme,omitempty"`
+	StopGraceSeconds int                `json:"stop_grace_seconds,omitempty"`
+	ReadyAt          *time.Time         `json:"ready_at,omitempty"` // first ready; written again when it becomes ready
+}
+
+// serviceStateInfo is what a state file records about a service besides its
+// process and its writer (recordServiceState).
+type serviceStateInfo struct {
+	port             int
+	taskDir          string // absolute
+	gpuDevices       []string
+	gpus             []model.ServiceGPU
+	imageSHA256      string
+	scheme           string
+	stopGraceSeconds int
 }
 
 // validServiceTaskID reports whether id may name a state file (and a service
-// task dir): one or more of [A-Za-z0-9._-], not starting with a dot.
+// task dir): one or more of [A-Za-z0-9._-], not starting with a dot, and not
+// "worker" (whose state file would be the persistent worker id file).
 func validServiceTaskID(id string) bool {
-	if id == "" || id[0] == '.' {
+	if id == "" || id[0] == '.' || id+serviceStateSuffix == serviceWorkerFileName {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -150,9 +187,9 @@ func (w *Worker) initServiceState() error {
 	return nil
 }
 
-// writeServiceState writes st to <dir>/<task id>.json atomically (a temp file
-// of mode 0600 in the same directory, fsync, rename) and syncs the directory
-// (best effort).
+// writeServiceState writes st to <dir>/<task id>.json atomically
+// (writeFileAtomic). Content larger than serviceStateMaxBytes is refused:
+// readServiceState would not read it.
 func writeServiceState(dir string, st serviceState) error {
 	if !validServiceTaskID(st.TaskID) {
 		return fmt.Errorf("service state: task id %q cannot name a state file", st.TaskID)
@@ -161,20 +198,33 @@ func writeServiceState(dir string, st serviceState) error {
 	if err != nil {
 		return fmt.Errorf("service state: %w", err)
 	}
+	if len(data) > serviceStateMaxBytes {
+		return fmt.Errorf("service state: %d bytes, more than the %d a state file may have", len(data), serviceStateMaxBytes)
+	}
+	if err := writeFileAtomic(dir, st.TaskID+serviceStateSuffix, data); err != nil {
+		return fmt.Errorf("service state: %w", err)
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to <dir>/<name> atomically (a temp file of mode
+// 0600 in the same directory, fsync, rename) and syncs the directory (best
+// effort).
+func writeFileAtomic(dir, name string, data []byte) error {
 	// The temporary name starts with a dot and does not end in ".json": the
 	// sweep never reads it.
-	tmp, err := os.CreateTemp(dir, "."+st.TaskID+serviceStateSuffix+".tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("service state: %w", err)
+		return err
 	}
-	name := tmp.Name()
+	tmpName := tmp.Name()
 	if err := writeSyncClose(tmp, data); err != nil {
-		_ = os.Remove(name)
-		return fmt.Errorf("service state: %w", err)
+		_ = os.Remove(tmpName)
+		return err
 	}
-	if err := os.Rename(name, serviceStatePath(dir, st.TaskID)); err != nil {
-		_ = os.Remove(name)
-		return fmt.Errorf("service state: %w", err)
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+		_ = os.Remove(tmpName)
+		return err
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
@@ -214,27 +264,9 @@ func removeServiceState(dir, taskID string) error {
 // writing worker (pid above 1, start time).
 func readServiceState(path string) (serviceState, error) {
 	var st serviceState
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	data, err := readSmallRegularFile(path, serviceStateMaxBytes)
 	if err != nil {
 		return st, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return st, err
-	}
-	if !fi.Mode().IsRegular() {
-		return st, fmt.Errorf("not a regular file (%s)", fi.Mode().Type())
-	}
-	if fi.Size() > serviceStateMaxBytes {
-		return st, fmt.Errorf("larger than %d bytes", serviceStateMaxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, serviceStateMaxBytes+1))
-	if err != nil {
-		return st, err
-	}
-	if len(data) > serviceStateMaxBytes {
-		return st, fmt.Errorf("larger than %d bytes", serviceStateMaxBytes)
 	}
 	if err := json.Unmarshal(data, &st); err != nil {
 		return st, err
@@ -251,37 +283,91 @@ func readServiceState(path string) (serviceState, error) {
 	return st, nil
 }
 
+// readSmallRegularFile reads path: a regular file only (never through a
+// symlink, never blocking on a FIFO) of at most limit bytes.
+func readSmallRegularFile(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file (%s)", fi.Mode().Type())
+	}
+	if fi.Size() > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	return data, nil
+}
+
 // recordServiceState writes the state file of the service of task taskID
-// with process pid. The process's start time and process group come from
-// /proc/<pid>/stat; done (the handle's Done) still open after that read
-// proves the pid was still the service's (not reaped, so not reused). An
-// error means no state file was written (logged by the caller; the service
-// runs anyway).
-func (w *Worker) recordServiceState(taskID string, pid, port int, launched time.Time, done <-chan struct{}) error {
+// with process pid, and returns what it wrote. The process's start time and
+// process group come from /proc/<pid>/stat; done (the handle's Done) still
+// open after that read proves the pid was still the service's (not reaped,
+// so not reused). An error means no state file was written (logged by the
+// caller; the service runs anyway).
+func (w *Worker) recordServiceState(taskID string, pid int, launched time.Time, done <-chan struct{}, info serviceStateInfo) (serviceState, error) {
 	if w.svcStateDir == "" {
-		return errors.New("service state: no state directory")
+		return serviceState{}, errors.New("service state: no state directory")
 	}
 	ps, err := readProcStat(pid)
 	if err != nil {
-		return fmt.Errorf("service state: read process %d: %w", pid, err)
+		return serviceState{}, fmt.Errorf("service state: read process %d: %w", pid, err)
 	}
 	select {
 	case <-done:
-		return errors.New("service state: the process has already exited")
+		return serviceState{}, errors.New("service state: the process has already exited")
 	default:
 	}
-	return writeServiceState(w.svcStateDir, serviceState{
-		TaskID:          taskID,
-		PID:             pid,
-		PGID:            ps.pgrp,
-		StartTime:       ps.startTime,
-		Port:            port,
-		LaunchedAt:      launched.UTC(),
-		HostID:          w.svcIdent.hostID,
-		BootID:          w.svcIdent.bootID,
-		WorkerPID:       w.svcIdent.pid,
-		WorkerStartTime: w.svcIdent.startTime,
-	})
+	st := serviceState{
+		TaskID:           taskID,
+		PID:              pid,
+		PGID:             ps.pgrp,
+		StartTime:        ps.startTime,
+		Port:             info.port,
+		LaunchedAt:       launched.UTC(),
+		TaskDir:          info.taskDir,
+		GPUDevices:       append([]string(nil), info.gpuDevices...),
+		GPUs:             append([]model.ServiceGPU(nil), info.gpus...),
+		ImageSHA256:      info.imageSHA256,
+		Scheme:           info.scheme,
+		StopGraceSeconds: info.stopGraceSeconds,
+	}
+	w.setStateWriter(&st)
+	if err := writeServiceState(w.svcStateDir, st); err != nil {
+		return serviceState{}, err
+	}
+	return st, nil
+}
+
+// setStateWriter records this worker process as the writer of st.
+func (w *Worker) setStateWriter(st *serviceState) {
+	st.HostID = w.svcIdent.hostID
+	st.BootID = w.svcIdent.bootID
+	st.WorkerPID = w.svcIdent.pid
+	st.WorkerStartTime = w.svcIdent.startTime
+}
+
+// persistServiceReadyAt writes the state file st again with ready_at set to
+// at (the service's first ready), so a worker that takes it up after a
+// restart does not give it a new start timeout. A failure is logged (WARN).
+func (w *Worker) persistServiceReadyAt(st serviceState, at time.Time) {
+	t := at.UTC()
+	st.ReadyAt = &t
+	if err := writeServiceState(w.svcStateDir, st); err != nil {
+		w.logger.Warn("service state file not updated with the service's ready time", "task_id", st.TaskID, "error", err)
+	}
 }
 
 // lockServiceSweep takes the sweep lock (<state dir>/.sweep.lock, flock
@@ -324,19 +410,13 @@ func (w *Worker) sweepLeftoverServices() {
 	}
 	defer func() { _ = unlockFile(lock) }()
 
-	entries, err := os.ReadDir(w.svcStateDir)
+	names, err := serviceStateFileNames(w.svcStateDir)
 	if err != nil {
 		w.logger.Warn("not looking for services left behind by an earlier worker process", "dir", w.svcStateDir, "error", err)
 		return
 	}
 	otherHost := 0
-	for _, e := range entries {
-		name := e.Name()
-		// Regular "<task id>.json" files only: no lock file, no temporary
-		// file, no symlink, no directory.
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, serviceStateSuffix) || !e.Type().IsRegular() {
-			continue
-		}
+	for _, name := range names {
 		if w.sweepServiceState(name) {
 			otherHost++
 		}
@@ -344,6 +424,60 @@ func (w *Worker) sweepLeftoverServices() {
 	if otherHost > 0 {
 		w.logger.Info("service state files of another host or an earlier boot left alone", "dir", w.svcStateDir, "count", otherHost)
 	}
+}
+
+// serviceStateFileNames lists the state files of the state directory dir:
+// regular "<task id>.json" files only (no lock file, no temporary file, no
+// symlink, no directory, and not the persistent worker id file worker.json).
+func serviceStateFileNames(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, serviceStateSuffix) || !e.Type().IsRegular() ||
+			name == serviceWorkerFileName {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+// stateWriter says who wrote a state file, as far as this worker can tell.
+type stateWriter int
+
+const (
+	// stateWriterElsewhere: written on another host or in another boot;
+	// never acted on.
+	stateWriterElsewhere stateWriter = iota + 1
+	// stateWriterRunning: this host and boot, and the writing worker process
+	// still runs (same pid and start time): it owns the service.
+	stateWriterRunning
+	// stateWriterGone: this host and boot, and the writing worker process is
+	// gone.
+	stateWriterGone
+)
+
+// stateWriterOf judges the writer of st against this worker's identity.
+func (w *Worker) stateWriterOf(st serviceState) stateWriter {
+	if st.HostID != w.svcIdent.hostID || st.BootID != w.svcIdent.bootID || w.svcIdent.bootID == "" || w.svcIdent.hostID == "" {
+		return stateWriterElsewhere
+	}
+	if ws, err := readProcStat(st.WorkerPID); err == nil && ws.startTime == st.WorkerStartTime {
+		return stateWriterRunning
+	}
+	return stateWriterGone
+}
+
+// serviceProcessRuns reports whether the process st records still runs: a
+// process with the same pid, start time and process group, leading that group
+// (pid = pgid). A pid match alone is never enough.
+func serviceProcessRuns(st serviceState) bool {
+	ps, err := readProcStat(st.PID)
+	return err == nil && st.PID == st.PGID && ps.startTime == st.StartTime && ps.pgrp == st.PGID
 }
 
 // sweepServiceState handles the state file name of the state dir:
@@ -373,15 +507,15 @@ func (w *Worker) sweepServiceState(name string) (otherHost bool) {
 		w.logger.Warn("ignoring a service state file whose name does not match its task id", "path", path, "task_id", st.TaskID)
 		return false
 	}
-	if st.HostID != w.svcIdent.hostID || st.BootID != w.svcIdent.bootID || w.svcIdent.bootID == "" {
+	switch w.stateWriterOf(st) {
+	case stateWriterElsewhere:
 		return true
-	}
-	if ws, err := readProcStat(st.WorkerPID); err == nil && ws.startTime == st.WorkerStartTime {
+	case stateWriterRunning:
 		w.logger.Info("service state file of a running worker process left alone", "task_id", st.TaskID, "worker_pid", st.WorkerPID)
 		return false
 	}
-	if ps, err := readProcStat(st.PID); err == nil && st.PID == st.PGID && ps.startTime == st.StartTime && ps.pgrp == st.PGID {
-		killed := stopProcessGroup(st.PGID, leftoverServiceStopWait)
+	if serviceProcessRuns(st) {
+		killed := stopProcessGroup(st, leftoverServiceStopWait)
 		w.logger.Warn("stopped a service left behind by an earlier worker process",
 			"task_id", st.TaskID, "pid", st.PID, "port", st.Port, "launched_at", st.LaunchedAt, "worker_pid", st.WorkerPID, "killed", killed)
 	} else {
@@ -393,10 +527,16 @@ func (w *Worker) sweepServiceState(name string) (otherHost bool) {
 	return false
 }
 
-// stopProcessGroup sends SIGTERM to process group pgid, waits up to wait for
-// it to be gone and sends SIGKILL if it is still there. It reports whether
-// SIGKILL was sent.
-func stopProcessGroup(pgid int, wait time.Duration) bool {
+// stopProcessGroup sends SIGTERM to the process group of the service st
+// records (verified by the caller: serviceProcessRuns), waits up to wait for
+// it to be gone and sends SIGKILL if it is still there. Right before the
+// SIGKILL it verifies again, as before the SIGTERM: the recorded leader (pid,
+// start time, process group) still there gets it with its group; once the
+// leader is gone, only what is left of its own group does
+// (killGroupLeftovers), never a newer group that reuses the id. It reports
+// whether SIGKILL was sent.
+func stopProcessGroup(st serviceState, wait time.Duration) bool {
+	pgid := st.PGID
 	if pgid <= 1 {
 		return false
 	}
@@ -410,5 +550,9 @@ func stopProcessGroup(pgid int, wait time.Duration) bool {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return syscall.Kill(-pgid, syscall.SIGKILL) == nil
+	if serviceProcessRuns(st) {
+		return syscall.Kill(-pgid, syscall.SIGKILL) == nil
+	}
+	killed, _ := killGroupLeftovers(pgid, st.StartTime)
+	return killed
 }

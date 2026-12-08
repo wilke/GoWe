@@ -103,6 +103,7 @@ At registration the worker also reports the host's physical CPU and memory total
 | `--service-mode` | `false` | Run long-lived services (`gowe:Service` tasks) only, at most `--concurrency` (≤ 64) at once. Linux only. See [Service Mode](#service-mode-1) |
 | `--service-port-range` | `20000-20999` | Ports given to services, `LO-HI` within 1024-65535, at least `--concurrency` ports; keep the ranges of workers on one host disjoint. Only with `--service-mode` |
 | `--advertise-host` | hostname | Host name or address reported as the services' `host` (checked with the server's host rule). Only with `--service-mode` |
+| `--keep-services` | `false` | A shutdown leaves running services running and the next start of the worker on the same `--workdir` takes them up again. Only with `--service-mode`; needs a server of GoWe 0.35.0 or later. See [Keeping services across a restart](#keeping-services-across-a-restart) |
 
 #### Reference Data Pre-staging
 
@@ -773,8 +774,9 @@ with a `failed` or `cancelled` kept-dir marker, never removed as after a success
 left; the worker waits until the process has exited before it reports. A service is stopped on every path once
 launched, also when the worker hits an internal error.
 
-**Shutdown.** In this version a worker shutdown (SIGINT/SIGTERM) stops every service as above and reports it FAILED
-(SKIPPED if the server asks to stop it meanwhile); services are not kept across a worker restart. A service not yet
+**Shutdown.** Without `--keep-services` a worker shutdown (SIGINT/SIGTERM) stops every service as above and reports it
+FAILED (SKIPPED if the server asks to stop it meanwhile); with it, see
+[Keeping services across a restart](#keeping-services-across-a-restart). A service not yet
 launched when the shutdown or a cancel arrives is never launched. The worker waits up to 630 s (the largest possible
 `stop_grace`, 600 s, plus 30 s; instead of the batch 60 s), returning as soon as all services have ended, then
 deregisters. If the wait expires with services still running, it SIGKILLs their process groups first and logs one
@@ -791,7 +793,7 @@ without reporting them (they stay RUNNING on the server until force-released, as
 **Worker crash.** If the worker dies without stopping its services (crash, SIGKILL), they keep running with nothing
 watching them. The next start of a service-mode worker on the same `--workdir` stops them before it registers. It
 reads the state directory `<workdir>/.gowe-services` (regular `<task id>.json` files only, never through a symlink,
-at most 4 KiB, the file name must be `<task id>.json` of the task id inside, which must be `[A-Za-z0-9._-]+` not
+at most 64 KiB, the file name must be `<task id>.json` of the task id inside, which must be `[A-Za-z0-9._-]+` not
 starting with a dot; anything else is left with a WARN), under a lock (`<workdir>/.gowe-services/.sweep.lock`) that
 keeps two such sweeps from running at once, and for each file:
 
@@ -812,10 +814,120 @@ them.
 
 Under **systemd**, set `TimeoutStopSec=` to at least 630 s, so the shutdown can stop every service within its grace
 before systemd escalates, and keep `KillMode=control-group` (the default), so a service left behind is killed with
-the unit even if the worker could not stop it.
+the unit even if the worker could not stop it. (With `--keep-services` this is different, see below.)
 
 **Logs.** The worker logs at INFO when a service is launched (task, port, pid, devices, image, log dir), becomes
 ready, changes state, is being stopped and has stopped; a service that exits or needs SIGKILL is logged at WARN.
+
+### Keeping services across a restart
+
+With `--keep-services` (only with `--service-mode`) a worker can be stopped and started again, for example for an
+upgrade, while its model servers keep running; after the start it owns them again, under the same worker record.
+
+```bash
+gowe-worker --server https://gowe.example.org --group llm \
+  --runtime apptainer --image-dir /scout/containers \
+  --worker-key-file /etc/gowe/worker.key \
+  --service-mode --keep-services --concurrency 2 --gpu \
+  --workdir /var/lib/gowe-worker-llm
+```
+
+**Requirements.** A server of GoWe 0.35.0 or later (#400). The work directory must be this worker's alone: at start
+the worker must get the work directory's owner lock with no other worker process sharing it, and no state file in
+`<workdir>/.gowe-services` may have been written by a worker process that still runs; otherwise it refuses to start
+(two workers must never take up the same services). Do not start any other service-mode worker on that directory
+while this one is down: its start-up sweep would stop the services kept for this one.
+
+**Registration.** The worker registers with `"resumable": true` and, from `<workdir>/.gowe-services/worker.json`
+(mode 0600; written after every registration except one whose start is refused, see below; used only when the worker
+name, group and host id are the same; removed after a clean deregistration), the id of its worker record
+(`"worker_id"`). The server answers with an
+incarnation, which the worker sends on every later request (`X-Worker-Incarnation`; it is never logged), and with
+`"resumed": true` when it took the record up again with its running services (same name, group, host id, and the same
+worker key or one that no longer works; see the server's rules).
+
+**Shutdown.** Every running service is left running: not stopped, not reported, its state file kept (it also records
+the task dir, the GPU devices and GPUs, the image digest, scheme, stop grace and when it was first ready). Its process
+runs on in its own process group, writing to its log files. The heartbeats go on listing it (`running_tasks` and
+`services`) until the last one, the worker logs one INFO line naming the kept task ids and does **not** deregister. A
+service the server asked to stop (also when the request arrives during the shutdown) is stopped and reported as
+without the flag; so is one without a state file, and one whose process exits just as the worker shuts down is
+reported FAILED with its exit code as usual. A second SIGINT/SIGTERM does not kill the kept services (it does kill a
+service whose launch is still in progress, as it has no state file yet). A worker that got no incarnation (an older
+server), or that could not write `worker.json` (one WARN at the start), stops its services and deregisters as
+without the flag: its next start could not take them up.
+
+**Start.** Before its first heartbeat and checkout the worker asks the server which services it still holds the worker
+responsible for (`GET /api/v1/workers/{id}/services`). A failed request is retried (after 1 s, 2 s, 4 s, ... at most
+15 s apart) for up to 2 minutes; a 4xx answer other than 408/429 is not retried. If it still fails, the worker logs one
+ERROR (worker id, number of state files), leaves every service and state file as it is, does not deregister and exits
+with a non-zero status; the next start tries again (meanwhile the server sees a silent worker and marks its services
+lost, it does not fail them). A shutdown during the request leaves everything as it is as well. Otherwise the worker
+matches the server's list with its state files:
+
+- a service whose state file was written on this host in this boot and whose process still runs (same pid, start
+  time and process group, leading it) is taken up: the same port, exactly the recorded GPU devices, a slot of
+  `--concurrency`; it is supervised again as usual (health checks, server stop requests); one that was ready before
+  gets no new start timeout (it turns `unhealthy` after `failure_threshold` failed checks and is never stopped for
+  that), one that never was gets what is left of its start timeout since its launch (at least 1 s). The scheme and stop
+  grace come from the state file when they are valid for the hint, else from the task. A stop request or a submission
+  that ended meanwhile is carried out by the first heartbeat's answer;
+- a service whose process has gone is reported FAILED (`process gone while the worker was down`) once what is left of
+  its process group has been SIGKILLed; so is one whose state file was written on this host in an earlier boot
+  (nothing is signalled, the file is removed); one without a state file is reported FAILED (`no state file: this
+  worker cannot manage it`, with a WARN: a process may still run that the worker cannot find); one that cannot be
+  taken up (port or GPU device already held, no free slot, GPUs without `--gpu`, GPU devices and GPUs of the state
+  file not naming the same devices, state file not rewritable for the new worker process, ...) is stopped and reported
+  FAILED;
+- a state file the server does not list is handled like the start-up sweep (its process stopped, the file removed);
+  one of this host and an earlier boot is just removed. State files of another host are left alone.
+
+All these stops (they run at the same time, each bounded as in the sweep) have ended before the first checkout, so no
+GPU or port such a process still holds is handed out; the FAILED reports follow in the background. When the leader
+of a taken-up service ends (by itself or when it is stopped), what is left of its process group is SIGKILLed before
+its GPUs, port and state file are released, as for a launched service.
+
+**Not taken up again.** When the server registers the worker as a **new** worker although `worker.json` named its
+earlier record (record removed, renamed worker, key changed while the old one still works, GPU inventory not
+containing the old one, a server that cannot resume), the server does **not** fail the services of the old record:
+they stay RUNNING (lost) and charged there until force-released, and the new record cannot use their GPUs. So:
+
+- if a kept service of this host and boot still runs, the worker does not stop it: it deregisters the record it just
+  got, logs one ERROR naming the old worker id, the task ids and the remedies, keeps `worker.json` and exits with a
+  non-zero status. Either fix the cause and start again (the same worker key, or the old key revoked; a GPU inventory
+  that contains the old one; a server that supports resuming), or, to give the services up, start the worker once
+  without `--keep-services` (its start-up sweep stops them) and then force-release them on the server (`gowe admin
+  force-release-service`);
+- if no kept service runs any more, the start-up sweep removes what is left, the new id is saved and the worker runs
+  as a new worker, with one WARN naming the old worker id: its services stay RUNNING on the server until
+  force-released.
+
+Without a `worker.json` (first start) the worker just registers and the start-up sweep stops what an earlier process
+left, as without the flag. An older server (no incarnation in its answer) gets one WARN; the worker then runs as a
+plain service-mode worker.
+
+**Limits.** The exit code of a taken-up service is unknown (the worker is not its parent): its FAILED report says `exit
+code unknown: the service was adopted after a worker restart`, with exit code -1. No tail of its stderr log is ever
+sent for it (the restarted worker no longer knows the submission's `secret_env` values, so it could not mask them):
+its FAILED reports name the path of the log on the worker host instead (`service stderr log on the worker host:
+<path>`). Its GPUs are known only by the devices recorded in its state file, so start the worker with the same
+`--gpu` / `--gpu-id`. If such a process is still there 10 s after SIGKILL, the worker logs one ERROR and leaves it:
+its GPU devices stay held by the worker and its state file is kept. A transient error reading its `/proc` entry never
+counts as its end (one WARN). Without `--keep-services` a restart stops services as before.
+
+**Superseded process.** If any request of the worker is answered 409 `this worker row was taken up by a newer
+registration`, a newer process of the same worker owns the record: this one logs one ERROR, leaves every service
+running for it, reports nothing, does not deregister and exits with a non-zero status.
+
+**Worker key rotation.** The record is taken up only with the key it was registered with, or when that key no longer
+works. So the order is: issue the new key, revoke (or disable) the old one, *then* restart the worker with the new
+key file. Restarting with a new key while the old one still works registers a new worker; while kept services still
+run, the worker then refuses to start (see above) until the old key is revoked.
+
+**systemd.** `KillMode=control-group` (the default) kills every process of the unit when it stops, the kept services
+included. Use `KillMode=process` for a `--keep-services` worker, so only the worker process is signalled; the
+services stay in the unit's control group and the next start of the unit takes them up. Keep `TimeoutStopSec=` at
+least 630 s for services that are stopped (on a server request) during a shutdown.
 
 ## Output Staging
 

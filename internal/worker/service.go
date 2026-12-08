@@ -36,9 +36,11 @@ import (
 // the listener on its port belongs to its own process tree. It ends FAILED
 // when the process exits or never becomes ready, SKIPPED when the server asks
 // to stop it (heartbeat cancel_tasks), and FAILED when the worker shuts down
-// (services are not kept across a worker restart in this version; the state
-// file and start-up sweep of servicestate.go stop what a dead worker left
-// running). Its task dir (mode 0700) is always kept, with a kept-dir marker.
+// (the state file and start-up sweep of servicestate.go stop what a dead
+// worker left running). With --keep-services a shutdown leaves the service
+// running instead (detached: not stopped, not reported) and the next start of
+// the worker takes it up again (serviceadopt.go). Its task dir (mode 0700) is
+// always kept, with a kept-dir marker once the service has ended.
 
 // Port range of services (--service-port-range).
 const (
@@ -94,9 +96,12 @@ var (
 	testHookAbandonService func(taskID string) bool
 )
 
-// errServiceAbandoned is returned by superviseService when
-// testHookAbandonService abandoned the service.
-var errServiceAbandoned = errors.New("service abandoned (test hook)")
+// errServiceAbandoned is returned by superviseService when it leaves the
+// service running at the worker's shutdown without stopping or reporting it,
+// its state file kept: detached (--keep-services, or a superseded worker
+// process; its registry entry stays, marked detached) or abandoned by
+// testHookAbandonService (its registry entry goes).
+var errServiceAbandoned = errors.New("service left running at the worker's shutdown")
 
 // serviceSettings are the resolved service-mode settings (New).
 type serviceSettings struct {
@@ -143,6 +148,10 @@ func ServiceConcurrencyError(concurrency int) error {
 	return nil
 }
 
+// KeepServicesNeedsServiceMode refuses --keep-services without
+// --service-mode (start-up error).
+const KeepServicesNeedsServiceMode = "--keep-services requires --service-mode"
+
 // resolveServiceSettings checks the service-mode requirements at start-up
 // and resolves the port range and the advertised host. Without ServiceMode it
 // only refuses service settings given anyway. hostname is the name sent at
@@ -151,6 +160,9 @@ func resolveServiceSettings(cfg Config, hostname, hostID string, inventory []mod
 	if !cfg.ServiceMode {
 		if cfg.AdvertiseHost != "" || cfg.ServicePortLo != 0 || cfg.ServicePortHi != 0 {
 			return serviceSettings{}, errors.New("--service-port-range and --advertise-host require --service-mode")
+		}
+		if cfg.KeepServices {
+			return serviceSettings{}, errors.New(KeepServicesNeedsServiceMode)
 		}
 		return serviceSettings{}, nil
 	}
@@ -275,6 +287,19 @@ type serviceEntry struct {
 	state       string
 	readyAt     *time.Time
 	detail      string
+
+	// detached: left running at the worker's shutdown (--keep-services). The
+	// entry stays for the rest of the worker process, so every heartbeat
+	// until the last lists the service (running_tasks and services);
+	// KillServices never signals it.
+	detached bool
+	// stateFile: a state file records the service (written after its launch,
+	// or taken up after a restart). Only such a service may be left running
+	// at the shutdown: the next start needs the file to find it.
+	stateFile bool
+	// stillOurs, when set (a service taken up after a restart), re-verifies
+	// right before a signal that pid is still the service's process.
+	stillOurs func() bool
 }
 
 // serviceRegistry holds the services of a service-mode worker, by task id:
@@ -335,6 +360,28 @@ func (r *serviceRegistry) update(taskID string, fn func(e *serviceEntry)) {
 	}
 }
 
+// adopt records e (a service taken up after a worker restart) under taskID
+// with the port it already holds, without the bind test (the service itself
+// holds the port). It refuses a task id already registered and a port another
+// entry holds. An empty state becomes starting.
+func (r *serviceRegistry) adopt(taskID string, e *serviceEntry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.entries[taskID]; ok {
+		return fmt.Errorf("service %s is already registered", taskID)
+	}
+	for id, other := range r.entries {
+		if other.port == e.port {
+			return fmt.Errorf("port %d is held by service %s of this worker", e.port, id)
+		}
+	}
+	if e.state == "" {
+		e.state = model.ServiceStateStarting
+	}
+	r.entries[taskID] = e
+	return nil
+}
+
 // remove drops taskID's entry, releasing its port.
 func (r *serviceRegistry) remove(taskID string) {
 	r.mu.Lock()
@@ -342,27 +389,64 @@ func (r *serviceRegistry) remove(taskID string) {
 	delete(r.entries, taskID)
 }
 
-// runningPIDs returns the process ids (= process group ids) of the services
-// whose process has been launched and not yet reaped (nil on a nil registry).
-func (r *serviceRegistry) runningPIDs() []int {
+// removeUnlessDetached drops taskID's entry unless it is detached (a service
+// left running at the worker's shutdown stays listed).
+func (r *serviceRegistry) removeUnlessDetached(taskID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[taskID]; ok && !e.detached {
+		delete(r.entries, taskID)
+	}
+}
+
+// detachedIDs returns the sorted task ids of the detached services (nil on a
+// nil registry or when there is none).
+func (r *serviceRegistry) detachedIDs() []string {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var pids []int
-	for _, e := range r.entries {
-		if e.pid <= 1 || e.done == nil {
-			continue
-		}
-		select {
-		case <-e.done:
-		default:
-			pids = append(pids, e.pid)
+	var ids []string
+	for id, e := range r.entries {
+		if e.detached {
+			ids = append(ids, id)
 		}
 	}
-	sort.Ints(pids)
-	return pids
+	sort.Strings(ids)
+	return ids
+}
+
+// killTarget is a service process KillServices may signal.
+type killTarget struct {
+	pid       int
+	stillOurs func() bool
+}
+
+// killTargets returns the services whose process has been launched (or taken
+// up) and has not ended, sorted by pid, never a detached one; with spareKept,
+// not those with a state file that are not being stopped (state stopping):
+// at the shutdown of a worker that keeps its services, such a service is
+// being detached, while one without a state file (its launch in progress) is
+// stopped as without the flag. Nil on a nil registry.
+func (r *serviceRegistry) killTargets(spareKept bool) []killTarget {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []killTarget
+	for _, e := range r.entries {
+		if e.pid <= 1 || e.done == nil || e.detached || isClosed(e.done) {
+			continue
+		}
+		if spareKept && e.stateFile && e.state != model.ServiceStateStopping {
+			continue
+		}
+		out = append(out, killTarget{pid: e.pid, stillOurs: e.stillOurs})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out
 }
 
 // reports is the heartbeat's services list: one entry per registered
@@ -404,14 +488,24 @@ func (r *serviceRegistry) reports(host string) []model.ServiceReport {
 // and returns how many groups were signalled. For the second shutdown signal,
 // right before the process exits: the services are not reported (their state
 // files stay, and the next start of a worker on this work directory finds
-// their processes gone). A no-op without service mode.
+// their processes gone). A no-op without service mode. Services kept running
+// (detached: --keep-services, or a superseded worker process) are never
+// signalled; while the worker keeps its services a service with a state file
+// is signalled only when it is being stopped for another reason (state
+// stopping), as any other is being detached; one without a state file (its
+// launch in progress) is, as without the flag. A service taken up after a
+// restart is re-verified right before its signal.
 func (w *Worker) KillServices() int {
 	if !w.serviceMode || w.services == nil {
 		return 0
 	}
+	keeping := w.keepsServices() || w.superseded.Load()
 	n := 0
-	for _, pid := range w.services.runningPIDs() {
-		if syscall.Kill(-pid, syscall.SIGKILL) == nil {
+	for _, t := range w.services.killTargets(keeping) {
+		if t.stillOurs != nil && !t.stillOurs() {
+			continue
+		}
+		if syscall.Kill(-t.pid, syscall.SIGKILL) == nil {
 			n++
 		}
 	}
@@ -588,8 +682,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	if err != nil {
 		return w.reportFailure(ctx, task, err)
 	}
-	// Removed after the final report (deferred), which releases the port.
-	defer w.services.remove(task.ID)
+	// Removed after the final report (deferred), which releases the port;
+	// kept when the service was detached at the worker's shutdown.
+	defer w.services.removeUnlessDetached(task.ID)
 
 	job[spec.PortInput] = port
 	stderrPath := filepath.Join(taskDir, serviceStderrFile)
@@ -656,7 +751,22 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		testHookAfterServiceLaunch(task)
 	}
 	launched := time.Now()
-	if err := w.recordServiceState(task.ID, h.PID(), port, launched, h.Done()); err != nil {
+	info := serviceStateInfo{
+		port:             port,
+		gpus:             gpus,
+		imageSHA256:      imageSHA,
+		scheme:           spec.Scheme,
+		stopGraceSeconds: spec.StopGraceSeconds,
+	}
+	if abs, err := filepath.Abs(taskDir); err == nil {
+		info.taskDir = abs
+	}
+	if w.gpuLedger != nil {
+		// The ledger devices this service holds (none: no GPU access).
+		info.gpuDevices = gpu.Devices
+	}
+	st, err := w.recordServiceState(task.ID, h.PID(), launched, h.Done(), info)
+	if err != nil {
 		if isClosed(h.Done()) {
 			w.logger.Debug("service state file not written: the service has already exited", "task_id", task.ID)
 		} else {
@@ -664,6 +774,7 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		}
 	} else {
 		stateWritten = true
+		w.services.update(task.ID, func(e *serviceEntry) { e.stateFile = true })
 	}
 	image := cfg.ResolvedImage
 	if image == "" {
@@ -677,7 +788,11 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		"image", image,
 		"logs", filepath.Dir(stderrPath),
 	)
-	err = w.superviseService(ctx, task, spec, port, h, maskSet)
+	opts := superviseOpts{canDetach: stateWritten}
+	if stateWritten {
+		opts.onReady = func(at time.Time) { w.persistServiceReadyAt(st, at) }
+	}
+	err = w.superviseService(ctx, task, spec, port, h, maskSet, opts)
 	if errors.Is(err, errServiceAbandoned) {
 		abandoned = true
 		return nil
@@ -685,21 +800,70 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	return err
 }
 
+// superviseOpts are the differences in the supervision of a service.
+type superviseOpts struct {
+	// readyAt, when set, is when the service was first ready (a service
+	// taken up after a worker restart that was ready before): it gets no
+	// start timeout, and its health tracker starts with this ready time.
+	readyAt *time.Time
+	// launchedAt, when set, is when the service was launched (a service
+	// taken up after a worker restart): "since_launch" counts from it, and
+	// one never ready (no readyAt) gets only what is left of its start
+	// timeout, at least one second.
+	launchedAt time.Time
+	// canDetach: the service may be left running at the worker's shutdown
+	// (detachOnShutdown); false without a state file, which the next start
+	// needs to find it.
+	canDetach bool
+	// onReady, when set, is called once, when the service becomes ready for
+	// the first time (persists ready_at in its state file).
+	onReady func(at time.Time)
+}
+
 // superviseService checks the service's health until it ends: its process
 // exits (FAILED), it does not become ready in time (stopped, FAILED), another
 // process turns out to hold its port (stopped, FAILED), the server asks to
-// stop it (stopped, SKIPPED) or the worker shuts down (stopped, FAILED). It
-// returns the report's error.
-func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec model.ServiceSpec, port int, h toolexec.ServiceHandle, mask map[string]string) error {
+// stop it (stopped, SKIPPED) or the worker shuts down (stopped, FAILED; with
+// --keep-services detached instead: errServiceAbandoned, nothing stopped or
+// reported). It returns the report's error.
+func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec model.ServiceSpec, port int, h toolexec.ServiceHandle, mask map[string]string, opts superviseOpts) error {
 	checker := newHealthChecker(spec.Scheme, port, spec.Health)
 	tracker := newHealthTracker(spec.Health.FailureThreshold)
+	if opts.readyAt != nil {
+		at := opts.readyAt.UTC()
+		tracker.readyAt = &at
+	}
 	launched := time.Now()
+	if !opts.launchedAt.IsZero() {
+		launched = opts.launchedAt
+	}
 	pid := h.PID()
 
 	ticker := time.NewTicker(time.Duration(spec.Health.IntervalSeconds) * serviceTimeUnit)
 	defer ticker.Stop()
-	startTimer := time.NewTimer(time.Duration(spec.Health.StartTimeoutSeconds) * serviceTimeUnit)
-	defer startTimer.Stop()
+	// A service that was ready before a worker restart gets no new start
+	// timeout: its start timer is never armed (a nil channel never fires).
+	// One taken up that was never ready gets what is left of its own.
+	var startC <-chan time.Time
+	if opts.readyAt == nil {
+		timeout := time.Duration(spec.Health.StartTimeoutSeconds) * serviceTimeUnit
+		if !opts.launchedAt.IsZero() {
+			timeout = max(timeout-time.Since(opts.launchedAt), serviceTimeUnit)
+		}
+		startTimer := time.NewTimer(timeout)
+		defer startTimer.Stop()
+		startC = startTimer.C
+	}
+	// The process exited by itself: no longer advertised as ready while the
+	// report (with its retries) is under way.
+	exited := func() error {
+		w.services.update(task.ID, func(e *serviceEntry) { e.state = model.ServiceStateStopping })
+		if w.active.wasCancelled(task.ID) {
+			// Exited by itself just as the server asked to stop it.
+			return w.reportServiceStopped(ctx, task, h, false)
+		}
+		return w.reportServiceExited(ctx, task, h, mask)
+	}
 	// Checks run on their own goroutine, one at a time, so an exit or a stop
 	// request is seen at once; the one in flight is abandoned on return.
 	checkCtx, cancelChecks := context.WithCancel(context.Background())
@@ -712,17 +876,19 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 	for {
 		select {
 		case <-h.Done():
-			// Exited by itself: no longer advertised as ready while the report
-			// (with its retries) is under way.
-			w.services.update(task.ID, func(e *serviceEntry) { e.state = model.ServiceStateStopping })
-			if w.active.wasCancelled(task.ID) {
-				// Exited by itself just as the server asked to stop it.
-				return w.reportServiceStopped(ctx, task, h, false)
-			}
-			return w.reportServiceExited(ctx, task, h, mask)
+			return exited()
 
 		case <-ctx.Done():
 			if testHookAbandonService != nil && testHookAbandonService(task.ID) {
+				return errServiceAbandoned
+			}
+			if opts.canDetach && w.detachOnShutdown(task.ID) {
+				if isClosed(h.Done()) {
+					// It exited as the worker shuts down: reported as an
+					// exit, never left listed as running.
+					return exited()
+				}
+				w.detachService(task.ID, pid, port)
 				return errServiceAbandoned
 			}
 			if w.active.wasCancelled(task.ID) {
@@ -742,7 +908,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 			code := h.ExitCode()
 			return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 
-		case <-startTimer.C:
+		case <-startC:
 			if tracker.everReady() {
 				continue
 			}
@@ -753,9 +919,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 			if lastDetail != "" {
 				msg += " (last health check: " + redactSecrets(lastDetail, mask) + ")"
 			}
-			if tail := readServiceLogTail(h.StderrLog(), mask); tail != "" {
-				msg += "\nservice stderr (tail):\n" + tail
-			}
+			msg += serviceLogSection(h, mask)
 			code := h.ExitCode()
 			return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 
@@ -776,8 +940,12 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 				foreignChecks = 0
 			}
 			prev := tracker.state
+			wasReady := tracker.everReady()
 			state, changed := tracker.observe(r.ok, time.Now())
 			readyAt := tracker.readyAt
+			if !wasReady && tracker.everReady() && opts.onReady != nil {
+				opts.onReady(*readyAt)
+			}
 			w.services.update(task.ID, func(e *serviceEntry) {
 				if e.state == model.ServiceStateStopping {
 					return
@@ -803,10 +971,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 				w.logger.Warn("another process holds the service's port; it can never become ready", "task_id", task.ID, "port", port,
 					"detail", redactSecrets(r.detail, mask))
 				w.stopService(task.ID, h, "another process holds its port", spec.StopGraceSeconds)
-				msg := fmt.Sprintf("another process holds port %d", port)
-				if tail := readServiceLogTail(h.StderrLog(), mask); tail != "" {
-					msg += "\nservice stderr (tail):\n" + tail
-				}
+				msg := fmt.Sprintf("another process holds port %d", port) + serviceLogSection(h, mask)
 				code := h.ExitCode()
 				return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 			}
@@ -845,15 +1010,36 @@ func (w *Worker) reportServiceStopped(ctx context.Context, task *model.Task, h t
 }
 
 // reportServiceExited reports a service whose process exited on its own:
-// FAILED with its exit code and the tail of its stderr log.
+// FAILED with its exit code and the tail of its stderr log; for a service
+// taken up after a restart, adoptedExitNote (exit code -1) and where its log
+// is (serviceLogSection).
 func (w *Worker) reportServiceExited(ctx context.Context, task *model.Task, h toolexec.ServiceHandle, mask map[string]string) error {
 	code := h.ExitCode()
 	w.logger.Warn("service exited", "task_id", task.ID, "pid", h.PID(), "exit_code", code)
+	if _, adopted := h.(*adoptedHandle); adopted {
+		msg := adoptedExitNote + serviceLogSection(h, mask)
+		return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+	}
 	tail := readServiceLogTail(h.StderrLog(), mask)
 	if tail == "" {
 		tail = fmt.Sprintf("service exited with code %d and wrote nothing to stderr", code)
 	}
 	return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: tail})
+}
+
+// serviceLogSection is what a FAILED report says about the service's stderr
+// log, to be appended to its message: the tail ("" when the log is empty),
+// masked with mask. Never the tail of a service taken up after a restart:
+// the worker no longer knows its submission's secret values, so it could not
+// mask them; only where the log is on the worker host.
+func serviceLogSection(h toolexec.ServiceHandle, mask map[string]string) string {
+	if a, adopted := h.(*adoptedHandle); adopted {
+		return "\nservice stderr log on the worker host: " + a.logPath
+	}
+	if tail := readServiceLogTail(h.StderrLog(), mask); tail != "" {
+		return "\nservice stderr (tail):\n" + tail
+	}
+	return ""
 }
 
 // endServiceBeforeLaunch reports a service task that ends before its process
