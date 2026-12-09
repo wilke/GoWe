@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.36.0](https://github.com/wilke/GoWe/compare/v0.35.0...v0.36.0) (2026-12-09)
+
+
+### Features
+
+* storage credential for Shock staging by service identities ([#406](https://github.com/wilke/GoWe/issues/406)) ([1dbc4f1](https://github.com/wilke/GoWe/commit/1dbc4f1974bc553268cf7e9c4ecce143ed857473))
+* **worker:** Shock staging with the job's credential ([#405](https://github.com/wilke/GoWe/issues/405)) ([e40cd27](https://github.com/wilke/GoWe/commit/e40cd2767e2c45736b74ab1780e3a7c92dde711f))
+
+
+### Security
+
+* **worker:** the staging token is sent over http(s) only to listed hosts ([#403](https://github.com/wilke/GoWe/issues/403)) ([413a3e9](https://github.com/wilke/GoWe/commit/413a3e989ce4be6b801dbf5e49fc45640063a94d))
+
 ## [0.35.0](https://github.com/wilke/GoWe/compare/v0.34.0...v0.35.0) (2026-12-08)
 
 
