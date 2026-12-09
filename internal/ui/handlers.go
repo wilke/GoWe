@@ -634,6 +634,9 @@ func (ui *UI) HandleSubmissionList(w http.ResponseWriter, r *http.Request) {
 		for i, t := range tasks {
 			taskList[i] = *t
 		}
+		// The list template renders only each task's StepID and State (no
+		// runtime hints, no JSON): no scrub is needed here, unlike the
+		// detail page (scrubTasksForView).
 		sub.Tasks = taskList
 		sub.TaskSummary = model.ComputeTaskSummary(taskList)
 
@@ -681,6 +684,30 @@ func (ui *UI) HandleSubmissionList(w http.ResponseWriter, r *http.Request) {
 	ui.render(w, "submissions/list", data)
 }
 
+// scrubTasksForView returns tasks with every credential removed from their
+// runtime hints (RuntimeHints.ScrubSecrets on a copy: the submitter's token,
+// the storage credential and its host, delivered secrets; and the per-task
+// HTTP headers, which may carry one), safe to render into a page (the detail
+// page embeds the tasks as JSON for the DAG view). tasks and the hints they
+// point to are left untouched.
+func scrubTasksForView(tasks []model.Task) []model.Task {
+	out := make([]model.Task, len(tasks))
+	for i := range tasks {
+		out[i] = tasks[i]
+		if h := tasks[i].RuntimeHints; h != nil {
+			cp := *h
+			if h.StagerOverrides != nil {
+				so := *h.StagerOverrides
+				so.HTTPHeaders = nil
+				cp.StagerOverrides = &so
+			}
+			cp.ScrubSecrets()
+			out[i].RuntimeHints = &cp
+		}
+	}
+	return out
+}
+
 // HandleSubmissionDetail renders a single submission with its tasks.
 func (ui *UI) HandleSubmissionDetail(w http.ResponseWriter, r *http.Request) {
 	sess := SessionFromContext(r.Context())
@@ -695,6 +722,8 @@ func (ui *UI) HandleSubmissionDetail(w http.ResponseWriter, r *http.Request) {
 		ui.renderNotFound(w, "Submission not found")
 		return
 	}
+	// The page embeds the tasks (DAG view): never their credentials.
+	sub.Tasks = scrubTasksForView(sub.Tasks)
 
 	// Ownership check: non-admin users can only view their own submissions.
 	if sess != nil && !sess.IsAdmin() && sub.SubmittedBy != sess.Username {
@@ -977,7 +1006,8 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		}
 		hasToken := sess != nil && sess.Token != ""
 		service := sess != nil && model.IsServiceUsername(sess.Username)
-		if err := staging.CheckShockDestinationCaller(dest, hasToken, service); err != nil {
+		// The web UI has no storage_token (service identities cannot log in).
+		if err := staging.CheckShockDestinationCaller(dest, hasToken, service, false); err != nil {
 			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrForbidden)+": "+err.Error())), http.StatusSeeOther)
 			return
 		}

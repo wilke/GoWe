@@ -3,6 +3,7 @@ package tokencrypt
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -103,6 +104,46 @@ func TestDecryptLegacyV1NoAAD(t *testing.T) {
 		if got != "legacy-secret" {
 			t.Fatalf("v1 round-trip mismatch: got %q", got)
 		}
+	}
+}
+
+// TestDecryptStrict: only the AAD-bound v2 format decrypts; a v1 blob and a
+// plaintext value are errors (Decrypt keeps accepting both), and no error
+// contains the value.
+func TestDecryptStrict(t *testing.T) {
+	c := testCipher(t)
+	enc, err := c.Encrypt("strict-secret", "submission.storage_token:sub_A")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if got, err := c.DecryptStrict(enc, "submission.storage_token:sub_A"); err != nil || got != "strict-secret" {
+		t.Fatalf("DecryptStrict(v2) = %q, %v", got, err)
+	}
+	if _, err := c.DecryptStrict(enc, "submission.storage_token:sub_B"); err == nil {
+		t.Error("DecryptStrict with the wrong AAD succeeded")
+	}
+	if got, err := c.DecryptStrict("", "ctx"); err != nil || got != "" {
+		t.Errorf("DecryptStrict(\"\") = %q, %v", got, err)
+	}
+
+	nonce := make([]byte, c.aead.NonceSize())
+	v1 := markerV1 + base64.StdEncoding.EncodeToString(c.aead.Seal(nonce, nonce, []byte("legacy-secret"), nil))
+	for name, v := range map[string]string{"v1 blob": v1, "plaintext": "plain-secret-value"} {
+		got, err := c.DecryptStrict(v, "ctx")
+		if err == nil || !errors.Is(err, ErrNotCurrentFormat) {
+			t.Errorf("%s: DecryptStrict = %q, %v; want ErrNotCurrentFormat", name, got, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret") && strings.Contains(err.Error(), v) {
+			t.Errorf("%s: error contains the value: %v", name, err)
+		}
+		if _, err := c.Decrypt(v, "ctx"); err != nil {
+			t.Errorf("%s: the lenient Decrypt changed: %v", name, err)
+		}
+	}
+
+	if !HasMarkerPrefix("enc:v9:anything") || !HasMarkerPrefix(enc) || HasMarkerPrefix("encrypted") {
+		t.Error("HasMarkerPrefix")
 	}
 }
 

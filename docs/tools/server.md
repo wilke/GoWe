@@ -774,6 +774,22 @@ Response (201):
 }
 ```
 
+Other request fields (`output_destination`, `secrets`, `secrets_retention`) are listed in
+[API_GUIDE.md](../API_GUIDE.md). **`storage_token`** (service identities only): the
+service's own Shock secret (8-4096 bytes, printable ASCII, no white space, not starting
+with `enc:`), bound to the one Shock host given as **`storage_host`** (required with it,
+refused without it; normalised like `--shock-host`), stored encrypted with the submission
+(`submissions.storage_token`, same `--token-key-file` / `--allow-plaintext-tokens` rule as
+the user token, but read only in the current AAD-bound format; `submissions.storage_host`
+in plain text) and given only to the worker tasks that stage through Shock on that host. A
+caller that is not a service identity gets `403`, a bad form, a missing `storage_host`, a
+`shock://` `output_destination` on another host or a service workflow (`gowe:Service`)
+`400`; the answer carries `"storage_credential": true` when it was stored; it is never
+returned or logged and is purged with the submission's secrets. Under a `keep` secrets
+retention it is still cleared, alone, once the default retention's TTL (`ttl:<d>`, else
+720h) has passed since the submission ended. See
+[authentication.md](../security/authentication.md#storage-credential-service-identities).
+
 **Dry run** — validate inputs without executing:
 
 ```bash

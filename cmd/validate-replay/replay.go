@@ -28,7 +28,7 @@ type workflowRow struct {
 
 // submissionRow is the subset of the submissions table this tool needs.
 // Note what is deliberately NOT read: secrets, secret_names, user_token,
-// token_expiry, auth_provider. Those columns are never selected by the
+// storage_token, token_expiry, auth_provider. Those columns are never selected by the
 // queries in this file.
 type submissionRow struct {
 	ID              string

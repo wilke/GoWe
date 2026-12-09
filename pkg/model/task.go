@@ -239,6 +239,21 @@ type StagerOverrides struct {
 
 	// HTTPCredential overrides credentials for this task.
 	HTTPCredential *HTTPCredential `json:"http_credential,omitempty"`
+
+	// StorageCredential is the submission's storage credential (a service
+	// identity's Shock secret, Submission.StorageToken). The worker uses it
+	// for Shock staging only: never for http(s) or ws:// staging, never in
+	// a tool's environment, never for a blessing decision. Attached by the
+	// scheduler only to worker tasks that stage through Shock; encrypted at
+	// rest and scrubbed like HTTPCredential.
+	StorageCredential string `json:"storage_credential,omitempty"`
+
+	// StorageCredentialHost is the one Shock host ("host" or "host:port",
+	// Submission.StorageHost) StorageCredential may be sent to: the worker
+	// sends it nowhere else and refuses a task whose Shock locations or
+	// destination name another host. Not secret, but set and scrubbed
+	// together with StorageCredential.
+	StorageCredentialHost string `json:"storage_credential_host,omitempty"`
 }
 
 // HTTPCredential holds authentication for HTTP requests.
@@ -284,10 +299,11 @@ func (h *RuntimeHints) GPUCount() int {
 }
 
 // ScrubSecrets removes every secret-bearing value from the hints in place:
-// the task-embedded copies of the submission's secrets and the delegated
-// HTTP credential. Metadata (SecretInputs, SecretEnvNames) is kept. Call it
-// whenever a task reaches a terminal state or a submission's secrets are
-// purged, on every path that persists the task afterwards.
+// the task-embedded copies of the submission's secrets, the delegated
+// HTTP credential and the storage credential. Metadata (SecretInputs,
+// SecretEnvNames) is kept. Call it whenever a task reaches a terminal state
+// or a submission's secrets are purged, on every path that persists the task
+// afterwards.
 func (h *RuntimeHints) ScrubSecrets() {
 	if h == nil {
 		return
@@ -295,5 +311,7 @@ func (h *RuntimeHints) ScrubSecrets() {
 	h.Secrets = nil
 	if h.StagerOverrides != nil {
 		h.StagerOverrides.HTTPCredential = nil
+		h.StagerOverrides.StorageCredential = ""
+		h.StagerOverrides.StorageCredentialHost = ""
 	}
 }

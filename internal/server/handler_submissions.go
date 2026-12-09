@@ -18,6 +18,7 @@ import (
 	"github.com/me/gowe/internal/groupacl"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/internal/store"
+	"github.com/me/gowe/internal/tokencheck"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
@@ -88,6 +89,10 @@ type submissionResponse struct {
 	// enforce, which rejects with 400), but the values did not match their
 	// declared CWL types. Only ever set by handleCreateSubmission.
 	Warnings []model.FieldError `json:"warnings,omitempty"`
+	// StorageCredential is true in the create answer when a storage_token
+	// was stored with the submission (the token itself is never returned).
+	// Only ever set by handleCreateSubmission.
+	StorageCredential bool `json:"storage_credential,omitempty"`
 }
 
 func newSubmissionResponse(sub *model.Submission) *submissionResponse {
@@ -157,6 +162,13 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		OutputDestination string            `json:"output_destination"`
 		Secrets           map[string]string `json:"secrets"`
 		SecretsRetention  string            `json:"secrets_retention"`
+		// StorageToken is a service identity's storage credential (its
+		// own Shock secret). Present (even empty) = sent.
+		StorageToken *string `json:"storage_token"`
+		// StorageHost is the one Shock host (host or host:port) the
+		// storage credential may be sent to: required with StorageToken,
+		// refused without it.
+		StorageHost *string `json:"storage_host"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -172,6 +184,63 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 			Message: "Invalid JSON body: " + err.Error(),
 		})
 		return
+	}
+
+	// storage_token: accepted only from a service identity (users stage with
+	// their provider token, anonymous callers have no principal to own the
+	// data). Never logged, never echoed; messages never contain it.
+	var storageToken string
+	if req.StorageToken != nil {
+		if !isServiceCaller(userCtx) {
+			s.logger.Warn("submission refused: storage_token from a caller that is not a service identity",
+				"user", userCtx.User.Username)
+			respondError(w, reqID, http.StatusForbidden, &model.APIError{
+				Code:    model.ErrForbidden,
+				Message: model.StorageTokenServiceOnly,
+			})
+			return
+		}
+		if err := model.ValidateStorageToken(*req.StorageToken); err != nil {
+			respondError(w, reqID, http.StatusBadRequest,
+				model.NewValidationError(err.Error(), model.FieldError{Field: "storage_token", Message: err.Error()}))
+			return
+		}
+		storageToken = *req.StorageToken
+	}
+	// storage_host: the one Shock host the storage credential is bound to,
+	// normalised like the workers' --shock-host allow-list (lower case,
+	// default port dropped). Required with storage_token, refused without.
+	var storageHost string
+	switch {
+	case req.StorageToken != nil && (req.StorageHost == nil || *req.StorageHost == ""):
+		respondError(w, reqID, http.StatusBadRequest,
+			model.NewValidationError(model.StorageHostRequired, model.FieldError{Field: "storage_host", Message: model.StorageHostRequired}))
+		return
+	case req.StorageToken == nil && req.StorageHost != nil:
+		respondError(w, reqID, http.StatusBadRequest,
+			model.NewValidationError(model.StorageHostWithoutToken, model.FieldError{Field: "storage_host", Message: model.StorageHostWithoutToken}))
+		return
+	case req.StorageToken != nil:
+		h, err := staging.NormalizeShockHost(*req.StorageHost)
+		if err != nil {
+			msg := "storage_host: " + err.Error()
+			respondError(w, reqID, http.StatusBadRequest,
+				model.NewValidationError(msg, model.FieldError{Field: "storage_host", Message: msg}))
+			return
+		}
+		storageHost = h
+	}
+	// A shock:// output destination of a submission with a storage token is
+	// written with that credential: it must name exactly the storage host.
+	if storageToken != "" && staging.IsShockLocation(req.OutputDestination) {
+		destHost, err := staging.ShockDestinationHost(req.OutputDestination)
+		if err == nil && !staging.SameShockHost(destHost, storageHost) {
+			msg := fmt.Sprintf("output_destination names Shock host %q, but the storage credential is bound to %q (storage_host): with a storage_token a shock:// output_destination must name that host", destHost, storageHost)
+			respondError(w, reqID, http.StatusBadRequest,
+				model.NewValidationError(msg, model.FieldError{Field: "output_destination", Message: msg}))
+			return
+		}
+		// A malformed destination is refused by validateWorkspacePaths below.
 	}
 
 	if req.WorkflowID == "" {
@@ -227,6 +296,15 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	// A service workflow (gowe:Service) never gets the storage credential:
+	// refuse a storage_token for one up front (dispatch re-checks).
+	if apiErr := tokencheck.ServiceStorageToken(wf, storageToken != ""); apiErr != nil {
+		s.logger.Warn("submission refused: storage_token for a service workflow",
+			"user", userCtx.User.Username, "workflow_id", wf.ID)
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
+		return
+	}
+
 	// The BV-BRC executor needs the submitter's own token: a caller without
 	// a provider token (anonymous, whatever --anonymous-executors says, or
 	// any other token-less identity) is refused up front instead of having
@@ -244,9 +322,10 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// A shock:// output destination is written with the submitter's own
-	// provider token: never anonymously, never by a service identity.
-	if err := staging.CheckShockDestinationCaller(req.OutputDestination, userCtx.Token != "", isServiceCaller(userCtx)); err != nil {
-		s.logger.Warn("submission refused: shock:// output_destination without a provider token",
+	// provider token, or by a service identity with its storage_token:
+	// never anonymously.
+	if err := staging.CheckShockDestinationCaller(req.OutputDestination, userCtx.Token != "", isServiceCaller(userCtx), storageToken != ""); err != nil {
+		s.logger.Warn("submission refused: shock:// output_destination without a credential",
 			"user", userCtx.User.Username, "workflow_id", wf.ID)
 		respondError(w, reqID, http.StatusForbidden, &model.APIError{
 			Code:    model.ErrForbidden,
@@ -453,6 +532,8 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		UserToken:         userCtx.Token,
 		TokenExpiry:       userCtx.Expiry,
 		AuthProvider:      string(userCtx.Provider),
+		StorageToken:      storageToken,
+		StorageHost:       storageHost,
 		OutputDestination: req.OutputDestination,
 		CreatedAt:         now,
 		Secrets:           secrets,
@@ -513,6 +594,9 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 	sub.Tasks = []model.Task{}
 
 	resp := newSubmissionResponse(sub)
+	// The echo older servers never send: the CLI fails without it when it
+	// sent a storage_token (an older server would silently drop it).
+	resp.StorageCredential = sub.StorageToken != ""
 	if len(tokenWarnings) > 0 {
 		resp.Warnings = append(resp.Warnings, tokenWarnings...)
 		for _, tw := range tokenWarnings {
@@ -969,10 +1053,18 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 	// scheduler has nothing to re-attach to the retried tasks: refuse rather
 	// than silently run without them. Resubmitting (with secrets again) is
 	// the supported path.
+	// The storage credential purged with them (StorageTokenPurgedAt) is
+	// named too. A storage token cleared alone (the retention rule for
+	// "keep") does not purge the secrets: that retry goes ahead, and the
+	// scheduler fails its Shock tasks with model.StorageCredentialMissing.
 	if sub.SecretsState() == "purged" {
+		msg := "secrets purged; resubmit with secrets"
+		if sub.StorageTokenPurgedAt != nil {
+			msg = "secrets purged, including the storage credential (storage_token); resubmit with secrets and with storage_token and storage_host"
+		}
 		respondError(w, reqID, http.StatusConflict, &model.APIError{
 			Code:    model.ErrConflict,
-			Message: "secrets purged; resubmit with secrets",
+			Message: msg,
 		})
 		return
 	}
@@ -1063,7 +1155,9 @@ func (s *Server) handleDeleteSubmissionSecrets(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if sub.SecretsState() != "present" {
+	// A storage credential is purged by the same route, also on a
+	// submission that has no other secret.
+	if sub.SecretsState() != "present" && sub.StorageToken == "" {
 		respondError(w, reqID, http.StatusNotFound, &model.APIError{
 			Code:    model.ErrNotFound,
 			Message: "submission has no secrets to purge",
@@ -1094,10 +1188,14 @@ func (s *Server) handleDeleteSubmissionSecrets(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	hadStorageToken := sub.StorageToken != ""
 	sub.Secrets = nil
+	sub.StorageToken = ""
+	sub.StorageHost = ""
 	sub.SecretsPurgedAt = &now
 
-	s.logger.Info("submission secrets purged", "id", sub.ID, "names", len(sub.SecretNames), "submissions_purged", purged)
+	s.logger.Info("submission secrets purged", "id", sub.ID, "names", len(sub.SecretNames),
+		"storage_credential", hadStorageToken, "submissions_purged", purged)
 
 	respondOK(w, reqID, map[string]any{
 		"id":                 sub.ID,

@@ -52,6 +52,21 @@ type Submission struct {
 	TokenExpiry  time.Time `json:"-"` // Token expiration time
 	AuthProvider string    `json:"-"` // Provider name (bvbrc, mgrast)
 
+	// StorageToken is the storage credential (the service's own Shock
+	// secret) a service identity submitted with the job, used by workers for
+	// Shock staging only (StagerOverrides.StorageCredential). Never
+	// serialized; encrypted at rest; inherited by child submissions.
+	StorageToken string `json:"-"`
+	// StorageHost is the one Shock host (normalised "host" or "host:port",
+	// staging.NormalizeShockHost) the storage token may be sent to. Not
+	// secret (plain column), but stored, inherited and cleared together with
+	// StorageToken.
+	StorageHost string `json:"-"`
+	// StorageTokenPurgedAt records when a storage token was cleared (the
+	// retention sweep, also when only the storage token was due, or the
+	// manual purge); nil = never had one or not cleared.
+	StorageTokenPurgedAt *time.Time `json:"-"`
+
 	// Secrets are submitter-supplied secret values (name → value) delivered only to
 	// opted-in tasks. Never serialized to API clients; encrypted at rest.
 	Secrets map[string]string `json:"-"`

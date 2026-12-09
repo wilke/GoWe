@@ -141,6 +141,8 @@ func fillCopySource(t *testing.T, src *SQLStore) copyFixture {
 	fx.workflowID = wf.ID
 
 	sub := sampleSubmission(wf.ID)
+	sub.StorageToken = "shocksvc_copy-storage-token" // submissions.storage_token is copied
+	sub.StorageHost = "shock.example.org"            // and submissions.storage_host
 	if err := src.CreateSubmission(ctx, sub); err != nil {
 		t.Fatalf("create submission: %v", err)
 	}
@@ -346,6 +348,12 @@ func checkCopy(t *testing.T, src, dst *SQLStore, fx copyFixture, pg bool) {
 	// where the text PostgreSQL cannot store is taken into account.
 	subS.Tasks, subD.Tasks = nil, nil
 	same("submission", subS, subD)
+	if subD == nil || subD.StorageToken != "shocksvc_copy-storage-token" {
+		t.Error("submissions.storage_token not copied")
+	}
+	if subD == nil || subD.StorageHost != "shock.example.org" {
+		t.Error("submissions.storage_host not copied")
+	}
 
 	siS, err := src.GetStepInstance(ctx, fx.stepID)
 	if err != nil {

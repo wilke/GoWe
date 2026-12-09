@@ -620,6 +620,20 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 	if err != nil {
 		return err
 	}
+	// The storage credential (service identities' Shock secret): same
+	// policy, its own AAD. It is bound to its host: never one without the
+	// other.
+	if sub.StorageToken != "" && sub.StorageHost == "" {
+		return errors.New("a storage token is stored only with its storage host")
+	}
+	storedStorageToken, err := s.encryptStorageToken(sub.StorageToken, submissionStorageTokenAAD(sub.ID))
+	if err != nil {
+		return err
+	}
+	storageHost := ""
+	if sub.StorageToken != "" {
+		storageHost = sub.StorageHost
+	}
 
 	// Secrets are write-once here, like submitted_inputs above: no other
 	// write path touches these four columns (secrets_purged_at is later
@@ -647,8 +661,8 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 	_, err = ex.ExecContext(ctx,
 		`INSERT INTO submissions (id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state,
 		 prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, submitted_inputs,
-		 secrets, secret_names, secrets_retention, secrets_purged_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.ID, sub.WorkflowID, sub.WorkflowName, string(sub.State),
 		string(inputsJSON), string(outputsJSON), string(labelsJSON),
 		sub.SubmittedBy, formatTime(sub.CreatedAt), completedAt,
@@ -658,6 +672,7 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 		formatTimePtr(sub.PoststageStartedAt), formatTimePtr(sub.PoststageCompletedAt),
 		string(submittedInputsJSON),
 		secretsCol, secretNamesCol, sub.SecretsRetention, formatTimePtr(sub.SecretsPurgedAt),
+		storedStorageToken, storageHost, formatTimePtr(sub.StorageTokenPurgedAt),
 	)
 	return err
 }
@@ -699,12 +714,12 @@ func (s *SQLStore) GetSubmission(ctx context.Context, id string) (*model.Submiss
 	var tokenExpiry int64
 	var prestageStartedAt, prestageCompletedAt, poststageStartedAt, poststageCompletedAt *string
 	var submittedInputsJSON *string
-	var secretsCol, secretNamesJSON, secretsPurgedAt *string
+	var secretsCol, secretNamesJSON, secretsPurgedAt, storageTokenPurgedAt *string
 
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, error, output_destination, output_state,
 		 prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, submitted_inputs,
-		 secrets, secret_names, secrets_retention, secrets_purged_at
+		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at
 		 FROM submissions WHERE id = ?`, id,
 	).Scan(&sub.ID, &sub.WorkflowID, &sub.WorkflowName, &state,
 		&inputsJSON, &outputsJSON, &labelsJSON,
@@ -713,7 +728,8 @@ func (s *SQLStore) GetSubmission(ctx context.Context, id string) (*model.Submiss
 		&sub.OutputDestination, &sub.OutputState,
 		&prestageStartedAt, &prestageCompletedAt, &poststageStartedAt, &poststageCompletedAt,
 		&submittedInputsJSON,
-		&secretsCol, &secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt)
+		&secretsCol, &secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt,
+		&sub.StorageToken, &sub.StorageHost, &storageTokenPurgedAt)
 
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -725,6 +741,12 @@ func (s *SQLStore) GetSubmission(ctx context.Context, id string) (*model.Submiss
 	sub.State = model.SubmissionState(state)
 	if sub.UserToken, err = s.decryptToken(sub.UserToken, submissionTokenAAD(sub.ID)); err != nil {
 		return nil, fmt.Errorf("decrypt user token: %w", err)
+	}
+	if sub.StorageToken, err = s.decryptStorageToken(sub.StorageToken, submissionStorageTokenAAD(sub.ID)); err != nil {
+		return nil, fmt.Errorf("submission %s: its storage token cannot be decrypted (only the current AAD-bound encrypted form is accepted for it): %w", sub.ID, err)
+	}
+	if sub.StorageTokenPurgedAt, err = scanTimePtr(storageTokenPurgedAt); err != nil {
+		return nil, err
 	}
 	var storedSecrets string
 	if secretsCol != nil {
@@ -896,7 +918,12 @@ func (s *SQLStore) ListSubmissions(ctx context.Context, opts model.ListOptions) 
 // secret_names/secrets_retention/secrets_purged_at are metadata only (#260):
 // never the encrypted secrets column itself, so list rows can report
 // SecretsState() without a per-row decrypt.
-const submissionListColumns = `id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state, prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, secret_names, secrets_retention, secrets_purged_at`
+// storage_token is never read here (list rows carry StorageToken ""), so a
+// row whose storage token cannot be decrypted never drops out of a list:
+// only GetSubmission (the scheduler's dispatch, retry and requeue path)
+// decrypts it. storage_host (plain, set and cleared with the token) is read
+// instead; non-empty means the submission carries a storage token.
+const submissionListColumns = `id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state, prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, secret_names, secrets_retention, secrets_purged_at, storage_host`
 
 // scanSubmissionRows scans submissionListColumns rows, skipping (with an error
 // log) rows that fail token decryption or JSON/timestamp parsing so one corrupt
@@ -918,7 +945,8 @@ func (s *SQLStore) scanSubmissionRows(rows *sql.Rows) ([]*model.Submission, erro
 			&sub.UserToken, &tokenExpiry, &sub.AuthProvider, &sub.ParentTaskID,
 			&sub.OutputDestination, &sub.OutputState,
 			&prestageStartedAt, &prestageCompletedAt, &poststageStartedAt, &poststageCompletedAt,
-			&secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt); err != nil {
+			&secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt,
+			&sub.StorageHost); err != nil {
 			return nil, err
 		}
 
@@ -1207,13 +1235,19 @@ func (s *SQLStore) ActivateSubmission(ctx context.Context, id string) (bool, err
 // while keeping secret_names for auditability, and stamps secrets_purged_at.
 // Used by the scheduler's retention sweep once a submission's
 // SecretsRetention policy says its secret values are due for removal; see
-// ListSubmissionsWithSecretsForRetention.
+// ListSubmissionsWithSecretsForRetention. The storage credential
+// (storage_token, with its storage_host) is a secret of the same submission
+// and is cleared with them; storage_token_purged_at records that it had one.
 func (s *SQLStore) PurgeSubmissionSecrets(ctx context.Context, id string, at time.Time) error {
 	s.logger.Debug("sql", "op", "purge_secrets", "table", "submissions", "id", id)
 
+	ts := formatTime(at)
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE submissions SET secrets=NULL, secrets_purged_at=? WHERE id=?`,
-		formatTime(at), id)
+		`UPDATE submissions SET secrets=NULL, secrets_purged_at=?,
+		 storage_token_purged_at = CASE WHEN storage_token != '' THEN ? ELSE storage_token_purged_at END,
+		 storage_token='', storage_host=''
+		 WHERE id=?`,
+		ts, ts, id)
 	if err != nil {
 		return fmt.Errorf("purge submission secrets %s: %w", id, err)
 	}
@@ -1224,20 +1258,55 @@ func (s *SQLStore) PurgeSubmissionSecrets(ctx context.Context, id string, at tim
 	return nil
 }
 
+// ClearSubmissionStorageToken clears only a submission's storage token (and
+// its storage_host) and records when (storage_token_purged_at), leaving its
+// secrets and secrets_purged_at alone: the retention sweep's rule for a
+// storage token under a "keep" policy. Only a submission in a terminal state
+// (the states of ListSubmissionsWithSecretsForRetention) is cleared, so a
+// submission re-activated since it was listed keeps its token. Returns
+// whether a storage token was cleared (false, no error, when the row has none
+// or is no longer terminal); an unknown id is an error.
+func (s *SQLStore) ClearSubmissionStorageToken(ctx context.Context, id string, at time.Time) (bool, error) {
+	s.logger.Debug("sql", "op", "clear_storage_token", "table", "submissions", "id", id)
+
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE submissions SET storage_token='', storage_host='', storage_token_purged_at=?
+		 WHERE id=? AND storage_token != '' AND state IN (?, ?, ?)`,
+		formatTime(at), id,
+		string(model.SubmissionStateCompleted), string(model.SubmissionStateFailed), string(model.SubmissionStateCancelled))
+	if err != nil {
+		return false, fmt.Errorf("clear storage token of submission %s: %w", id, err)
+	}
+	if n, _ := result.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	var one int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM submissions WHERE id=?`, id).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("submission %s not found", id)
+		}
+		return false, fmt.Errorf("clear storage token of submission %s: %w", id, err)
+	}
+	return false, nil
+}
+
 // ListSubmissionsWithSecretsForRetention returns terminal-state submissions
 // that still carry secret values (submissions.secrets IS NOT NULL/non-empty),
 // with just enough loaded (state, created_at, completed_at,
 // secrets_retention, secret_names) for the scheduler's retention sweep to
 // decide whether to purge and to log a purge by count. Secret values are
 // never decrypted or returned here — every result's Secrets field is nil —
-// so this query is cheap to run every tick.
+// so this query is cheap to run every tick. A submission that carries only
+// a storage credential (storage_token) is listed too: the same policy
+// clears it. The storage token is never read either; StorageHost (plain,
+// set and cleared with it) tells which results carry one.
 func (s *SQLStore) ListSubmissionsWithSecretsForRetention(ctx context.Context) ([]*model.Submission, error) {
 	s.logger.Debug("sql", "op", "list_secrets_for_retention", "table", "submissions")
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, workflow_id, workflow_name, state, created_at, completed_at, secrets_retention, secret_names
+		`SELECT id, workflow_id, workflow_name, state, created_at, completed_at, secrets_retention, secret_names, storage_host
 		 FROM submissions
-		 WHERE secrets IS NOT NULL AND secrets != '' AND state IN (?, ?, ?)`,
+		 WHERE ((secrets IS NOT NULL AND secrets != '') OR storage_token != '') AND state IN (?, ?, ?)`,
 		string(model.SubmissionStateCompleted), string(model.SubmissionStateFailed), string(model.SubmissionStateCancelled))
 	if err != nil {
 		return nil, err
@@ -1249,7 +1318,7 @@ func (s *SQLStore) ListSubmissionsWithSecretsForRetention(ctx context.Context) (
 		var sub model.Submission
 		var state, createdAt string
 		var completedAt, secretNamesJSON *string
-		if err := rows.Scan(&sub.ID, &sub.WorkflowID, &sub.WorkflowName, &state, &createdAt, &completedAt, &sub.SecretsRetention, &secretNamesJSON); err != nil {
+		if err := rows.Scan(&sub.ID, &sub.WorkflowID, &sub.WorkflowName, &state, &createdAt, &completedAt, &sub.SecretsRetention, &secretNamesJSON, &sub.StorageHost); err != nil {
 			return nil, err
 		}
 		sub.State = model.SubmissionState(state)
@@ -1733,6 +1802,59 @@ func checkInjectBlessed(task *model.Task) error {
 	return nil
 }
 
+// ErrStorageCredentialNotService is returned (wrapped) when a task carrying
+// a storage credential (StagerOverrides.StorageCredential) would be stored
+// for a submission whose submitter is not a service identity.
+var ErrStorageCredentialNotService = errors.New("a storage credential is allowed only on tasks of a service identity's submission")
+
+// ErrStorageCredentialNotSubmissions is returned (wrapped) when a task
+// carrying a storage credential would be stored although its submission
+// carries no storage token, or the task's credential or credential host is
+// not the submission's storage token and storage_host.
+var ErrStorageCredentialNotSubmissions = errors.New("a task's storage credential must be its submission's storage token, for the submission's storage host")
+
+// checkStorageCredentialRealm refuses to persist a task that carries a
+// storage credential unless its submission (read on q, the write's
+// database or transaction) exists, was submitted by a service identity
+// (model.IsServiceUsername), carries a storage token equal to the task's
+// credential, and has the task's credential host as its storage_host. A
+// task without one is not looked at (also when its submission row is
+// missing).
+func (s *SQLStore) checkStorageCredentialRealm(ctx context.Context, q queryer, task *model.Task) error {
+	h := task.RuntimeHints
+	if h == nil || h.StagerOverrides == nil || h.StagerOverrides.StorageCredential == "" {
+		return nil
+	}
+	var submittedBy sql.NullString
+	var storedToken, storageHost string
+	err := q.QueryRowContext(ctx, `SELECT submitted_by, storage_token, storage_host FROM submissions WHERE id = ?`, task.SubmissionID).
+		Scan(&submittedBy, &storedToken, &storageHost)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("task %s: %w (submission %s not found)", task.ID, ErrStorageCredentialNotService, task.SubmissionID)
+	}
+	if err != nil {
+		return fmt.Errorf("task %s: check storage credential submitter: %w", task.ID, err)
+	}
+	if !model.IsServiceUsername(submittedBy.String) {
+		return fmt.Errorf("task %s: %w", task.ID, ErrStorageCredentialNotService)
+	}
+	if storedToken == "" {
+		return fmt.Errorf("task %s: %w (the submission has no storage token)", task.ID, ErrStorageCredentialNotSubmissions)
+	}
+	if storageHost == "" || h.StagerOverrides.StorageCredentialHost != storageHost {
+		return fmt.Errorf("task %s: %w (credential host %q, storage host %q)", task.ID, ErrStorageCredentialNotSubmissions,
+			h.StagerOverrides.StorageCredentialHost, storageHost)
+	}
+	subToken, err := s.decryptStorageToken(storedToken, submissionStorageTokenAAD(task.SubmissionID))
+	if err != nil {
+		return fmt.Errorf("task %s: check storage credential: the submission's storage token cannot be decrypted: %w", task.ID, err)
+	}
+	if subToken != h.StagerOverrides.StorageCredential {
+		return fmt.Errorf("task %s: %w (the credential differs from the submission's storage token)", task.ID, ErrStorageCredentialNotSubmissions)
+	}
+	return nil
+}
+
 // insertTask marshals the task (including runtime-hint encryption) and runs
 // the shared INSERT on the given execer. It is the single insert path behind
 // CreateTask and CreateTasksAndDispatchStep so both persist the same field
@@ -1761,6 +1883,9 @@ func (s *SQLStore) insertTask(ctx context.Context, ex execQueryer, task *model.T
 		return fmt.Errorf("marshal job: %w", err)
 	}
 	if err := checkInjectBlessed(task); err != nil {
+		return err
+	}
+	if err := s.checkStorageCredentialRealm(ctx, ex, task); err != nil {
 		return err
 	}
 	runtimeHintsJSON, err := s.marshalRuntimeHints(task.RuntimeHints, task.ID)
@@ -1937,7 +2062,7 @@ func (s *SQLStore) ListTasksByStepInstance(ctx context.Context, stepInstanceID s
 // number of rows affected. It is the single write path behind UpdateTask,
 // TerminalizeTask, TerminalizeTaskFrom and ArchiveAndResetTask so all persist
 // the same field set.
-func (s *SQLStore) execTaskUpdate(ctx context.Context, ex execer, task *model.Task, where string, whereArgs ...any) (int64, error) {
+func (s *SQLStore) execTaskUpdate(ctx context.Context, ex execQueryer, task *model.Task, where string, whereArgs ...any) (int64, error) {
 	// Sanitize NaN/Inf values before marshaling (Go's encoding/json rejects them).
 	sanitizeFloats(task.Outputs)
 	sanitizeFloats(task.Tool)
@@ -1956,6 +2081,9 @@ func (s *SQLStore) execTaskUpdate(ctx context.Context, ex execer, task *model.Ta
 		return 0, fmt.Errorf("marshal job: %w", err)
 	}
 	if err := checkInjectBlessed(task); err != nil {
+		return 0, err
+	}
+	if err := s.checkStorageCredentialRealm(ctx, ex, task); err != nil {
 		return 0, err
 	}
 	runtimeHintsJSON, err := s.marshalRuntimeHints(task.RuntimeHints, task.ID)
@@ -2107,7 +2235,7 @@ func (s *SQLStore) UpdateTaskPriority(ctx context.Context, id string, priority i
 }
 
 // ScrubTaskSecretsForSubmission clears RuntimeHints.Secrets and any
-// StagerOverrides.HTTPCredential from every task belonging to submissionID,
+// StagerOverrides.HTTPCredential / StorageCredential from every task belonging to submissionID,
 // persisting the change with a narrow runtime_hints-only write (see
 // UpdateTaskPriority: a full-row write here could clobber a concurrent
 // checkout/report). Tasks with nothing to scrub are left untouched. Returns
@@ -2126,7 +2254,8 @@ func (s *SQLStore) ScrubTaskSecretsForSubmission(ctx context.Context, submission
 			continue
 		}
 		hasSecret := len(t.RuntimeHints.Secrets) > 0 ||
-			(t.RuntimeHints.StagerOverrides != nil && t.RuntimeHints.StagerOverrides.HTTPCredential != nil)
+			(t.RuntimeHints.StagerOverrides != nil && (t.RuntimeHints.StagerOverrides.HTTPCredential != nil ||
+				t.RuntimeHints.StagerOverrides.StorageCredential != ""))
 		if !hasSecret {
 			continue
 		}

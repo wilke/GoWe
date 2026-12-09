@@ -35,6 +35,8 @@ func newSubmitCmd() *cobra.Command {
 	var secretFlags []string
 	var secretFile string
 	var secretsRetention string
+	var storageTokenFile string
+	var storageHost string
 
 	cmd := &cobra.Command{
 		Use:   "submit [<workflow.cwl>]",
@@ -51,6 +53,18 @@ Alternatively, use --workflow to reference an already-registered workflow by ID 
 			}
 			if len(args) > 0 && workflowRef != "" {
 				return fmt.Errorf("specify either a CWL file path or --workflow, not both")
+			}
+
+			// The storage credential (a service identity's own Shock
+			// secret) comes from a file only, checked like --token-file,
+			// before anything is sent, with the one Shock host it is bound
+			// to (--storage-host, checked by the server). Never printed.
+			if err := checkStorageHostFlag(storageTokenFile, storageHost); err != nil {
+				return err
+			}
+			storageToken, err := readStorageTokenFile(storageTokenFile)
+			if err != nil {
+				return err
 			}
 
 			var workflowID string
@@ -190,13 +204,21 @@ Alternatively, use --workflow to reference an already-registered workflow by ID 
 			if secretsRetention != "" {
 				subReq["secrets_retention"] = secretsRetention
 			}
+			if storageToken != "" {
+				subReq["storage_token"] = storageToken
+				subReq["storage_host"] = storageHost
+			}
 
 			subPath := "/api/v1/submissions/"
 			if dryRun {
 				subPath += "?dry_run=true"
 			}
 
-			subResp, err := client.Post(subPath, subReq)
+			post := client.Post
+			if submissionBodyIsSensitive(subReq) {
+				post = client.PostSensitive // the body holds the storage token or secret values
+			}
+			subResp, err := post(subPath, subReq)
 			if err != nil {
 				printAPIErrorDetails(os.Stderr, err)
 				return fmt.Errorf("create submission: %w", err)
@@ -218,6 +240,9 @@ Alternatively, use --workflow to reference an already-registered workflow by ID 
 			state, _ := subData["state"].(string)
 			fmt.Printf("Submission created: %s (state: %s)\n", submissionID, state)
 			printSubmissionWarnings(os.Stdout, subResp.Data)
+			if err := checkStorageCredentialEcho(storageToken != "", subData, submissionID); err != nil {
+				return err
+			}
 			return nil
 		},
 	}
@@ -235,7 +260,66 @@ Alternatively, use --workflow to reference an already-registered workflow by ID 
 	cmd.Flags().StringArrayVar(&secretFlags, "secret", nil, "Attach a submission-time secret (repeatable, NAME=value); merged with --secret-file, this flag wins on a name collision")
 	cmd.Flags().StringVar(&secretFile, "secret-file", "", "Load submission-time secrets from a NAME=value file ('#' comments allowed; same format as gowe-worker --secret-file)")
 	cmd.Flags().StringVar(&secretsRetention, "secrets-retention", "", "Retention policy for this submission's secret values: keep, ttl:<duration>, on_success, or on_terminal (empty uses the server default)")
+	cmd.Flags().StringVar(&storageTokenFile, "storage-token-file", "", "Service identities only: read the service's own Shock secret (storage credential, used by workers for shock:// staging only) from this file (regular file, not a symlink, owned by you, mode 0600 or stricter, a token of at most 4096 bytes plus a trailing newline); no argument or environment form; requires --storage-host")
+	cmd.Flags().StringVar(&storageHost, "storage-host", "", "With --storage-token-file only (required there): the one Shock host (host or host:port) the storage credential may be sent to; a shock:// --output-destination and every shock:// input must name it")
 	return cmd
+}
+
+// submissionBodyIsSensitive reports whether a submission request body
+// carries a secret ("secrets" or "storage_token"): it is then sent with
+// PostSensitive, which never logs it.
+func submissionBodyIsSensitive(subReq map[string]any) bool {
+	_, hasSecrets := subReq["secrets"]
+	_, hasStorageToken := subReq["storage_token"]
+	return hasSecrets || hasStorageToken
+}
+
+// maxStorageTokenFileBytes is the largest --storage-token-file: a token of
+// model.MaxStorageTokenLen bytes plus a trailing newline.
+const maxStorageTokenFileBytes = model.MaxStorageTokenLen + 1
+
+// checkStorageHostFlag requires --storage-host with --storage-token-file and
+// refuses it without (the server's rule, checked before anything is sent).
+func checkStorageHostFlag(storageTokenFile, storageHost string) error {
+	switch {
+	case storageTokenFile != "" && storageHost == "":
+		return fmt.Errorf("--storage-token-file requires --storage-host <host[:port]>: the one Shock host the storage credential may be sent to")
+	case storageTokenFile == "" && storageHost != "":
+		return fmt.Errorf("--storage-host is accepted only together with --storage-token-file")
+	}
+	return nil
+}
+
+// readStorageTokenFile returns the storage credential in path ("" when path
+// is ""): read with the checks of --token-file (readSecretFile; at most
+// maxStorageTokenFileBytes) and of the server (model.ValidateStorageToken).
+// Errors never contain the value.
+func readStorageTokenFile(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	tok, err := readSecretFileMax("--storage-token-file", path, maxStorageTokenFileBytes)
+	if err != nil {
+		return "", err
+	}
+	if err := model.ValidateStorageToken(tok); err != nil {
+		return "", fmt.Errorf("--storage-token-file %s: %w", path, err)
+	}
+	return tok, nil
+}
+
+// checkStorageCredentialEcho fails when a storage_token was sent but the
+// answer does not confirm it ("storage_credential": true): a server older
+// than this feature ignores the field, so the submission was created without
+// the credential and its Shock staging will fail.
+func checkStorageCredentialEcho(sent bool, subData map[string]any, submissionID string) error {
+	if !sent {
+		return nil
+	}
+	if ok, _ := subData["storage_credential"].(bool); ok {
+		return nil
+	}
+	return fmt.Errorf("the server did not confirm the storage credential (no \"storage_credential\": true in its answer): it predates --storage-token-file and ignored it, so submission %s was created WITHOUT it and its shock:// staging will fail; cancel it (gowe cancel %s) and use a server that supports storage_token", submissionID, submissionID)
 }
 
 // parseSecretFlags merges a --secret-file (NAME=value per line, '#' comments,

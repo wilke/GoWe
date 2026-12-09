@@ -146,30 +146,35 @@ func TestValidateOutputDestination(t *testing.T) {
 
 func TestCheckShockDestinationCaller(t *testing.T) {
 	tests := []struct {
-		name     string
-		dest     string
-		hasToken bool
-		service  bool
-		wantErr  bool
+		name       string
+		dest       string
+		hasToken   bool
+		service    bool
+		storageTok bool
+		wantErr    string // "" = accepted
 	}{
-		{"shock, provider token", "shock://shock.example.org", true, false, false},
-		{"shock, anonymous", "shock://shock.example.org", false, false, true},
-		{"shock, service identity", "shock://shock.example.org", false, true, true},
-		{"shock, service identity with a token", "shock://shock.example.org", true, true, true},
-		{"ws, anonymous", "ws:///alice@bvbrc/home/out/", false, false, false},
-		{"none, anonymous", "", false, false, false},
+		{"shock, provider token", "shock://shock.example.org", true, false, false, ""},
+		{"shock, anonymous", "shock://shock.example.org", false, false, false, "provider token"},
+		{"shock, service identity", "shock://shock.example.org", false, true, false, "storage_token"},
+		{"shock, service identity with a token", "shock://shock.example.org", true, true, false, "storage_token"},
+		{"shock, service identity with a storage token", "shock://shock.example.org", false, true, true, ""},
+		{"shock, user with a provider token and a storage token", "shock://shock.example.org", true, false, true, ""},
+		{"shock, anonymous with a storage token", "shock://shock.example.org", false, false, true, "provider token"},
+		{"ws, anonymous", "ws:///alice@bvbrc/home/out/", false, false, false, ""},
+		{"ws, service identity", "ws:///alice@bvbrc/home/out/", false, true, false, ""},
+		{"none, anonymous", "", false, false, false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := CheckShockDestinationCaller(tt.dest, tt.hasToken, tt.service)
-			if !tt.wantErr {
+			err := CheckShockDestinationCaller(tt.dest, tt.hasToken, tt.service, tt.storageTok)
+			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), "output_destination") || !strings.Contains(err.Error(), "service identities are not supported yet") {
-				t.Fatalf("err = %v", err)
+			if err == nil || !strings.Contains(err.Error(), "output_destination") || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one naming output_destination and %q", err, tt.wantErr)
 			}
 		})
 	}

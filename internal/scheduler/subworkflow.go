@@ -124,7 +124,9 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 	// secret_env/inject_secrets/cwltool:Secrets access as any other step, and
 	// the child submission is the source of truth its own dispatch reads
 	// from (mirrors UserToken below) — the proxy task itself carries none,
-	// see createSubworkflowProxyTask.
+	// see createSubworkflowProxyTask. The storage credential (StorageToken)
+	// is inherited the same way, with the one host it is bound to
+	// (StorageHost).
 	now := time.Now().UTC()
 	childSub := &model.Submission{
 		ID:               "sub_" + uuid.New().String(),
@@ -139,6 +141,8 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 		UserToken:        parentSub.UserToken,
 		TokenExpiry:      parentSub.TokenExpiry,
 		AuthProvider:     parentSub.AuthProvider,
+		StorageToken:     parentSub.StorageToken, // like UserToken: same submitter's work
+		StorageHost:      parentSub.StorageHost,
 		Secrets:          parentSub.Secrets,
 		SecretNames:      parentSub.SecretNames,
 		SecretsRetention: parentSub.SecretsRetention,

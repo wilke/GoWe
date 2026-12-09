@@ -93,6 +93,13 @@ type Config struct {
 	// task's intermediate outputs under a shock:// output destination
 	// (RuntimeHints.OutputExpiration). Empty: no node expires.
 	ShockIntermediateExpiration string
+
+	// StorageTokenKeepTTL is how long after a submission ended the
+	// retention sweep keeps its storage token when its secrets_retention is
+	// "keep": the server's default secrets retention TTL when that default
+	// is a TTL (--secrets-retention ttl:<d>), else (and when 0)
+	// defaultStorageTokenKeepTTL. See secrets_retention.go.
+	StorageTokenKeepTTL time.Duration
 }
 
 // DefaultConfig returns sensible defaults.

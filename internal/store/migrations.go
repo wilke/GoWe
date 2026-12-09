@@ -653,6 +653,29 @@ var alterStatements = []struct {
 		column:   "incarnation",
 		alterSQL: "ALTER TABLE workers ADD COLUMN incarnation TEXT",
 	},
+	// storage_token: the storage credential (a Shock secret) a service
+	// identity submitted with the job, encrypted like user_token under its
+	// own AAD (submission.storage_token:<id>); '' = none or cleared.
+	{
+		table:    "submissions",
+		column:   "storage_token",
+		alterSQL: "ALTER TABLE submissions ADD COLUMN storage_token TEXT NOT NULL DEFAULT ''",
+	},
+	// storage_host: the one Shock host (normalised host or host:port) the
+	// storage token may be sent to; plain text (not secret), written and
+	// cleared together with storage_token ('' = none). storage_token_purged_at:
+	// when a storage token was cleared (retention sweep or manual purge),
+	// NULL = never had one or not cleared.
+	{
+		table:    "submissions",
+		column:   "storage_host",
+		alterSQL: "ALTER TABLE submissions ADD COLUMN storage_host TEXT NOT NULL DEFAULT ''",
+	},
+	{
+		table:    "submissions",
+		column:   "storage_token_purged_at",
+		alterSQL: "ALTER TABLE submissions ADD COLUMN storage_token_purged_at TEXT",
+	},
 }
 
 // migrate executes all schema DDL statements, alter migrations, and post-migration indexes.

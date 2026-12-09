@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/me/gowe/internal/tokencrypt"
 	"github.com/me/gowe/pkg/model"
@@ -11,8 +12,9 @@ import (
 
 // ConfigureTokenEncryption sets the at-rest encryption policy for persisted
 // provider tokens and submission-time secrets: the submitter's BV-BRC/MG-RAST
-// token in submissions.user_token, any HTTP bearer credential embedded in a
-// task's runtime hints (tasks.runtime_hints), the submission's secrets map
+// token in submissions.user_token, a service identity's storage credential in
+// submissions.storage_token, any HTTP bearer credential or storage credential
+// embedded in a task's runtime hints (tasks.runtime_hints), the submission's secrets map
 // (submissions.secrets), and the per-task subset of secrets embedded in a
 // task's runtime hints (tasks.runtime_hints).
 //
@@ -41,10 +43,31 @@ func taskHintsAAD(id string) string         { return "task.runtime_hints.http_cr
 func submissionSecretsAAD(id string) string { return "submission.secrets:" + id }
 func taskSecretsAAD(id string) string       { return "task.runtime_hints.secrets:" + id }
 
+// submissionStorageTokenAAD and taskStorageCredentialAAD bind the storage
+// credential (a service identity's Shock secret) to its submission row and
+// to a task's runtime hints. Distinct from the user-token AADs, so neither
+// ciphertext can stand in for the other.
+func submissionStorageTokenAAD(id string) string { return "submission.storage_token:" + id }
+func taskStorageCredentialAAD(id string) string {
+	return "task.runtime_hints.storage_credential:" + id
+}
+
 // encryptToken prepares a token for persistence per the configured policy,
 // binding aad as the storage context so the ciphertext cannot be relocated to
 // another row.
 func (s *SQLStore) encryptToken(token, aad string) (string, error) {
+	return s.encryptSecret(token, aad, "provider token")
+}
+
+// encryptStorageToken is encryptToken for the storage credential
+// (submissions.storage_token, a task's StagerOverrides.StorageCredential):
+// same policy, and a refusal names the storage token.
+func (s *SQLStore) encryptStorageToken(token, aad string) (string, error) {
+	return s.encryptSecret(token, aad, "storage token (storage_token)")
+}
+
+// encryptSecret is encryptToken; what names the value in a refusal.
+func (s *SQLStore) encryptSecret(token, aad, what string) (string, error) {
 	if token == "" {
 		return "", nil
 	}
@@ -52,7 +75,7 @@ func (s *SQLStore) encryptToken(token, aad string) (string, error) {
 		return s.cipher.Encrypt(token, aad)
 	}
 	if s.refusePlaintextTokens {
-		return "", fmt.Errorf("refusing to persist provider token in plaintext: no encryption key configured (set %s, or start the server with --allow-plaintext-tokens to override)", tokencrypt.EnvKeyVar)
+		return "", fmt.Errorf("refusing to persist the %s in plaintext: no encryption key configured (set %s, or start the server with --allow-plaintext-tokens to override)", what, tokencrypt.EnvKeyVar)
 	}
 	s.plaintextWarnOnce.Do(func() {
 		s.logger.Warn("persisting provider tokens in plaintext at rest; set " + tokencrypt.EnvKeyVar + " to encrypt them")
@@ -73,6 +96,26 @@ func (s *SQLStore) decryptToken(stored, aad string) (string, error) {
 	}
 	if tokencrypt.IsEncrypted(stored) {
 		return "", fmt.Errorf("stored token is encrypted but no key is configured (set %s)", tokencrypt.EnvKeyVar)
+	}
+	return stored, nil
+}
+
+// decryptStorageToken is decryptToken for the storage credential fields
+// (submissionStorageTokenAAD, taskStorageCredentialAAD), which never had a
+// legacy form: with a key only the current AAD-bound format decrypts
+// (tokencrypt.DecryptStrict: a legacy enc:v1: blob and a plaintext value are
+// errors); without a key a value carrying any encryption marker is an error
+// and plaintext (--allow-plaintext-tokens) passes through. Errors never
+// contain the value.
+func (s *SQLStore) decryptStorageToken(stored, aad string) (string, error) {
+	if stored == "" {
+		return "", nil
+	}
+	if s.cipher != nil {
+		return s.cipher.DecryptStrict(stored, aad)
+	}
+	if tokencrypt.HasMarkerPrefix(stored) {
+		return "", fmt.Errorf("stored storage token is encrypted but no key is configured (set %s)", tokencrypt.EnvKeyVar)
 	}
 	return stored, nil
 }
@@ -138,23 +181,33 @@ func (s *SQLStore) runtimeHintsForStorage(h *model.RuntimeHints, id string) (*mo
 		return h, nil
 	}
 	hasCred := h.StagerOverrides != nil && h.StagerOverrides.HTTPCredential != nil && h.StagerOverrides.HTTPCredential.Token != ""
+	hasStorage := h.StagerOverrides != nil && h.StagerOverrides.StorageCredential != ""
 	hasSecrets := len(h.Secrets) > 0
-	if !hasCred && !hasSecrets {
+	if !hasCred && !hasStorage && !hasSecrets {
 		return h, nil
 	}
 
 	// Copy only along the paths we mutate; everything else is shared.
 	hc := *h
 
-	if hasCred {
-		enc, err := s.encryptToken(h.StagerOverrides.HTTPCredential.Token, taskHintsAAD(id))
-		if err != nil {
-			return nil, err
-		}
+	if hasCred || hasStorage {
 		so := *h.StagerOverrides
-		cred := *h.StagerOverrides.HTTPCredential
-		cred.Token = enc
-		so.HTTPCredential = &cred
+		if hasCred {
+			enc, err := s.encryptToken(h.StagerOverrides.HTTPCredential.Token, taskHintsAAD(id))
+			if err != nil {
+				return nil, err
+			}
+			cred := *h.StagerOverrides.HTTPCredential
+			cred.Token = enc
+			so.HTTPCredential = &cred
+		}
+		if hasStorage {
+			enc, err := s.encryptStorageToken(h.StagerOverrides.StorageCredential, taskStorageCredentialAAD(id))
+			if err != nil {
+				return nil, err
+			}
+			so.StorageCredential = enc
+		}
 		hc.StagerOverrides = &so
 	}
 
@@ -184,6 +237,13 @@ func (s *SQLStore) revealRuntimeHints(h *model.RuntimeHints, id string) error {
 		}
 		h.StagerOverrides.HTTPCredential.Token = pt
 	}
+	if h.StagerOverrides != nil && h.StagerOverrides.StorageCredential != "" {
+		pt, err := s.decryptStorageToken(h.StagerOverrides.StorageCredential, taskStorageCredentialAAD(id))
+		if err != nil {
+			return fmt.Errorf("task storage credential: %w", err)
+		}
+		h.StagerOverrides.StorageCredential = pt
+	}
 	if enc, ok := h.Secrets["__enc__"]; ok {
 		m, err := s.decryptSecretsMap(enc, taskSecretsAAD(id))
 		if err != nil {
@@ -197,8 +257,13 @@ func (s *SQLStore) revealRuntimeHints(h *model.RuntimeHints, id string) error {
 // ReencryptPlaintextTokens upgrades provider tokens and submission-time
 // secrets that were written in plaintext (before encryption was enabled) to
 // ciphertext, across submissions.user_token, submissions.secrets, and
-// tasks.runtime_hints (both the embedded HTTP bearer token and the embedded
-// secrets subset). It is a no-op when no cipher is configured. Per-row
+// tasks.runtime_hints (the embedded HTTP bearer token and the embedded
+// secrets subset). The storage credential (submissions.storage_token, a
+// task's embedded storage credential) is never upgraded: only its current
+// AAD-bound format is ever read, so a value in another form (plaintext
+// written before a key was configured) is cleared from the submission and
+// from all its tasks, logged with a WARN by submission id. It is a no-op
+// when no cipher is configured. Per-row
 // failures are logged (never the secret value) and skipped so one bad row
 // does not abort startup. Returns the number of submission and task rows
 // rewritten (a row counts once even if it needed more than one field
@@ -256,6 +321,39 @@ func (s *SQLStore) ReencryptPlaintextTokens(ctx context.Context) (subs int, task
 		subRewritten[u.id] = true
 	}
 
+	// --- submissions.storage_token --- never upgraded: it is read only in
+	// the current AAD-bound format (decryptStorageToken), so a legacy v1 or
+	// plaintext value is not turned into one. Its submission is collected in
+	// staleStorage and the credential cleared at the end (with the tasks'
+	// copies), so the submission stays readable.
+	var staleStorage []string
+	staleSeen := map[string]bool{}
+	markStale := func(subID string) {
+		if !staleSeen[subID] {
+			staleSeen[subID] = true
+			staleStorage = append(staleStorage, subID)
+		}
+	}
+	strows, err := s.db.QueryContext(ctx, `SELECT id, storage_token FROM submissions WHERE storage_token != ''`)
+	if err != nil {
+		return subs, tasks, fmt.Errorf("scan submission storage tokens: %w", err)
+	}
+	for strows.Next() {
+		var id, tok string
+		if err := strows.Scan(&id, &tok); err != nil {
+			strows.Close()
+			return subs, tasks, fmt.Errorf("scan submission storage token: %w", err)
+		}
+		if tokencrypt.IsEncrypted(tok) && !tokencrypt.NeedsAADUpgrade(tok) {
+			continue
+		}
+		markStale(id)
+	}
+	strows.Close()
+	if err := strows.Err(); err != nil {
+		return subs, tasks, err
+	}
+
 	// --- submissions.secrets ---
 	var subSecretsUpdates []update
 	srows, err := s.db.QueryContext(ctx, `SELECT id, secrets FROM submissions WHERE secrets IS NOT NULL AND secrets != ''`)
@@ -299,13 +397,13 @@ func (s *SQLStore) ReencryptPlaintextTokens(ctx context.Context) (subs int, task
 
 	// --- tasks.runtime_hints (embedded bearer token and/or secrets) ---
 	var taskUpdates []update
-	trows, err := s.db.QueryContext(ctx, `SELECT id, runtime_hints FROM tasks WHERE runtime_hints LIKE '%http_credential%' OR runtime_hints LIKE '%__enc__%'`)
+	trows, err := s.db.QueryContext(ctx, `SELECT id, submission_id, runtime_hints FROM tasks WHERE runtime_hints LIKE '%http_credential%' OR runtime_hints LIKE '%storage_credential%' OR runtime_hints LIKE '%__enc__%'`)
 	if err != nil {
 		return subs, tasks, fmt.Errorf("scan tasks: %w", err)
 	}
 	for trows.Next() {
-		var id, hintsJSON string
-		if err := trows.Scan(&id, &hintsJSON); err != nil {
+		var id, subID, hintsJSON string
+		if err := trows.Scan(&id, &subID, &hintsJSON); err != nil {
 			trows.Close()
 			return subs, tasks, fmt.Errorf("scan task hints: %w", err)
 		}
@@ -331,6 +429,16 @@ func (s *SQLStore) ReencryptPlaintextTokens(ctx context.Context) (subs int, task
 						changed = true
 					}
 				}
+			}
+		}
+
+		// The task's storage credential is never upgraded either: its
+		// submission's storage credential is cleared (see
+		// submissions.storage_token above).
+		if h.StagerOverrides != nil {
+			tok := h.StagerOverrides.StorageCredential
+			if tok != "" && !(tokencrypt.IsEncrypted(tok) && !tokencrypt.NeedsAADUpgrade(tok)) {
+				markStale(subID)
 			}
 		}
 
@@ -372,11 +480,42 @@ func (s *SQLStore) ReencryptPlaintextTokens(ctx context.Context) (subs int, task
 		tasks++
 	}
 
+	// --- clear the storage credentials not in the current format ---
+	// After the task rewrites above, so none of them puts a copy back. The
+	// submission's storage token and host are cleared and the time recorded
+	// as ClearSubmissionStorageToken does (kept if it had no token left),
+	// and every task of the submission loses its copy (raw JSON edit, no
+	// decryption). Its Shock tasks then fail before dispatch with
+	// model.StorageCredentialMissing. Cleared rows are not counted.
+	d := s.dialect
+	clearedAt := formatTime(time.Now().UTC())
+	for _, subID := range staleStorage {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE submissions SET storage_token_purged_at = CASE WHEN storage_token != '' THEN ? ELSE storage_token_purged_at END,
+			 storage_token='', storage_host=''
+			 WHERE id=?`, clearedAt, subID); err != nil {
+			s.logger.Error("clear submission storage token", "id", subID, "error", err)
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE tasks
+SET runtime_hints = `+d.jsonRemove("runtime_hints", "stager_overrides.storage_credential", "stager_overrides.storage_credential_host")+`
+WHERE submission_id = ?
+  AND `+d.jsonValid("runtime_hints")+`
+  AND (`+d.jsonHasKey("runtime_hints", "stager_overrides.storage_credential")+`
+       OR `+d.jsonHasKey("runtime_hints", "stager_overrides.storage_credential_host")+`)`, subID); err != nil {
+			s.logger.Error("clear task storage credentials", "submission_id", subID, "error", err)
+			continue
+		}
+		s.logger.Warn("storage token not in the current encrypted format (stored before a token key was configured): cleared; a Shock task of this submission fails, submit it again",
+			"id", subID)
+	}
+
 	return subs, tasks, nil
 }
 
-// ScrubTerminalTaskCredentialsRaw clears the delegated credential and the
-// delivered secrets from every terminal task row's runtime_hints, working on
+// ScrubTerminalTaskCredentialsRaw clears the delegated credential, the
+// storage credential and the delivered secrets from every terminal task
+// row's runtime_hints, working on
 // the raw stored JSON with json_remove and no decryption (F11). Rows whose
 // ciphertext was written under a previous key, or that cannot be decrypted at
 // all, are cleared identically because the ciphertext is just a JSON string
@@ -386,10 +525,13 @@ func (s *SQLStore) ReencryptPlaintextTokens(ctx context.Context) (subs int, task
 func (s *SQLStore) ScrubTerminalTaskCredentialsRaw(ctx context.Context) (int, error) {
 	d := s.dialect
 	res, err := s.db.ExecContext(ctx, `UPDATE tasks
-SET runtime_hints = `+d.jsonRemove("runtime_hints", "stager_overrides.http_credential", "secrets")+`
+SET runtime_hints = `+d.jsonRemove("runtime_hints", "stager_overrides.http_credential", "stager_overrides.storage_credential",
+		"stager_overrides.storage_credential_host", "secrets")+`
 WHERE state IN ('SUCCESS','FAILED','SKIPPED')
   AND `+d.jsonValid("runtime_hints")+`
   AND (`+d.jsonHasKey("runtime_hints", "stager_overrides.http_credential")+`
+       OR `+d.jsonHasKey("runtime_hints", "stager_overrides.storage_credential")+`
+       OR `+d.jsonHasKey("runtime_hints", "stager_overrides.storage_credential_host")+`
        OR `+d.jsonHasKey("runtime_hints", "secrets")+`)`)
 	if err != nil {
 		return 0, fmt.Errorf("scrub terminal task credentials: %w", err)

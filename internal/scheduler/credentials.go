@@ -15,12 +15,13 @@ package scheduler
 // placed in a tool environment).
 //
 // attachCredentials is the single entry point: applyTokenGrant -> addUserToken
-// -> addSecrets. dispatchStep, dispatchScatterStep and the retry re-attach
+// -> storageCredentialRefusal -> addStorageCredential -> addSecrets. dispatchStep, dispatchScatterStep and the retry re-attach
 // call it and nothing else (the web UI's resume/recompute through
 // AttachRequeueCredentials). The single-writer meta-test
 // (credentials_assign_test.go) fails the build if any other file in the
-// module writes RuntimeHints.InjectBVBRCToken, RuntimeHints.TokenBlessingID or
-// StagerOverrides.HTTPCredential (the allow-list is this file,
+// module writes RuntimeHints.InjectBVBRCToken, RuntimeHints.TokenBlessingID,
+// StagerOverrides.HTTPCredential or StagerOverrides.StorageCredential (a
+// service identity's storage credential, Shock only) (the allow-list is this file,
 // pkg/model/task.go ScrubSecrets and internal/store/tokens.go copy-on-write),
 // and the store refuses to persist a non-terminal task with
 // InjectBVBRCToken=true and an empty TokenBlessingID (model.ErrUnblessedInject).
@@ -40,6 +41,7 @@ import (
 
 	"github.com/me/gowe/internal/toolhash"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // Token-blessing modes (--token-blessing).
@@ -153,6 +155,12 @@ func (l *Loop) attachCredentialsFor(ctx context.Context, task *model.Task, step 
 		return err
 	}
 	l.addUserToken(task, sub)
+	if err := storageCredentialRefusal(task, sub); err != nil {
+		return err
+	}
+	addStorageCredential(task, sub)
+	// The storage credential has no expiry: checkTokenLifetime looks at the
+	// submitter's token only.
 	if err := checkTokenLifetime(task, sub, time.Now()); err != nil {
 		return err
 	}
@@ -476,4 +484,125 @@ func (l *Loop) addUserToken(task *model.Task, sub *model.Submission) {
 	if sub.OutputDestination != "" {
 		task.RuntimeHints.OutputDestination = sub.OutputDestination
 	}
+}
+
+// taskNeedsStorageCredential reports whether a task gets the submission's
+// storage credential: a worker task that stages through Shock (a shock://
+// location in its job, scheme in lower case as for the user token, or a
+// shock:// output destination), of a submission by a service identity that
+// carries a storage token. Never a BV-BRC (or any non-worker) task, never a
+// gowe:Service task. The decision does not depend on the token grant or a
+// blessing, and the credential is never injected into a tool's environment.
+// Whether every Shock host the task names is the storage host is checked by
+// storageCredentialRefusal, before.
+func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
+	if task.ExecutorType != model.ExecutorTypeWorker || isServiceTask(task) || sub == nil || sub.StorageToken == "" ||
+		!model.IsServiceUsername(sub.SubmittedBy) {
+		return false
+	}
+	if isShockLocation(sub.OutputDestination) {
+		return true
+	}
+	found := false
+	walkLocations(task.Job, func(loc string) {
+		if strings.HasPrefix(loc, "shock://") {
+			found = true
+		}
+	})
+	return found
+}
+
+// storageCredentialRefusal returns why a task must fail before dispatch
+// because of the storage credential, or nil. dispatchStep,
+// dispatchScatterStep, the retry re-attach and the web UI's requeue all pass
+// through attachCredentialsFor, which calls it:
+//   - a gowe:Service task of a submission that carries a storage token
+//     (model.ServiceStorageCredentialRefused): a service never gets it; the
+//     API refuses such a submission, this is the defence behind it;
+//   - a worker task of a service identity's submission that stages through
+//     Shock (a shock:// location or destination, any letter case) while the
+//     submission carries no storage token, never sent or purged
+//     (model.StorageCredentialMissing): it could only fail on the worker;
+//     a gowe:Service task in that case gets model.ServiceShockStagingRefused
+//     instead, as a storage token would not help it;
+//   - a task that gets the credential (taskNeedsStorageCredential) while a
+//     shock:// location of its job or the shock:// destination names no
+//     host or another host than the submission's storage host: the
+//     credential is bound to that one host.
+func storageCredentialRefusal(task *model.Task, sub *model.Submission) error {
+	if sub == nil {
+		return nil
+	}
+	if isServiceTask(task) && sub.StorageToken != "" {
+		return errors.New(model.ServiceStorageCredentialRefused)
+	}
+	if task.ExecutorType == model.ExecutorTypeWorker && model.IsServiceUsername(sub.SubmittedBy) &&
+		sub.StorageToken == "" && taskUsesShock(task, sub) {
+		if isServiceTask(task) {
+			return errors.New(model.ServiceShockStagingRefused)
+		}
+		return errors.New(model.StorageCredentialMissing)
+	}
+	if !taskNeedsStorageCredential(task, sub) {
+		return nil
+	}
+	return storageHostMismatch(task, sub)
+}
+
+// storageHostMismatch returns an error naming the first shock:// location of
+// the task's job (any letter case) or shock:// output destination that does
+// not name the submission's storage host, or nil when all of them do.
+func storageHostMismatch(task *model.Task, sub *model.Submission) error {
+	const rule = "a task gets the storage credential only when every shock:// location of its job and the shock:// output destination name that host"
+	if isShockLocation(sub.OutputDestination) {
+		host, err := staging.ShockDestinationHost(sub.OutputDestination)
+		if err != nil {
+			return fmt.Errorf("output_destination: %w; the storage credential is bound to Shock host %q (storage_host): %s", err, sub.StorageHost, rule)
+		}
+		if !staging.SameShockHost(host, sub.StorageHost) {
+			return fmt.Errorf("output_destination names Shock host %q, but the submission's storage credential is bound to %q (storage_host): %s", host, sub.StorageHost, rule)
+		}
+	}
+	var refusal error
+	walkLocations(task.Job, func(loc string) {
+		if refusal != nil || !isShockLocation(loc) {
+			return
+		}
+		shown := loc // never a query in a message
+		if i := strings.IndexAny(shown, "?#"); i >= 0 {
+			shown = shown[:i]
+		}
+		host, _, err := staging.ParseShockLocation(loc, "")
+		if err != nil {
+			refusal = fmt.Errorf("input %s does not name the storage host %q (%v): %s", shown, sub.StorageHost, err, rule)
+			return
+		}
+		if !staging.SameShockHost(host, sub.StorageHost) {
+			refusal = fmt.Errorf("input %s names Shock host %q, but the submission's storage credential is bound to %q (storage_host): %s", shown, host, sub.StorageHost, rule)
+		}
+	})
+	return refusal
+}
+
+// addStorageCredential sets (or clears) StagerOverrides.StorageCredential
+// and its host (StorageCredentialHost, the submission's storage host), the
+// only writer of those fields besides the scrubbers (single-writer
+// meta-test, credentials_assign_test.go). A retry or UI requeue decides
+// afresh.
+func addStorageCredential(task *model.Task, sub *model.Submission) {
+	if task.RuntimeHints == nil {
+		task.RuntimeHints = &model.RuntimeHints{}
+	}
+	if !taskNeedsStorageCredential(task, sub) {
+		if task.RuntimeHints.StagerOverrides != nil {
+			task.RuntimeHints.StagerOverrides.StorageCredential = ""
+			task.RuntimeHints.StagerOverrides.StorageCredentialHost = ""
+		}
+		return
+	}
+	if task.RuntimeHints.StagerOverrides == nil {
+		task.RuntimeHints.StagerOverrides = &model.StagerOverrides{}
+	}
+	task.RuntimeHints.StagerOverrides.StorageCredential = sub.StorageToken
+	task.RuntimeHints.StagerOverrides.StorageCredentialHost = sub.StorageHost
 }

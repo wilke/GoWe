@@ -14,7 +14,9 @@ import (
 
 // Shock staging (shock://). A worker holds no Shock credential of its own:
 // a task's Shock requests carry the credential that came with the task
-// (StagerOverrides.HTTPCredential, attached by the scheduler); a task that
+// (StagerOverrides.StorageCredential, a service identity's own Shock secret,
+// when present, else StagerOverrides.HTTPCredential; both attached by the
+// scheduler); a task that
 // uses Shock without one is refused (no anonymous Shock traffic). Requests
 // go only to the hosts on --shock-host. Uploads happen only for a submission
 // whose output_destination is shock://host.
@@ -102,9 +104,30 @@ func hasShockDestination(task *model.Task) bool {
 // shock:// output destination or input this worker cannot serve (no Shock
 // stager, a host not on --shock-host, a malformed location), a legacy task
 // with a shock:// destination (it could only upload without the task's
-// credential), or a task that uses Shock and carries no credential (no
-// anonymous Shock traffic). nil when the task has nothing to do with Shock.
+// credential), a task that uses Shock and carries no credential (no
+// anonymous Shock traffic), and a task carrying a storage credential whose
+// host (StorageCredentialHost) is missing or not on --shock-host, or whose
+// Shock destination or any Shock input names another host (the storage
+// credential is bound to that one host; the per-task stager refuses any
+// other host too, see stagerWithOverrides). nil when the task has nothing to
+// do with Shock.
 func (w *Worker) shockRefusal(task *model.Task) error {
+	storageCred := taskStorageCredential(task.RuntimeHints)
+	storageHost := taskStorageCredentialHost(task.RuntimeHints)
+	if storageCred != "" {
+		if storageHost == "" {
+			return errors.New("the task carries a storage credential without the Shock host it is bound to (storage_host): it is never used")
+		}
+		if w.shock != nil && !w.shock.HostAllowed(storageHost) {
+			return fmt.Errorf("the storage credential is bound to Shock host %q, which is not on this worker's --shock-host list", storageHost)
+		}
+	}
+	// otherHost reports whether a Shock host the task names is not the one
+	// its storage credential is bound to.
+	otherHost := func(host string) bool {
+		return storageCred != "" && w.shock != nil && !w.shock.SameHost(host, storageHost)
+	}
+
 	usesShock := false
 	if dest := taskOutputDestination(task); staging.IsShockLocation(dest) {
 		usesShock = true
@@ -123,6 +146,9 @@ func (w *Worker) shockRefusal(task *model.Task) error {
 		}
 		if !w.shock.HostAllowed(host) {
 			return fmt.Errorf("output_destination host %q is not on this worker's --shock-host list", host)
+		}
+		if otherHost(host) {
+			return fmt.Errorf("output_destination host %q is not the Shock host %q the task's storage credential is bound to", host, storageHost)
 		}
 	}
 
@@ -151,13 +177,17 @@ func (w *Worker) shockRefusal(task *model.Task) error {
 		}
 		if !w.shock.HostAllowed(host) {
 			refusal = fmt.Errorf("input %s: Shock host %q is not on this worker's --shock-host list", shown, host)
+			return
+		}
+		if otherHost(host) {
+			refusal = fmt.Errorf("input %s: Shock host %q is not the Shock host %q the task's storage credential is bound to", shown, host, storageHost)
 		}
 	})
 	if refusal != nil {
 		return refusal
 	}
-	if usesShock && taskToken(task.RuntimeHints) == "" {
-		return errors.New("the task has a shock:// output destination or input but no credential: Shock is never used anonymously (the submission needs the submitter's token)")
+	if usesShock && taskShockToken(task.RuntimeHints) == "" {
+		return errors.New("the task has a shock:// output destination or input but no credential: Shock is never used anonymously (the submission needs the submitter's token, or a service identity's storage_token)")
 	}
 	return nil
 }
@@ -168,14 +198,18 @@ const shockCleanupTimeout = 30 * time.Second
 
 // deleteShockUploads deletes, best effort, the Shock nodes this attempt
 // uploaded (their locations) when it does not end in SUCCESS, with the
-// task's credential, bounded by shockCleanupTimeout (also after ctx ended).
-// A failure is logged at WARN with the node id only.
+// task's Shock credential (the one that uploaded them), bounded by
+// shockCleanupTimeout (also after ctx ended). A failure is logged at WARN
+// with the node id only.
 func (w *Worker) deleteShockUploads(ctx context.Context, task *model.Task, locations []string) {
-	token := taskToken(task.RuntimeHints)
+	token := taskShockToken(task.RuntimeHints)
 	if w.shock == nil || len(locations) == 0 || token == "" {
 		return
 	}
 	st := w.shock.WithToken(token)
+	if cred := taskStorageCredential(task.RuntimeHints); cred != "" {
+		st = w.shock.WithTokenForHost(cred, taskStorageCredentialHost(task.RuntimeHints))
+	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shockCleanupTimeout)
 	defer cancel()
 	for _, loc := range locations {

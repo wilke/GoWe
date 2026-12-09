@@ -67,10 +67,11 @@ func (s *outputStager) fail(err error) {
 	}
 }
 
-// redact returns err's text with the task's credential masked, for a log
-// line (a Shock error reply may echo what it received).
+// redact returns err's text with the task's credentials (token and storage
+// credential) masked, for a log line (a Shock error reply may echo what it
+// received).
 func (s *outputStager) redact(err error) string {
-	return redactSecrets(err.Error(), map[string]string{"_delegated_token": taskToken(s.task.RuntimeHints)})
+	return redactSecrets(err.Error(), taskCredentialMask(s.task.RuntimeHints))
 }
 
 // taskRoots returns the real paths of the task's own directories that

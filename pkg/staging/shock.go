@@ -75,6 +75,11 @@ type ShockStager struct {
 	allowed map[string]bool
 	// token is the task's credential bound by WithToken ("" = config.Token).
 	token string
+	// tokenBound is set by WithTokenForHost: every request must go to the
+	// host whose shockHostKey is tokenHostKey ("" = an invalid host: none).
+	tokenBound   bool
+	tokenHostKey string
+	tokenHost    string // as given, for messages
 }
 
 // ShockNode represents a Shock node response.
@@ -141,6 +146,18 @@ type ShockHostError struct {
 
 func (e *ShockHostError) Error() string {
 	return fmt.Sprintf("shock host %q is not allowed (not on the --shock-host list); no request was sent to it", e.Host)
+}
+
+// ShockCredentialHostError is returned for a request of a stager whose
+// credential is bound to one host (WithTokenForHost) to any other host.
+// Nothing was sent to the host.
+type ShockCredentialHostError struct {
+	Host  string // the host of the refused request
+	Bound string // the host the credential is bound to
+}
+
+func (e *ShockCredentialHostError) Error() string {
+	return fmt.Sprintf("shock host %q is not the host the credential is bound to (%q); no request was sent to it", e.Host, e.Bound)
 }
 
 // shockHTTPError is a Shock answer with an unexpected HTTP status.
@@ -247,6 +264,36 @@ func (s *ShockStager) WithToken(token string) *ShockStager {
 	return &clone
 }
 
+// WithTokenForHost is WithToken for a credential bound to one Shock host
+// ("host" or "host:port"): the copy sends no request at all to any other
+// host, whichever credential the request would carry
+// (*ShockCredentialHostError, before anything is sent), on top of the
+// allow-list. host is compared like the allow-list (shockHostKey); an
+// invalid host matches no request.
+func (s *ShockStager) WithTokenForHost(token, host string) *ShockStager {
+	clone := s.WithToken(token)
+	clone.tokenBound = true
+	clone.tokenHost = host
+	clone.tokenHostKey = ""
+	if k, ok := shockHostKey(s.scheme(), host); ok {
+		clone.tokenHostKey = k
+	}
+	return clone
+}
+
+// checkBoundHost returns a *ShockCredentialHostError when the stager's
+// credential is bound to a host (WithTokenForHost) and host ("host" or
+// "host:port" under scheme) is another one.
+func (s *ShockStager) checkBoundHost(scheme, host string) error {
+	if !s.tokenBound {
+		return nil
+	}
+	if k, ok := shockHostKey(scheme, host); !ok || s.tokenHostKey == "" || k != s.tokenHostKey {
+		return &ShockCredentialHostError{Host: host, Bound: s.tokenHost}
+	}
+	return nil
+}
+
 // DefaultHost returns the host used for shock://<node id> locations.
 func (s *ShockStager) DefaultHost() string {
 	return s.config.DefaultHost
@@ -259,12 +306,23 @@ func (s *ShockStager) HostAllowed(host string) bool {
 	return ok && s.allowed[k]
 }
 
-// checkHost returns a *ShockHostError unless host is allowed.
+// SameHost reports whether a and b ("host" or "host:port") are the same
+// host as this stager's requests and WithTokenForHost compare them (the
+// stager's scheme and its default port). An invalid host matches nothing.
+func (s *ShockStager) SameHost(a, b string) bool {
+	ka, okA := shockHostKey(s.scheme(), a)
+	kb, okB := shockHostKey(s.scheme(), b)
+	return okA && okB && ka == kb
+}
+
+// checkHost returns a *ShockHostError unless host is allowed, and a
+// *ShockCredentialHostError when the stager's credential is bound to
+// another host (WithTokenForHost).
 func (s *ShockStager) checkHost(host string) error {
 	if !s.HostAllowed(host) {
 		return &ShockHostError{Host: host}
 	}
-	return nil
+	return s.checkBoundHost(s.scheme(), host)
 }
 
 // scheme returns "http" or "https" based on config.
@@ -1112,8 +1170,13 @@ func (s *ShockStager) authToken(opts StageOptions) string {
 }
 
 // applyAuth adds authentication to the request. A credential is never sent
-// over https with TLS verification off: the request is refused instead.
+// over https with TLS verification off: the request is refused instead. A
+// stager whose credential is bound to one host (WithTokenForHost) refuses
+// every request to another host here, which every request passes through.
 func (s *ShockStager) applyAuth(req *http.Request, opts StageOptions) error {
+	if err := s.checkBoundHost(req.URL.Scheme, req.URL.Host); err != nil {
+		return err
+	}
 	token := s.authToken(opts)
 	if token == "" {
 		return nil // anonymous access
@@ -1199,6 +1262,41 @@ func checkShockHost(host string) error {
 		}
 	}
 	return nil
+}
+
+// NormalizeShockHost checks a Shock host ("host" or "host:port", see
+// checkShockHost) and returns it in the form the allow-list compares
+// (shockHostKey): ASCII, lower case, without the port when it is the
+// default port of https (443), Shock's scheme. Two hosts are the same Shock
+// host when their normalised forms are equal (SameShockHost).
+func NormalizeShockHost(host string) (string, error) {
+	if err := checkShockHost(host); err != nil {
+		return "", err
+	}
+	k, ok := shockHostKey("https", host)
+	if !ok {
+		return "", fmt.Errorf("host %q: not a Shock host name", host)
+	}
+	hostPort := strings.TrimPrefix(k, "https://")
+	name, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return "", fmt.Errorf("host %q: %w", host, err)
+	}
+	if port == "443" {
+		if strings.Contains(name, ":") {
+			return "[" + name + "]", nil
+		}
+		return name, nil
+	}
+	return hostPort, nil
+}
+
+// SameShockHost reports whether a and b ("host" or "host:port") name the
+// same Shock host (NormalizeShockHost). An invalid host matches nothing.
+func SameShockHost(a, b string) bool {
+	na, errA := NormalizeShockHost(a)
+	nb, errB := NormalizeShockHost(b)
+	return errA == nil && errB == nil && na == nb
 }
 
 // ShockDestinationHost returns the host of a shock://host[/path] output

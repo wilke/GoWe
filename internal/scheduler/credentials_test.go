@@ -250,8 +250,8 @@ type credEnv struct {
 
 // newCredEnv builds a scheduler whose registry has the real WorkerExecutor
 // (Submit just leaves the task QUEUED for a worker) and registers rawCWL with
-// a token-carrying submission.
-func newCredEnv(t *testing.T, rawCWL string, cfg func(*Config), outputDest string) *credEnv {
+// a token-carrying submission (mods may change it before it is stored).
+func newCredEnv(t *testing.T, rawCWL string, cfg func(*Config), outputDest string, mods ...func(*model.Submission)) *credEnv {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st, err := store.NewSQLiteStore(":memory:", logger)
@@ -295,6 +295,9 @@ func newCredEnv(t *testing.T, rawCWL string, cfg func(*Config), outputDest strin
 		State: model.SubmissionStatePending, Inputs: map[string]any{}, Outputs: map[string]any{},
 		Labels: map[string]string{}, UserToken: credTestToken, AuthProvider: "bvbrc",
 		OutputDestination: outputDest, CreatedAt: now,
+	}
+	for _, m := range mods {
+		m(sub)
 	}
 	if err := st.CreateSubmission(ctx, sub); err != nil {
 		t.Fatal(err)

@@ -1556,6 +1556,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	}
 	cfg, tool, job := prep.cfg, prep.tool, prep.job
 	stageToken, tokenMask, stageInMs := prep.stageToken, prep.tokenMask, prep.stageInMs
+	storageCred := prep.storageCred
 	prep = nil
 
 	// Execute the tool.
@@ -1600,7 +1601,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 				ExitCode:  &result.ExitCode,
 				Stdout:    result.Stdout,
 				Stderr:    result.Stderr + "\n" + errText,
-				Outputs:   w.redactOutputsForReport(task.ID, result.Outputs, stageToken),
+				Outputs:   w.redactOutputsForReport(task.ID, result.Outputs, stageToken, storageCred),
 				StageInMs: &stageInMs,
 			})
 		}
@@ -1658,7 +1659,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 			ExitCode:   &result.ExitCode,
 			Stdout:     result.Stdout,
 			Stderr:     result.Stderr + "\n" + stageErr.Error(),
-			Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken),
+			Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken, storageCred),
 			StageInMs:  &stageInMs,
 			StageOutMs: &stageOutMs,
 			Permanent:  true,
@@ -1676,7 +1677,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 			ExitCode:   &result.ExitCode,
 			Stdout:     result.Stdout,
 			Stderr:     result.Stderr + "\n" + fmt.Sprintf("stage-out: %d output(s) could not be uploaded to the shock:// output_destination; first error: %v", walker.failed, newRedactedError(walker.firstErr, tokenMask)),
-			Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken),
+			Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken, storageCred),
 			StageInMs:  &stageInMs,
 			StageOutMs: &stageOutMs,
 		})
@@ -1687,7 +1688,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 		ExitCode:   &result.ExitCode,
 		Stdout:     result.Stdout,
 		Stderr:     result.Stderr,
-		Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken),
+		Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken, storageCred),
 		StageInMs:  &stageInMs,
 		StageOutMs: &stageOutMs,
 	}); err != nil {
@@ -1699,12 +1700,13 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 
 // cwlJob is a task prepared for cwltool.ExecuteTool by prepareCWLJob.
 type cwlJob struct {
-	cfg        cwltool.Config
-	tool       *cwl.CommandLineTool
-	job        map[string]any    // the job with secrets applied, remapped and staged in
-	stageToken string            // the delegated staging token ("" if none)
-	tokenMask  map[string]string // redaction mask holding stageToken; nil if none
-	stageInMs  int64
+	cfg         cwltool.Config
+	tool        *cwl.CommandLineTool
+	job         map[string]any    // the job with secrets applied, remapped and staged in
+	stageToken  string            // the delegated staging token ("" if none)
+	storageCred string            // the storage credential, Shock only ("" if none)
+	tokenMask   map[string]string // redaction mask holding stageToken and storageCred; nil if none
+	stageInMs   int64
 }
 
 // stageInError marks a stage-in failure returned by prepareCWLJob, which a
@@ -1766,14 +1768,13 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		cfg.InputValidation = validate.Mode(task.RuntimeHints.InputValidation)
 	}
 
-	// The delegated token is always part of the redaction mask for the
-	// reported stdout/stderr/outputs, even for staging-only tasks, and is
-	// captured before staging. On-disk task files are NOT rewritten.
+	// The delegated token (and the storage credential, Shock only) is always
+	// part of the redaction mask for the reported stdout/stderr/outputs, even
+	// for staging-only tasks, and is captured before staging. On-disk task
+	// files are NOT rewritten.
 	stageToken := taskToken(task.RuntimeHints)
-	var tokenMask map[string]string
-	if len(stageToken) >= redactSecretsMinLength {
-		tokenMask = map[string]string{"_delegated_token": stageToken}
-	}
+	storageCred := taskStorageCredential(task.RuntimeHints)
+	tokenMask := taskCredentialMask(task.RuntimeHints)
 
 	// Parse the tool up front: the image check below needs its image ref, and
 	// a malformed tool should fail before any data is staged.
@@ -1830,27 +1831,36 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	stageInMs := time.Since(stageInStart).Milliseconds()
 
 	return &cwlJob{
-		cfg:        cfg,
-		tool:       tool,
-		job:        job,
-		stageToken: stageToken,
-		tokenMask:  tokenMask,
-		stageInMs:  stageInMs,
+		cfg:         cfg,
+		tool:        tool,
+		job:         job,
+		stageToken:  stageToken,
+		storageCred: storageCred,
+		tokenMask:   tokenMask,
+		stageInMs:   stageInMs,
 	}, nil
 }
 
-// redactOutputsForReport scans outputs for the exact delegated token and
-// replaces any occurrence with "***REDACTED***" before they leave the worker,
-// logging a WARN with the task id (never the value).
-func (w *Worker) redactOutputsForReport(taskID string, outputs map[string]any, token string) map[string]any {
-	if len(token) < redactSecretsMinLength {
-		return outputs
+// redactOutputsForReport scans outputs for each exact credential (the
+// delegated token stageToken, the storage credential storageCred) and
+// replaces any occurrence with "***REDACTED***" before they leave the
+// worker, logging a WARN that names which credential with the task id
+// (never the value).
+func (w *Worker) redactOutputsForReport(taskID string, outputs map[string]any, stageToken, storageCred string) map[string]any {
+	for _, c := range []struct{ value, what string }{
+		{stageToken, "delegated token"},
+		{storageCred, "storage credential"},
+	} {
+		if len(c.value) < redactSecretsMinLength {
+			continue
+		}
+		redacted, found := redactTokenInOutputs(outputs, c.value)
+		if found {
+			w.logger.Warn(c.what+" found in task outputs; redacted before reporting", "task_id", taskID)
+		}
+		outputs = redacted
 	}
-	redacted, found := redactTokenInOutputs(outputs, token)
-	if found {
-		w.logger.Warn("delegated token found in task outputs; redacted before reporting", "task_id", taskID)
-	}
-	return redacted
+	return outputs
 }
 
 // executeLegacy executes a task using the legacy _base_command approach.
@@ -1996,10 +2006,10 @@ func (w *Worker) executeLegacy(ctx context.Context, task *model.Task, taskDir st
 // bad input value fails identically on every retry, so the server should
 // make this FAILED terminal instead of consuming the task's retry budget.
 func (w *Worker) reportFailure(ctx context.Context, task *model.Task, execErr error) error {
-	// The delegated token is unconditionally part of the mask for anything
-	// reported, whichever path failed.
-	if tok := taskToken(task.RuntimeHints); len(tok) >= redactSecretsMinLength {
-		execErr = newRedactedError(execErr, map[string]string{"_delegated_token": tok})
+	// The delegated token and the storage credential are unconditionally part
+	// of the mask for anything reported, whichever path failed.
+	if mask := taskCredentialMask(task.RuntimeHints); mask != nil {
+		execErr = newRedactedError(execErr, mask)
 	}
 	exitCode := -1
 	reportErr := w.reportComplete(ctx, task.ID, TaskResult{
@@ -2121,13 +2131,21 @@ func (w *Worker) stagerWithOverrides(overrides *model.StagerOverrides) execution
 		}
 	}
 
-	// The Shock stager gets the task's token too; it sends it only to the
-	// hosts on --shock-host.
+	// The Shock stager gets the task's Shock credential: the storage
+	// credential (a service identity's own Shock secret) when present, else
+	// the task's token; it sends it only to the hosts on --shock-host. The
+	// storage credential goes nowhere else: the http(s) and ws handlers above
+	// see HTTPCredential only, and its Shock stager is bound to its one host
+	// (StorageCredentialHost; none when it is missing): no request at all
+	// goes to another host.
 	delete(handlers, "shock")
 	if w.shock != nil {
-		if token != "" {
+		switch {
+		case overrides.StorageCredential != "":
+			handlers["shock"] = w.shock.WithTokenForHost(overrides.StorageCredential, overrides.StorageCredentialHost)
+		case token != "":
 			handlers["shock"] = w.shock.WithToken(token)
-		} else {
+		default:
 			handlers["shock"] = w.shock
 		}
 	}

@@ -48,6 +48,9 @@ var guardedFields = []string{
 	"RuntimeHints.InjectBVBRCToken",
 	"RuntimeHints.TokenBlessingID",
 	"StagerOverrides.HTTPCredential",
+	// The storage credential (a service identity's Shock secret): attached
+	// only by addStorageCredential, cleared only by the scrubbers.
+	"StagerOverrides.StorageCredential",
 }
 
 type moduleLoader struct {
@@ -327,7 +330,7 @@ func TestRuntimeHintsCredentialFields_AssignedOnlyInCredentialsGo(t *testing.T) 
 		t.Fatalf("meta-test scanned only %d files; loader is broken", checked)
 	}
 	if len(violations) > 0 {
-		t.Fatalf("RuntimeHints.InjectBVBRCToken / TokenBlessingID and StagerOverrides.HTTPCredential may be written only in %v; found:\n  %s",
+		t.Fatalf("RuntimeHints.InjectBVBRCToken / TokenBlessingID and StagerOverrides.HTTPCredential / StorageCredential may be written only in %v; found:\n  %s",
 			allowListNames(), strings.Join(violations, "\n  "))
 	}
 }
@@ -350,8 +353,10 @@ func TestCredentialWriterScanner_Self(t *testing.T) {
 		"assignment of RuntimeHints.InjectBVBRCToken",
 		"assignment of RuntimeHints.TokenBlessingID",
 		"assignment of StagerOverrides.HTTPCredential",
+		"assignment of StagerOverrides.StorageCredential",
 		"composite literal of RuntimeHints.InjectBVBRCToken",
 		"composite literal of StagerOverrides.HTTPCredential",
+		"composite literal of StagerOverrides.StorageCredential",
 		"address-of of RuntimeHints.InjectBVBRCToken",
 	}
 	for _, w := range wantKinds {

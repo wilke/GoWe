@@ -207,15 +207,27 @@ func ValidateOutputDestination(dest string) error {
 }
 
 // CheckShockDestinationCaller refuses a shock:// output_destination for a
-// caller without a provider token (REST API and web UI): Shock uploads use
-// the submitter's own token, never an anonymous request; a service identity
-// has none. hasToken: the caller has a provider token; service: the caller
-// is a service identity. nil for any other destination.
-func CheckShockDestinationCaller(dest string, hasToken, service bool) error {
-	if !IsShockLocation(dest) || (hasToken && !service) {
+// caller without a credential for Shock (REST API and web UI): Shock uploads
+// use the submitter's own provider token, or for a service identity (which
+// has none) the storage_token it submitted with the job; never an anonymous
+// request. hasToken: the caller has a provider token; service: the caller is
+// a service identity; hasStorageToken: the submission carries a storage
+// token (only ever accepted from a service identity). nil for any other
+// destination.
+func CheckShockDestinationCaller(dest string, hasToken, service, hasStorageToken bool) error {
+	if !IsShockLocation(dest) {
 		return nil
 	}
-	return errors.New("output_destination shock:// needs the submitter's own provider token (Shock uploads use it) and this caller has none: authenticate first; service identities are not supported yet")
+	if service {
+		if hasStorageToken {
+			return nil
+		}
+		return errors.New("output_destination shock:// needs a credential for Shock and a service identity has no provider token: submit the service's own Shock secret as storage_token (gowe submit --storage-token-file)")
+	}
+	if hasToken {
+		return nil
+	}
+	return errors.New("output_destination shock:// needs the submitter's own provider token (Shock uploads use it) and this caller has none: authenticate first")
 }
 
 // BuildLocation constructs a location URI from scheme and path.

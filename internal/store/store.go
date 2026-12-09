@@ -48,11 +48,18 @@ type Store interface {
 	// ActivateSubmission moves a submission PENDING→RUNNING; applied=false
 	// (no error) when it is no longer PENDING.
 	ActivateSubmission(ctx context.Context, id string) (bool, error)
-	// PurgeSubmissionSecrets clears a submission's secret values (keeping
-	// SecretNames for auditability) and stamps SecretsPurgedAt=at.
+	// PurgeSubmissionSecrets clears a submission's secret values and its
+	// storage credential (keeping SecretNames for auditability) and stamps
+	// SecretsPurgedAt=at (and StorageTokenPurgedAt=at when it had a storage
+	// credential).
 	PurgeSubmissionSecrets(ctx context.Context, id string, at time.Time) error
+	// ClearSubmissionStorageToken clears only the storage credential (token
+	// and storage host) and stamps StorageTokenPurgedAt=at, leaving the
+	// secrets and SecretsPurgedAt alone, only while the submission is in a
+	// terminal state. Returns whether one was cleared.
+	ClearSubmissionStorageToken(ctx context.Context, id string, at time.Time) (bool, error)
 	// ScrubTaskSecretsForSubmission clears RuntimeHints.Secrets and any
-	// StagerOverrides.HTTPCredential from every task belonging to
+	// StagerOverrides.HTTPCredential / StorageCredential from every task belonging to
 	// submissionID, persisting the change. CancelNonTerminalTasks (a
 	// state-only bulk UPDATE) and PurgeSubmissionSecrets (which only touches
 	// the submissions row) never reach tasks.runtime_hints, so the per-task
@@ -63,8 +70,8 @@ type Store interface {
 	// secret-bearing tasks (returns 0, nil).
 	ScrubTaskSecretsForSubmission(ctx context.Context, submissionID string) (int, error)
 	// ListSubmissionsWithSecretsForRetention returns terminal-state
-	// submissions that still carry secret values, for the scheduler's
-	// retention sweep. Secret values are never decrypted here (Secrets is
+	// submissions that still carry secret values or a storage credential,
+	// for the scheduler's retention sweep. Secret values are never decrypted here (Secrets is
 	// always nil on the results).
 	ListSubmissionsWithSecretsForRetention(ctx context.Context) ([]*model.Submission, error)
 	// ListSubmissionsAwaitingOutputStaging returns COMPLETED submissions with
