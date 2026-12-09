@@ -574,6 +574,9 @@ func serviceRefusal(task *model.Task) error {
 	if hints.InjectBVBRCToken {
 		return errors.New("a service cannot receive the submitter's token (token injection is not supported for services)")
 	}
+	if taskStorageCredential(hints) != "" {
+		return errors.New("a service does not accept a storage credential (storage_token): stage its shock:// inputs in a batch step instead")
+	}
 	return nil
 }
 

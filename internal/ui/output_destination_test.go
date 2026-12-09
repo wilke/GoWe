@@ -29,7 +29,7 @@ func TestHandleSubmissionCreatePost_OutputDestination(t *testing.T) {
 		{"shock destination with a token", user, "shock://shock.example.org", ""},
 		{"shock destination with a path", user, "shock://shock.example.org/results", "VALIDATION"},
 		{"shock scheme not lower case", user, "SHOCK://shock.example.org", "lower case"},
-		{"shock destination without a token", tokenless, "shock://shock.example.org", "service identities are not supported yet"},
+		{"shock destination without a token", tokenless, "shock://shock.example.org", "authenticate first"},
 		{"shock destination for a service identity", service, "shock://shock.example.org", "provider token"},
 		{"ws destination without a token", tokenless, "ws:///tester@bvbrc/home/out/", ""},
 	}

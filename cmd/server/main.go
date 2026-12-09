@@ -234,9 +234,11 @@ func main() {
 	st.SetCheckoutHoldAfter(*checkoutHoldAfter)
 
 	// Configure provider-token encryption at rest. A configured key encrypts the
-	// submitter's token in submissions.user_token and any bearer credential in
-	// tasks.runtime_hints. With no key, delegated submissions (those carrying a
-	// provider token) are refused unless --allow-plaintext-tokens is set.
+	// submitter's token in submissions.user_token, a service identity's storage
+	// credential in submissions.storage_token and any bearer or storage
+	// credential in tasks.runtime_hints. With no key, delegated submissions
+	// (those carrying a provider token or a storage token) are refused unless
+	// --allow-plaintext-tokens is set.
 	tokenCipher, err := loadTokenCipher(*tokenKeyFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "token encryption key: %v\n", err)
@@ -588,6 +590,12 @@ func main() {
 		os.Exit(2)
 	}
 	schedCfg.ShockIntermediateExpiration = *shockIntermediateExpiration
+	// A storage token is never kept forever: under a "keep" retention it is
+	// cleared after the default retention's TTL (or 720h, the scheduler's
+	// default, when the default is not a TTL).
+	if secretsRetentionPolicy.Kind == model.SecretsRetentionTTL {
+		schedCfg.StorageTokenKeepTTL = secretsRetentionPolicy.TTL
+	}
 	serverOpts = append(serverOpts, server.WithTokenBlessingMode(schedCfg.TokenBlessing))
 	if schedCfg.TokenBlessing == scheduler.TokenBlessingDev {
 		logger.Warn("DEV MODE: --token-blessing=dev: tools that request the user's provider token are granted it WITHOUT an administrator blessing. Never use this on a production server.",

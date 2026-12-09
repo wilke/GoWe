@@ -121,7 +121,8 @@ type S3StagerConfig struct {
 
 // ShockStagerConfig contains Shock stager settings. There is no worker-wide
 // Shock credential: a task's Shock requests carry the task's own credential
-// (StagerOverrides.HTTPCredential), or none.
+// (StagerOverrides.StorageCredential when present, else
+// StagerOverrides.HTTPCredential), or none.
 type ShockStagerConfig struct {
 	// Hosts (--shock-host) are the Shock hosts ("host" or "host:port",
 	// lower-case) the worker may talk to; the first is the default host for

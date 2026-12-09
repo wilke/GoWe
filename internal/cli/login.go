@@ -97,49 +97,60 @@ func resolveToken(tokenFile string) (string, error) {
 // token with surrounding white space trimmed. The error never quotes the
 // content.
 func readTokenFile(path string) (string, error) {
+	return readSecretFile("--token-file", path)
+}
+
+// readSecretFile is readTokenFile for the file of the flag named flag
+// (--token-file, --storage-token-file); messages name that flag.
+func readSecretFile(flag, path string) (string, error) {
+	return readSecretFileMax(flag, path, maxTokenFileBytes)
+}
+
+// readSecretFileMax is readSecretFile with a file of at most maxBytes.
+func readSecretFileMax(flag, path string, maxBytes int64) (string, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("--token-file: %w", err)
+		return "", fmt.Errorf("%s: %w", flag, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("--token-file %s is a symbolic link; give the path of the file itself", path)
+		return "", fmt.Errorf("%s %s is a symbolic link; give the path of the file itself", flag, path)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("--token-file %s is not a regular file", path)
+		return "", fmt.Errorf("%s %s is not a regular file", flag, path)
 	}
 	f, err := openNoFollow(path)
 	if err != nil {
-		return "", fmt.Errorf("--token-file: %w", err)
+		return "", fmt.Errorf("%s: %w", flag, err)
 	}
 	defer f.Close()
 	// Check the file that was opened (it may have been replaced since the
 	// Lstat above).
 	ofi, err := f.Stat()
 	if err != nil {
-		return "", fmt.Errorf("--token-file: %w", err)
+		return "", fmt.Errorf("%s: %w", flag, err)
 	}
 	if !ofi.Mode().IsRegular() || !os.SameFile(fi, ofi) {
-		return "", fmt.Errorf("--token-file %s changed while it was opened", path)
+		return "", fmt.Errorf("%s %s changed while it was opened", flag, path)
 	}
 	if perm := ofi.Mode().Perm(); perm&0o077 != 0 {
-		return "", fmt.Errorf("--token-file %s has mode %04o; it must be 0600 or stricter (chmod 600 %s)", path, perm, path)
+		return "", fmt.Errorf("%s %s has mode %04o; it must be 0600 or stricter (chmod 600 %s)", flag, path, perm, path)
 	}
 	if err := checkFileOwner(ofi); err != nil {
-		return "", fmt.Errorf("--token-file %s: %w", path, err)
+		return "", fmt.Errorf("%s %s: %w", flag, path, err)
 	}
-	if ofi.Size() > maxTokenFileBytes {
-		return "", fmt.Errorf("--token-file %s is larger than %d bytes", path, maxTokenFileBytes)
+	if ofi.Size() > maxBytes {
+		return "", fmt.Errorf("%s %s is larger than %d bytes", flag, path, maxBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read --token-file %s: %w", path, err)
+		return "", fmt.Errorf("read %s %s: %w", flag, path, err)
 	}
-	if len(data) > maxTokenFileBytes {
-		return "", fmt.Errorf("--token-file %s is larger than %d bytes", path, maxTokenFileBytes)
+	if int64(len(data)) > maxBytes {
+		return "", fmt.Errorf("%s %s is larger than %d bytes", flag, path, maxBytes)
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", fmt.Errorf("--token-file %s is empty", path)
+		return "", fmt.Errorf("%s %s is empty", flag, path)
 	}
 	return token, nil
 }

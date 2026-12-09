@@ -22,7 +22,7 @@ gowe [command] [flags]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--server` | `http://localhost:8080` | GoWe server URL |
+| `--server` | `http://localhost:8080` | GoWe server URL. The CLI refuses redirects that change the scheme or host, so give the final URL (e.g. `https://…` when a proxy redirects http to https) |
 | `--debug` | `false` | Enable debug logging |
 | `--log-level` | `info` | Log level: debug, info, warn, error |
 | `--log-format` | `text` | Log format: text, json |
@@ -82,6 +82,10 @@ gowe submit --workflow <id-or-name> [flags]
 - `--workspace-url` - Workspace service URL for `--workspace-upload` (or `GOWE_WORKSPACE_URL`; default: production)
 - `--debug` - Debug mode for this submission: workers keep its task working directories instead of deleting them after success (distinct from the global `--debug` logging flag)
 - `--dry-run` - Validate without executing
+- `--storage-token-file FILE` - **Service identities only** (with `--token-file`): read the service's own Shock secret, its *storage credential*, from FILE and send it as `storage_token`; workers use it for `shock://` staging only (inputs and a `shock://` `--output-destination`), on the `--storage-host` only. FILE must be a regular file (never a symbolic link) owned by you, mode 0600 or stricter, at most a 4096-byte token plus a trailing newline; its content (white space around it trimmed) must be 8-4096 printable ASCII characters without white space, not starting with `enc:`. There is no argument or environment form, and the request body is not logged even with `--debug` (nor is any submission body carrying `--secret` values). The command fails when the server's answer lacks `"storage_credential": true` (a server too old for the field ignored it: the submission was created without the credential; cancel it)
+- `--storage-host HOST[:PORT]` - Required with `--storage-token-file`, refused without it: the one Shock host the storage credential may be sent to (sent as `storage_host`). A `shock://` `--output-destination` must name it (the server answers 400 otherwise), and a task whose `shock://` inputs name another host fails before dispatch. A service workflow (`gowe:Service`) cannot be submitted with a storage credential (400)
+
+The CLI never follows a redirect of a non-GET request, nor any redirect to another scheme or host.
 
 **Examples:**
 
@@ -109,6 +113,11 @@ gowe submit pipeline.cwl -i inputs.yaml --dry-run
 
 # Keep every task's working directory on the workers for troubleshooting
 gowe submit pipeline.cwl -i inputs.yaml --debug
+
+# A service identity uploading to Shock with its own Shock secret
+gowe --token-file ~/.gowe/router.token submit --workflow my-wf -i inputs.yaml \
+  --output-destination shock://shock.example.org --storage-token-file ~/.gowe/router-shock.secret \
+  --storage-host shock.example.org
 ```
 
 **Input file format (YAML):**

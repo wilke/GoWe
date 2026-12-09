@@ -38,12 +38,23 @@ import (
 // encoded as base64 (standard or raw) or hex and decoding to exactly 32 bytes.
 const EnvKeyVar = "GOWE_TOKEN_KEY"
 
+// MarkerPrefix starts every marker of an on-disk encrypted format, whatever
+// its version. A secret that itself starts with it could be mistaken for
+// ciphertext; callers validating a new secret may refuse it (HasMarkerPrefix).
+const MarkerPrefix = "enc:"
+
 // Marker prefixes for the on-disk encrypted formats. The version segment lets
 // the format evolve without ambiguity. markerV2 binds AAD; markerV1 does not.
 const (
-	markerV1 = "enc:v1:"
-	markerV2 = "enc:v2:"
+	markerV1 = MarkerPrefix + "v1:"
+	markerV2 = MarkerPrefix + "v2:"
 )
+
+// HasMarkerPrefix reports whether v starts with MarkerPrefix (any version
+// marker, known or not).
+func HasMarkerPrefix(v string) bool {
+	return strings.HasPrefix(v, MarkerPrefix)
+}
 
 // keyLen is the AES-256 key length in bytes.
 const keyLen = 32
@@ -150,6 +161,30 @@ func (c *Cipher) Decrypt(v, aad string) (string, error) {
 		return c.open(strings.TrimPrefix(v, markerV1), nil)
 	default:
 		return v, nil // legacy plaintext passthrough
+	}
+}
+
+// ErrNotCurrentFormat is returned (wrapped) by DecryptStrict for a value that
+// is not in the current AAD-bound format: a legacy v1 blob or an unmarked
+// (plaintext) value.
+var ErrNotCurrentFormat = errors.New("tokencrypt: value is not in the current AAD-bound format (enc:v2:)")
+
+// DecryptStrict is Decrypt accepting ONLY the current AAD-bound format: a v2
+// value is authenticated against aad; a legacy v1 blob and an unmarked
+// (plaintext) value are errors (ErrNotCurrentFormat), never passed through.
+// For fields that never had a v1 or plaintext form. Empty input returns
+// empty. Errors never contain the value.
+func (c *Cipher) DecryptStrict(v, aad string) (string, error) {
+	if v == "" {
+		return "", nil
+	}
+	switch {
+	case strings.HasPrefix(v, markerV2):
+		return c.open(strings.TrimPrefix(v, markerV2), aadBytes(aad))
+	case strings.HasPrefix(v, markerV1):
+		return "", fmt.Errorf("%w: legacy enc:v1: blob (not bound to its row)", ErrNotCurrentFormat)
+	default:
+		return "", fmt.Errorf("%w: unencrypted value", ErrNotCurrentFormat)
 	}
 }
 

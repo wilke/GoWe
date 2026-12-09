@@ -212,9 +212,22 @@ gowe-worker \
 Shock staging uses **only the credential that comes with the task** (the
 submitter's token, attached by the scheduler when the task has a `shock://`
 input or destination), sent as `Authorization: OAuth <token>` and only to
-the hosts on `--shock-host`. There is no anonymous Shock traffic: a task with
-a `shock://` input or destination but no token is FAILED before anything
-runs. Every request is checked before it is sent (also node reads, deletes
+the hosts on `--shock-host`. A task of a GoWe service identity (which has no
+provider token) can carry instead the service's own Shock secret, its
+*storage credential* (`RuntimeHints.StagerOverrides.StorageCredential`,
+submitted with the job as `storage_token`), bound to one Shock host
+(`StorageCredentialHost`, the submission's `storage_host`): when present, the
+Shock handler uses it (else the submitter's token) and sends no request at
+all to any other host, also one on `--shock-host`; a task whose storage
+credential has no host or a host not on `--shock-host`, or whose Shock
+destination or any Shock input names another host, is FAILED before
+anything runs. The http(s) and `ws://` stagers never
+get it, a tool never gets it (no injection, whatever the blessing), it is in
+every redaction mask the token is in (reported stdout/stderr, error messages,
+outputs, stage-out log lines) and dropped when the task ends; a
+`gowe:Service` task carrying one is FAILED before it starts. There is no
+anonymous Shock traffic: a task with a `shock://` input or destination but
+neither credential is FAILED before anything runs. Every request is checked before it is sent (also node reads, deletes
 and redirects; a redirect to another scheme, host or port is refused). The
 worker's `--ca-cert` applies; with `--insecure` the token is never sent over
 https (such a request fails), and the worker refuses to start with
@@ -259,7 +272,10 @@ loopback one without `--shock-use-http`.
   output state is `skipped`). A workflow's default `shock://` locations are
   fetched with the runner's token: run only workflows you trust and list only
   Shock hosts you trust (as with `ws://`). A lost reply to a node creation can
-  leave an empty orphan node. An output is intermediate (it expires) only
+  leave an empty orphan node. A storage credential has no expiry and is sent
+  to its one storage host only, so the service's secret should be valid for
+  that Shock host only; the operator of a worker group sees the
+  storage credentials of the tasks it runs, like users' tokens. An output is intermediate (it expires) only
   when every step consuming it is pinned to the worker executor (its
   `gowe:Execution` hint says `executor: worker`, or the server forces or
   defaults to the worker executor); a step that is merely auto-promoted
@@ -649,7 +665,9 @@ Tasks include the submitting user's token in `RuntimeHints.StagerOverrides.HTTPC
 
 The worker uses this token for `ws://` (BV-BRC Workspace) staging, for
 `shock://` staging only towards the hosts on `--shock-host` (see
-[Shock Staging](#shock-staging)), and for `http://`/`https://` staging
+[Shock Staging](#shock-staging); a service identity's storage credential,
+`StagerOverrides.StorageCredential`, takes its place there, towards its one
+storage host only, and is used for nothing else), and for `http://`/`https://` staging
 **only towards the hosts listed in `--staging-token-http-hosts`**:
 
 - The token is added to a request only when the request's host (`host` or

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -207,20 +208,15 @@ func shrinkServiceTimers(t *testing.T) {
 }
 
 // freePortRange returns a range of n ports all of which could be bound (all
-// interfaces) when it was checked; it tries ranges starting at ports the
-// system hands out until one is free throughout.
+// interfaces) when it was checked. It tries random ranges in 10000-19999:
+// below the default service port range (20000-20999, which real service
+// workers on the same host may use) and below the system's ephemeral range
+// (32768 and up on Linux), whose ports other processes on a busy host can
+// nearly use up, so that no n neighbouring ones are free.
 func freePortRange(t *testing.T, n int) (int, int) {
 	t.Helper()
 	for attempt := 0; attempt < 200; attempt++ {
-		l, err := net.Listen("tcp", ":0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-		if p+n-1 > 65535 {
-			p = 65535 - n + 1
-		}
+		p := 10000 + rand.Intn(10000-n)
 		free := true
 		for q := p; q < p+n; q++ {
 			if !portBindable(q) {

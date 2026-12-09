@@ -15,6 +15,10 @@ import (
 // one-second-old one for retention purposes.
 const secretsRetentionSweepInterval = time.Minute
 
+// defaultStorageTokenKeepTTL is Config.StorageTokenKeepTTL when unset: a
+// storage token is never kept forever, also under a "keep" policy.
+const defaultStorageTokenKeepTTL = 720 * time.Hour
+
 // sweepSecretsRetention purges secret values for terminal submissions whose
 // SecretsRetention policy (see pkg/model.SecretsRetentionPolicy) says they
 // are due, and — since children inherit the parent's policy string at
@@ -43,6 +47,13 @@ func (l *Loop) sweepSecretsRetention(ctx context.Context, now time.Time) {
 // and purges its secret values when due. Errors are logged, never
 // returned: one bad submission (an unparseable policy, a store error) must
 // not block the rest of the sweep.
+//
+// The storage token follows the same policy, except that "keep" keeps it
+// only for storageTokenKeepTTL after the submission ended: then the token
+// alone is cleared (ClearSubmissionStorageToken, with its host and the
+// tasks' copies) while the other secrets stay and the submission is not
+// marked purged; a retry or requeue then fails with
+// model.StorageCredentialMissing.
 func (l *Loop) purgeSubmissionSecretsIfDue(ctx context.Context, sub *model.Submission, now time.Time) {
 	policy, err := model.ParseSecretsRetention(sub.SecretsRetention)
 	if err != nil {
@@ -51,6 +62,10 @@ func (l *Loop) purgeSubmissionSecretsIfDue(ctx context.Context, sub *model.Submi
 		return
 	}
 	if !secretsPurgeDue(policy, sub, now) {
+		if policy.Kind == model.SecretsRetentionKeep && sub.StorageHost != "" &&
+			secretsPurgeDue(model.SecretsRetentionPolicy{Kind: model.SecretsRetentionTTL, TTL: l.storageTokenKeepTTL()}, sub, now) {
+			l.clearKeptStorageToken(ctx, sub, now)
+		}
 		return
 	}
 	if err := l.store.PurgeSubmissionSecrets(ctx, sub.ID, now); err != nil {
@@ -68,6 +83,35 @@ func (l *Loop) purgeSubmissionSecretsIfDue(ctx context.Context, sub *model.Submi
 	// names were on it.
 	l.logger.Info("secrets retention sweep: purged submission secrets",
 		"submission_id", sub.ID, "names", len(sub.SecretNames), "policy", policy.String())
+}
+
+// storageTokenKeepTTL is Config.StorageTokenKeepTTL, defaultStorageTokenKeepTTL
+// when unset.
+func (l *Loop) storageTokenKeepTTL() time.Duration {
+	if l.config.StorageTokenKeepTTL > 0 {
+		return l.config.StorageTokenKeepTTL
+	}
+	return defaultStorageTokenKeepTTL
+}
+
+// clearKeptStorageToken clears the storage token of a terminal submission
+// under a "keep" policy once storageTokenKeepTTL has passed, and the tasks'
+// copies of it (the submission is terminal: its tasks hold no other secret
+// any more, the terminal scrub removed them). Errors are logged.
+func (l *Loop) clearKeptStorageToken(ctx context.Context, sub *model.Submission, now time.Time) {
+	cleared, err := l.store.ClearSubmissionStorageToken(ctx, sub.ID, now)
+	if err != nil {
+		l.logger.Error("secrets retention sweep: clear storage token failed", "submission_id", sub.ID, "error", err)
+		return
+	}
+	if !cleared {
+		return
+	}
+	if _, err := l.store.ScrubTaskSecretsForSubmission(ctx, sub.ID); err != nil {
+		l.logger.Error("secrets retention sweep: scrub task credentials failed", "submission_id", sub.ID, "error", err)
+	}
+	l.logger.Info("secrets retention sweep: cleared the storage token of a submission whose secrets are kept",
+		"submission_id", sub.ID, "after", l.storageTokenKeepTTL().String())
 }
 
 // secretsPurgeDue reports whether policy says sub's secret values are due

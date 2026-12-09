@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/me/gowe/pkg/model"
 )
@@ -28,10 +29,32 @@ type Client struct {
 func NewClient(baseURL string, logger *slog.Logger) *Client {
 	return &Client{
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{CheckRedirect: checkRedirect},
 		Logger:     logger,
 		Token:      LoadToken(),
 	}
+}
+
+// checkRedirect is the Client's redirect policy: a request other than GET is
+// never redirected (its body may hold a secret, e.g. a submission's
+// storage_token or secrets), no redirect may change the scheme or the host
+// (with its port) of the original request, and at most 10 are followed.
+// Messages name the target's scheme and host only.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	orig := via[0]
+	if orig.Method != http.MethodGet {
+		return fmt.Errorf("refusing to follow a redirect of a %s request (to %s://%s): the server must answer it directly", orig.Method, req.URL.Scheme, req.URL.Host)
+	}
+	if !strings.EqualFold(req.URL.Scheme, orig.URL.Scheme) || !strings.EqualFold(req.URL.Host, orig.URL.Host) {
+		return fmt.Errorf("refusing to follow a redirect to another scheme or host (%s://%s)", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
 }
 
 // apiResponse is the parsed envelope.
@@ -45,12 +68,13 @@ type apiResponse struct {
 
 // do performs an HTTP request and returns the parsed envelope.
 func (c *Client) do(method, path string, body any) (*apiResponse, error) {
-	return c.send(method, path, body, true)
+	return c.send(method, path, body, true, true)
 }
 
-// send is do; with showResponse false the response body is neither logged
-// nor quoted in an error (it carries a secret).
-func (c *Client) send(method, path string, body any, showResponse bool) (*apiResponse, error) {
+// send is do; with showRequest false the request body is not logged (it
+// carries a secret); with showResponse false the response body is neither
+// logged nor quoted in an error (it carries a secret).
+func (c *Client) send(method, path string, body any, showRequest, showResponse bool) (*apiResponse, error) {
 	url := c.BaseURL + path
 
 	var bodyReader io.Reader
@@ -60,7 +84,11 @@ func (c *Client) send(method, path string, body any, showResponse bool) (*apiRes
 			return nil, fmt.Errorf("marshal request: %w", err)
 		}
 		bodyReader = bytes.NewReader(data)
-		c.Logger.Debug("HTTP request body", "body", string(data))
+		if showRequest {
+			c.Logger.Debug("HTTP request body", "body", string(data))
+		} else {
+			c.Logger.Debug("HTTP request body not logged: it holds a secret", "body_bytes", len(data))
+		}
 	}
 
 	req, err := http.NewRequest(method, url, bodyReader)
@@ -143,7 +171,13 @@ func (c *Client) Post(path string, body any) (*apiResponse, error) {
 // key): the response body is never logged, not even at debug level, nor
 // quoted in an error.
 func (c *Client) PostSecret(path string, body any) (*apiResponse, error) {
-	return c.send("POST", path, body, false)
+	return c.send("POST", path, body, true, false)
+}
+
+// PostSensitive is Post for a request body that carries a secret (a
+// storage_token): the request body is never logged, not even at debug level.
+func (c *Client) PostSensitive(path string, body any) (*apiResponse, error) {
+	return c.send("POST", path, body, false, true)
 }
 
 // Delete performs a DELETE request with an optional JSON body.

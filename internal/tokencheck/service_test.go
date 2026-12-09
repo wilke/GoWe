@@ -38,6 +38,27 @@ func TestServiceJobRequirements(t *testing.T) {
 		})
 	}
 
+	// A storage_token is refused for a service workflow only.
+	for _, tt := range []struct {
+		name    string
+		wf      *model.Workflow
+		has     bool
+		refused bool
+	}{
+		{"service, storage token", service, true, true},
+		{"service, none", service, false, false},
+		{"ordinary, storage token", ordinary, true, false},
+		{"no workflow, storage token", nil, true, false},
+	} {
+		got := ServiceStorageToken(tt.wf, tt.has)
+		if (got != nil) != tt.refused {
+			t.Errorf("%s: ServiceStorageToken = %+v, want refused %v", tt.name, got, tt.refused)
+		}
+		if got != nil && (got.Code != model.ErrValidation || got.Message != model.ServiceStorageCredentialRefused) {
+			t.Errorf("%s: error = %+v", tt.name, got)
+		}
+	}
+
 	// Check refuses it before anything else, also without raw CWL.
 	c := &Checker{}
 	if apiErr, _ := c.Check(t.Context(), service, map[string]any{"cwl:requirements": []any{}}, nil, true); apiErr == nil ||

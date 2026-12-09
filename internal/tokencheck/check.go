@@ -258,6 +258,23 @@ func ServiceJobRequirements(wf *model.Workflow, inputs map[string]any) *model.AP
 		model.FieldError{Field: "inputs.cwl:requirements", Message: ServiceJobRequirementsRefused})
 }
 
+// ServiceStorageToken refuses (a validation error, HTTP 400,
+// model.ServiceStorageCredentialRefused) the submission of a service
+// workflow (model.ValidateServiceWorkflow) with a storage_token: a service
+// never gets the storage credential (the scheduler fails such a step before
+// dispatch, the worker refuses it). nil without a storage token or for any
+// other workflow.
+func ServiceStorageToken(wf *model.Workflow, hasStorageToken bool) *model.APIError {
+	if !hasStorageToken {
+		return nil
+	}
+	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
+		return nil
+	}
+	return model.NewValidationError(model.ServiceStorageCredentialRefused,
+		model.FieldError{Field: "storage_token", Message: model.ServiceStorageCredentialRefused})
+}
+
 func hasCommandLineTool(graph *cwl.GraphDocument, id string) bool {
 	for tid := range graph.Tools {
 		if strings.TrimPrefix(tid, "#") == id || tid == id {

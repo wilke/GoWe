@@ -265,6 +265,102 @@ func TestSSESubmission_InitEventDoesNotLeakSecrets(t *testing.T) {
 	}
 }
 
+// The storage credential (a service identity's Shock secret) never leaves
+// through a user-facing task surface either: GET task, list tasks, embedded
+// tasks, admin active tasks, the SSE init event. Only the worker checkout
+// carries it, and a worker's terminal report scrubs it before persisting.
+func TestStorageCredential_DoesNotLeakFromTaskSurfaces(t *testing.T) {
+	ctx := context.Background()
+	srv, st, logs := storageAPIServer(t)
+	svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
+	wfID := registerStorageWorkflow(t, srv, svcRaw)
+	body, _ := json.Marshal(map[string]any{"workflow_id": wfID, "inputs": map[string]any{},
+		"storage_token": storageAPIToken, "storage_host": storageAPIHost, "output_destination": storageAPIDest})
+	w, env := doPostAs(t, srv, "/api/v1/submissions", string(body), svcRaw)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("submit: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(env.Data, &created)
+	subID := created.ID
+
+	task := &model.Task{
+		ID: "task_storage_leak", SubmissionID: subID, StepID: "work", State: model.TaskStateQueued,
+		ExecutorType: model.ExecutorTypeWorker, ExternalID: "task_storage_leak",
+		Inputs: map[string]any{}, Outputs: map[string]any{}, Job: map[string]any{}, ScatterIndex: -1,
+		RuntimeHints: &model.RuntimeHints{
+			OutputDestination: storageAPIDest,
+			StagerOverrides:   &model.StagerOverrides{StorageCredential: storageAPIToken, StorageCredentialHost: storageAPIHost},
+		},
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	check := func(what string, body []byte) {
+		t.Helper()
+		if strings.Contains(string(body), storageAPIToken) {
+			t.Errorf("%s leaks the storage credential: %s", what, body)
+		}
+		if strings.Contains(string(body), `"storage_credential":"`) {
+			t.Errorf("%s carries a storage_credential value: %s", what, body)
+		}
+	}
+	for _, p := range []string{
+		"/api/v1/submissions/" + subID + "/tasks/" + task.ID,
+		"/api/v1/submissions/" + subID + "/tasks/",
+		"/api/v1/submissions/" + subID,
+	} {
+		gw, _ := doGetAs(t, srv, p, svcRaw)
+		if gw.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", p, gw.Code, gw.Body.String())
+		}
+		check("GET "+p, gw.Body.Bytes())
+	}
+	aw, _ := doGetAs(t, srv, "/api/v1/admin/tasks/active", adminAuthToken)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("admin active tasks: %d %s", aw.Code, aw.Body.String())
+	}
+	check("admin active tasks", aw.Body.Bytes())
+
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", subID)
+	sctx, cancel := context.WithCancel(context.WithValue(context.Background(), chi.RouteCtxKey, rctx))
+	defer cancel()
+	req := httptest.NewRequest("GET", "/api/v1/sse/submissions/"+subID, nil).WithContext(sctx)
+	rec := httptest.NewRecorder()
+	srv.handleSSESubmission(&cancelOnFlushRecorder{ResponseRecorder: rec, cancel: cancel}, req)
+	if !strings.Contains(rec.Body.String(), "event: init") {
+		t.Fatalf("expected an SSE init event, got: %s", rec.Body.String())
+	}
+	check("SSE init event", rec.Body.Bytes())
+
+	// The worker checkout is the one path that carries it.
+	workerID := registerTestWorker(t, srv)
+	checked := checkoutTask(t, srv, workerID)
+	if checked.ID != task.ID || checked.RuntimeHints == nil || checked.RuntimeHints.StagerOverrides == nil ||
+		checked.RuntimeHints.StagerOverrides.StorageCredential != storageAPIToken {
+		t.Fatalf("checkout did not deliver the storage credential: %+v", checked.RuntimeHints)
+	}
+	cw, _ := doPut(t, srv, "/api/v1/workers/"+workerID+"/tasks/"+task.ID+"/complete",
+		`{"state":"SUCCESS","exit_code":0,"stdout":"ok","stderr":"","outputs":{}}`)
+	if cw.Code != http.StatusOK {
+		t.Fatalf("complete: %d %s", cw.Code, cw.Body.String())
+	}
+	stored, err := st.GetTask(ctx, task.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("stored task: %v", err)
+	}
+	if so := stored.RuntimeHints.StagerOverrides; so != nil && so.StorageCredential != "" {
+		t.Error("the storage credential survives the terminal report")
+	}
+	if strings.Contains(logs.String(), storageAPIToken) {
+		t.Errorf("the server log contains the storage credential:\n%s", logs.String())
+	}
+}
+
 // TestWorkerTaskComplete_ScrubsSecretsBeforePersisting is the #260 H2
 // regression test: a worker-reported terminal task must have its
 // RuntimeHints.Secrets and StagerOverrides.HTTPCredential cleared before

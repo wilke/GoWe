@@ -36,6 +36,55 @@ func taskToken(hints *model.RuntimeHints) string {
 	return hints.StagerOverrides.HTTPCredential.Token
 }
 
+// taskStorageCredential returns the task's storage credential (a service
+// identity's own Shock secret, StagerOverrides.StorageCredential), or "".
+// It is for Shock staging only: never the http(s) or ws:// stagers, never a
+// tool's environment, never token injection.
+func taskStorageCredential(hints *model.RuntimeHints) string {
+	if hints == nil || hints.StagerOverrides == nil {
+		return ""
+	}
+	return hints.StagerOverrides.StorageCredential
+}
+
+// taskStorageCredentialHost returns the one Shock host the task's storage
+// credential may be sent to (StagerOverrides.StorageCredentialHost), or "".
+func taskStorageCredentialHost(hints *model.RuntimeHints) string {
+	if hints == nil || hints.StagerOverrides == nil {
+		return ""
+	}
+	return hints.StagerOverrides.StorageCredentialHost
+}
+
+// taskShockToken returns the credential the task's Shock requests carry: the
+// storage credential when present, else the submitter's token, else "".
+func taskShockToken(hints *model.RuntimeHints) string {
+	if s := taskStorageCredential(hints); s != "" {
+		return s
+	}
+	return taskToken(hints)
+}
+
+// taskCredentialMask returns the redaction mask of the credentials the task
+// carries (the submitter's token and the storage credential, each when at
+// least redactSecretsMinLength bytes long), or nil when there is none. Every
+// mask the delegated token is in also holds the storage credential.
+func taskCredentialMask(hints *model.RuntimeHints) map[string]string {
+	var mask map[string]string
+	add := func(name, v string) {
+		if len(v) < redactSecretsMinLength {
+			return
+		}
+		if mask == nil {
+			mask = make(map[string]string, 2)
+		}
+		mask[name] = v
+	}
+	add("_delegated_token", taskToken(hints))
+	add("_storage_credential", taskStorageCredential(hints))
+	return mask
+}
+
 // wantsTokenInjection reports whether the task should receive the token in the
 // tool environment: the scheduler requested injection, attached a blessing id,
 // and a credential is present. Image verification is a separate, later step.
@@ -234,9 +283,10 @@ func scrubTaskCredentials(task *model.Task) {
 	if task == nil || task.RuntimeHints == nil {
 		return
 	}
-	task.RuntimeHints.ScrubSecrets()
+	task.RuntimeHints.ScrubSecrets() // also the storage credential
 	if so := task.RuntimeHints.StagerOverrides; so != nil &&
-		so.HTTPCredential == nil && len(so.HTTPHeaders) == 0 && so.HTTPTimeoutSeconds == nil {
+		so.HTTPCredential == nil && so.StorageCredential == "" && so.StorageCredentialHost == "" &&
+		len(so.HTTPHeaders) == 0 && so.HTTPTimeoutSeconds == nil {
 		task.RuntimeHints.StagerOverrides = nil
 	}
 }

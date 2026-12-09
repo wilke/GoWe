@@ -51,9 +51,9 @@ func TestHandleCreateSubmission_ShockOutputDestination(t *testing.T) {
 }
 
 // A shock:// output_destination needs the submitter's own provider token:
-// an anonymous caller is refused (4xx) with a message saying so (and that
-// service identities are not supported yet); other destinations are not
-// affected.
+// an anonymous caller is refused (4xx) with a message saying so; other
+// destinations are not affected. (Service identities: storage_token, see
+// handler_submissions_storage_test.go.)
 func TestHandleCreateSubmission_ShockDestinationNeedsToken(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -88,7 +88,7 @@ func TestHandleCreateSubmission_ShockDestinationNeedsToken(t *testing.T) {
 				if env.Error == nil {
 					t.Fatal("no error in the reply")
 				}
-				for _, want := range []string{"output_destination", "provider token", "service identities are not supported yet"} {
+				for _, want := range []string{"output_destination", "provider token"} {
 					if !strings.Contains(env.Error.Message, want) {
 						t.Errorf("message %q lacks %q", env.Error.Message, want)
 					}
