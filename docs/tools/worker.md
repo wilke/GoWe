@@ -166,6 +166,7 @@ HUGGING_FACE_HUB_TOKEN=hf_abc123
 | `--http-credentials` | | Path to credentials JSON file |
 | `--http-upload-url` | | URL template for StageOut uploads |
 | `--http-upload-method` | `PUT` | HTTP method for uploads (PUT or POST) |
+| `--staging-token-http-hosts` | (none) | Hosts that may receive the submitter's staging token over http(s): `host` or `host:port`, matched exactly and case-insensitively against the URL's host, with the scheme's default port filled in on both sides (`data.example.org` = `data.example.org:443` for https, = `:80` for http; no wildcards; `example.org` does not match `example.org:8443`). ASCII names only (`[A-Za-z0-9.-]`, a non-ASCII name in its `xn--` form) or a bracketed IPv6 address; port 1-65535 without leading zeros; anything else is a start-up error. Repeatable, also comma-separated. Sent only over `https` with TLS verification on (never with `--insecure`, which is refused together with a non-loopback entry), or `http` to a loopback IP address (`127.0.0.0/8`, `[::1]`; not `localhost`; a WARN at start-up for each such entry). Default: the token is never sent over http(s). See [Per-Task Credentials](#per-task-credentials) |
 
 #### Logging
 
@@ -579,7 +580,59 @@ Tasks include the submitting user's token in `RuntimeHints.StagerOverrides.HTTPC
 - Uploading outputs using the user's identity
 - Running external jobs under the user's account
 
-The worker automatically applies these credentials during file staging.
+The worker uses this token for `ws://` (BV-BRC Workspace) staging, and for
+`http://`/`https://` staging **only towards the hosts listed in
+`--staging-token-http-hosts`**:
+
+- The token is added to a request only when the request's host (`host` or
+  `host:port` as written in the URL) is on the list, compared exactly and
+  case-insensitively, and the request uses `https` (or `http` to a loopback
+  IP address). With the default empty list it is never sent over http(s).
+- The scheme's default port is filled in on both sides: the entry
+  `data.example.org` matches `https://data.example.org:443/...`, and the
+  entry `data.example.org:443` matches `https://data.example.org/...`
+  (likewise `host` and `host:80` for `http`). Other ports must match exactly.
+- Host names are ASCII only: an entry must be `[A-Za-z0-9.-]` (no empty
+  label, no leading or trailing `.` or `-`; give a non-ASCII name in its
+  `xn--` form) or a bracketed IPv6 address, optionally with `:port`
+  (1-65535, no leading zeros); anything else stops the worker at start-up.
+  A URL whose host has non-ASCII characters or a `%` escape never gets the
+  token.
+- With `--insecure` (TLS verification off) the token is never sent over
+  `https`. The worker refuses to start with `--insecure` and a
+  `--staging-token-http-hosts` entry that is not a loopback IP address.
+- Loopback means an IP literal: `127.0.0.0/8`, `[::1]` (or IPv4-mapped
+  `[::ffff:127.x.y.z]`). `localhost` is a name (its address depends on the
+  resolver), so it gets the token over `https` only. Plain http to a loopback
+  port has no server authentication: any local process that binds the port
+  receives the token. Do not list a loopback port on a worker that runs tools
+  on the host (`--runtime none`, or tools without `DockerRequirement`); the
+  worker logs a WARN at start-up for each loopback entry.
+- Otherwise the request goes out without the token, using the per-host
+  credentials from `--http-credentials` if any, as for a task without a
+  token. The worker then logs a WARN `staging token not sent (not in
+  --staging-token-http-hosts)` (or `(plain http to a host that is not a
+  loopback IP address)`, `(https with TLS verification off: --insecure)`)
+  with the host only, once per host in each of the task's stage-in and
+  stage-out.
+- A server that needs the token then usually answers 401 or 403. The
+  staging error then reads, for example, `HTTP 401; staging token not sent to
+  data.example.org (not in --staging-token-http-hosts)` (host only): add the
+  host to the flag if it should get the token.
+- A request carrying the token does not follow a redirect to another scheme,
+  host or port: the request fails with `redirect to another scheme, host or
+  port refused ... (to https://other.example)` (scheme and host only, never
+  the target's path or query), and is not retried. Redirects within the same
+  scheme, host and port, and redirects of requests without the token, are
+  followed as before.
+
+The task's `HTTPHeaders` override is applied to every request as before.
+
+```bash
+gowe-worker --server https://gowe.example.org \
+  --staging-token-http-hosts data.example.org,files.example.org:8443 \
+  ...
+```
 
 ### Working Directory Structure
 

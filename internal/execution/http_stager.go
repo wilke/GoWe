@@ -3,12 +3,17 @@ package execution
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/me/gowe/pkg/cwl"
@@ -37,6 +42,18 @@ type HTTPStagerConfig struct {
 
 	// UploadPath is the URL template for uploads.
 	UploadPath string
+
+	// StagingTokenHosts lists the hosts ("host" or "host:port", ASCII,
+	// compared case-insensitively and exactly with the request URL's host,
+	// the scheme's default port filled in on both sides) that may receive the
+	// per-task credential (StagerOverrides.HTTPCredential), over https (not
+	// when the TLS config skips verification) or over http to a loopback IP
+	// address. Empty: never sent.
+	StagingTokenHosts []string
+
+	// Logger receives the warnings about a withheld per-task credential
+	// (default: slog.Default()).
+	Logger *slog.Logger
 }
 
 // CredentialSet holds authentication for a host.
@@ -67,7 +84,36 @@ type HTTPStager struct {
 	tlsConfig *tls.Config
 	client    *http.Client
 	overrides *StagerOverrides
+
+	// tokenHosts holds config.StagingTokenHosts as tokenHostKey keys, each
+	// entry once per scheme (https, http).
+	tokenHosts map[string]bool
+	logger     *slog.Logger
+	// withheld records the hosts a per-task credential was withheld from
+	// (one WARN each); set by WithOverrides for a task with a credential.
+	withheld *withheldHosts
 }
+
+// withheldHosts is the set of hosts a task's credential was withheld from.
+type withheldHosts struct {
+	mu    sync.Mutex
+	hosts map[string]bool
+}
+
+// taskCredentialKey marks (in its context) a request that carries the
+// per-task credential; checkRedirect refuses to take it to another origin.
+type taskCredentialKey struct{}
+
+// errTaskCredentialRedirect is returned (wrapped, with the target's scheme
+// and host) for a refused redirect; StageIn and StageOut do not retry it.
+var errTaskCredentialRedirect = errors.New("redirect to another scheme, host or port refused: the request carries the task's staging token")
+
+// Why the per-task credential was withheld (taskCredentialWithheld).
+const (
+	withheldNotListed = "not in --staging-token-http-hosts"
+	withheldPlainHTTP = "plain http to a host that is not a loopback IP address"
+	withheldInsecure  = "https with TLS verification off: --insecure"
+)
 
 // NewHTTPStager creates an HTTPStager with the given configuration.
 func NewHTTPStager(cfg HTTPStagerConfig, tlsCfg *tls.Config) *HTTPStager {
@@ -83,14 +129,105 @@ func NewHTTPStager(cfg HTTPStagerConfig, tlsCfg *tls.Config) *HTTPStager {
 		timeout = 5 * time.Minute
 	}
 
+	// An entry without a port stands for the scheme's default port, and an
+	// entry with the default port also matches a URL without one.
+	tokenHosts := make(map[string]bool, 2*len(cfg.StagingTokenHosts))
+	for _, h := range cfg.StagingTokenHosts {
+		for _, scheme := range []string{"https", "http"} {
+			tokenHosts[tokenHostKey(&url.URL{Scheme: scheme, Host: h})] = true
+		}
+	}
+
 	return &HTTPStager{
 		config:    cfg,
 		tlsConfig: tlsCfg,
 		client: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: checkRedirect,
 		},
+		tokenHosts: tokenHosts,
+		logger:     cfg.Logger,
 	}
+}
+
+// checkRedirect is the client's redirect policy: Go's default limit of 10
+// redirects, and no redirect to another scheme, host or port for a request
+// that carries the per-task credential (Go's own policy keeps Authorization
+// across a port or scheme change and towards subdomains, and keeps other
+// headers, such as a "header" credential, everywhere).
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	orig := via[0]
+	// tokenHostKey compares scheme, host and port, ASCII case-insensitively;
+	// a target host with non-ASCII bytes or an escape is another origin.
+	if orig.Context().Value(taskCredentialKey{}) != nil &&
+		(!plainASCIIHost(req.URL.Host) || tokenHostKey(req.URL) != tokenHostKey(orig.URL)) {
+		// Scheme and host only: the target's path and query may carry
+		// secrets (signed URLs).
+		return fmt.Errorf("%w (to %s://%s)", errTaskCredentialRedirect, req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+}
+
+// requestError is the error for a failed client.Do. For a refused redirect
+// it drops the *url.Error around checkRedirect's error: its URL is the
+// redirect target, path and query included.
+func requestError(err error) error {
+	var ue *url.Error
+	if errors.Is(err, errTaskCredentialRedirect) && errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return fmt.Errorf("request failed: %w", err)
+}
+
+// tokenHostKey returns the key of u in HTTPStager.tokenHosts:
+// "scheme://host:port", ASCII lower-cased, with the scheme's default port
+// when u has none.
+func tokenHostKey(u *url.URL) string {
+	return asciiLower(u.Scheme) + "://" + asciiLower(canonicalHost(u))
+}
+
+// asciiLower lower-cases the ASCII letters of s and leaves every other byte
+// as it is (strings.ToLower maps some non-ASCII letters to ASCII ones, such
+// as U+0130 to "i").
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// plainASCIIHost reports whether host has only ASCII bytes and no '%' (the
+// transport dials the IDNA form of a non-ASCII host, which a comparison of
+// the URL's host with the list does not see).
+func plainASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 || host[i] == '%' {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalHost returns u's host:port, with the scheme's default port when
+// the URL has none.
+func canonicalHost(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // WithOverrides creates a copy of the HTTPStager with per-task overrides applied.
@@ -102,12 +239,16 @@ func (s *HTTPStager) WithOverrides(o *StagerOverrides) *HTTPStager {
 	// Create a shallow copy.
 	clone := *s
 	clone.overrides = o
+	if o.HTTPCredential != nil {
+		clone.withheld = &withheldHosts{hosts: make(map[string]bool)}
+	}
 
 	// Apply timeout override.
 	if o.HTTPTimeout != nil {
 		clone.client = &http.Client{
-			Timeout:   *o.HTTPTimeout,
-			Transport: s.client.Transport,
+			Timeout:       *o.HTTPTimeout,
+			Transport:     s.client.Transport,
+			CheckRedirect: s.client.CheckRedirect,
 		}
 	}
 
@@ -149,8 +290,8 @@ func (s *HTTPStager) StageIn(ctx context.Context, location string, destPath stri
 		}
 		lastErr = err
 
-		// Don't retry on client errors (4xx).
-		if isClientError(err) {
+		// Don't retry on client errors (4xx) or a refused redirect.
+		if isClientError(err) || errors.Is(err, errTaskCredentialRedirect) {
 			return err
 		}
 	}
@@ -201,8 +342,8 @@ func (s *HTTPStager) StageOut(ctx context.Context, srcPath string, taskID string
 		}
 		lastErr = err
 
-		// Don't retry on client errors (4xx).
-		if isClientError(err) {
+		// Don't retry on client errors (4xx) or a refused redirect.
+		if isClientError(err) || errors.Is(err, errTaskCredentialRedirect) {
 			return "", err
 		}
 	}
@@ -222,12 +363,12 @@ func (s *HTTPStager) download(ctx context.Context, url string, destPath string, 
 		return fmt.Errorf("create request: %w", err)
 	}
 
-	s.applyAuth(req, opts)
+	req, withheld := s.applyAuth(req, opts)
 	s.applyHeaders(req, opts)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return requestError(err)
 	}
 	defer resp.Body.Close()
 
@@ -236,6 +377,7 @@ func (s *HTTPStager) download(ctx context.Context, url string, destPath string, 
 		return &httpError{
 			StatusCode: resp.StatusCode,
 			Body:       string(body),
+			Withheld:   withheldNote(resp.StatusCode, withheld),
 		}
 	}
 
@@ -291,12 +433,12 @@ func (s *HTTPStager) upload(ctx context.Context, srcPath, uploadURL string, opts
 	req.ContentLength = stat.Size()
 	req.Header.Set("Content-Type", "application/octet-stream")
 
-	s.applyAuth(req, opts)
+	req, withheld := s.applyAuth(req, opts)
 	s.applyHeaders(req, opts)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return requestError(err)
 	}
 	defer resp.Body.Close()
 
@@ -306,30 +448,44 @@ func (s *HTTPStager) upload(ctx context.Context, srcPath, uploadURL string, opts
 		return &httpError{
 			StatusCode: resp.StatusCode,
 			Body:       string(body),
+			Withheld:   withheldNote(resp.StatusCode, withheld),
 		}
 	}
 
 	return nil
 }
 
-// applyAuth adds authentication to the request based on credentials.
-func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) {
+// applyAuth adds authentication to the request based on credentials. It
+// returns the request to send: when the per-task credential is applied, a
+// copy whose context marks it for checkRedirect. When the per-task
+// credential is withheld, it also returns the note for a 401/403 answer
+// (withheldNote).
+func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) (*http.Request, string) {
 	// Check for per-request token in StageOptions.
 	if opts.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+opts.Token)
-		return
+		return req, ""
 	}
 
 	// Check for per-request credential in StageOptions.
 	if opts.Credentials != nil {
 		s.applyCredFromStageOpts(req, opts.Credentials)
-		return
+		return req, ""
 	}
 
-	// Check for per-task credential override.
+	// Check for per-task credential override: only to the hosts listed in
+	// --staging-token-http-hosts, over https (verified) or http to a
+	// loopback IP address. Otherwise the request goes on as if the task
+	// carried no credential.
+	withheld := ""
 	if s.overrides != nil && s.overrides.HTTPCredential != nil {
-		s.applyCred(req, *s.overrides.HTTPCredential)
-		return
+		reason := s.taskCredentialWithheld(req.URL)
+		if reason == "" {
+			s.applyCred(req, *s.overrides.HTTPCredential)
+			return req.WithContext(context.WithValue(req.Context(), taskCredentialKey{}, true)), ""
+		}
+		s.warnWithheld(req.URL.Host, reason)
+		withheld = fmt.Sprintf("staging token not sent to %s (%s)", req.URL.Host, reason)
 	}
 
 	// Look up credentials by host.
@@ -337,6 +493,66 @@ func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) {
 	if cred != nil {
 		s.applyCred(req, *cred)
 	}
+	return req, withheld
+}
+
+// withheldNote returns withheld (applyAuth) for a 401 or 403 answer, so that
+// the error says why the server may have refused the request; "" otherwise.
+func withheldNote(status int, withheld string) string {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return withheld
+	}
+	return ""
+}
+
+// taskCredentialWithheld returns why the per-task credential must not be
+// sent to u, or "" when it may be.
+func (s *HTTPStager) taskCredentialWithheld(u *url.URL) string {
+	// A host with non-ASCII bytes or an escape is never on the list: the
+	// transport would dial its IDNA form.
+	if !plainASCIIHost(u.Host) || !s.tokenHosts[tokenHostKey(u)] {
+		return withheldNotListed
+	}
+	switch asciiLower(u.Scheme) {
+	case "https":
+		if s.tlsConfig != nil && s.tlsConfig.InsecureSkipVerify {
+			return withheldInsecure
+		}
+		return ""
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return ""
+		}
+	}
+	return withheldPlainHTTP
+}
+
+// warnWithheld logs, once per task and host, that the per-task credential
+// was withheld from host (the host only: never the token or the URL).
+func (s *HTTPStager) warnWithheld(host, reason string) {
+	if s.withheld != nil {
+		key := asciiLower(host)
+		s.withheld.mu.Lock()
+		seen := s.withheld.hosts[key]
+		s.withheld.hosts[key] = true
+		s.withheld.mu.Unlock()
+		if seen {
+			return
+		}
+	}
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("staging token not sent ("+reason+")", "host", host)
+}
+
+// isLoopbackHost reports whether host (without port) is a loopback IP
+// address literal (127.0.0.0/8, ::1, IPv4-mapped 127.0.0.0/8). A name, even
+// "localhost", is not: what it resolves to depends on the resolver.
+func isLoopbackHost(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // applyCredFromStageOpts applies credentials from StageOptions.
@@ -442,13 +658,20 @@ func (s *HTTPStager) retryDelay(attempt int) time.Duration {
 type httpError struct {
 	StatusCode int
 	Body       string
+	// Withheld says that the per-task credential was not sent, and to
+	// which host (for a 401 or 403 answer only).
+	Withheld string
 }
 
 func (e *httpError) Error() string {
+	msg := fmt.Sprintf("HTTP %d", e.StatusCode)
 	if e.Body != "" {
-		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Body)
+		msg += ": " + e.Body
 	}
-	return fmt.Sprintf("HTTP %d", e.StatusCode)
+	if e.Withheld != "" {
+		msg += "; " + e.Withheld
+	}
+	return msg
 }
 
 // isClientError returns true if the error is a 4xx client error.
