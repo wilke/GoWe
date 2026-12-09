@@ -1030,6 +1030,81 @@ func TestShockStager_StageIn_NodeSizeBound(t *testing.T) {
 	}
 }
 
+// A node whose attributes exceed 1 MiB does not fail the read before a
+// download; an error reply is still read only up to shockMaxReply.
+func TestShockStager_StageIn_LargeNodeAttributes(t *testing.T) {
+	big := strings.Repeat("a", 2<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch _, ok := r.URL.Query()["download"]; {
+		case ok:
+			_, _ = w.Write([]byte("data"))
+		case r.URL.Path == "/node/"+testNodeID2:
+			http.Error(w, big, http.StatusNotFound)
+		default:
+			writeNode(w, &ShockNode{ID: testNodeID, File: ShockFile{Size: 4}, Attributes: map[string]any{"blob": big}})
+		}
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	stager := NewShockStager(ShockConfig{Hosts: []string{host}, UseHTTP: true, MaxRetries: 1})
+
+	dest := filepath.Join(t.TempDir(), "f")
+	if err := stager.StageIn(context.Background(), "shock://"+host+"/node/"+testNodeID, dest, StageOptions{}); err != nil {
+		t.Fatalf("StageIn: %v", err)
+	}
+	if got, _ := os.ReadFile(dest); string(got) != "data" {
+		t.Errorf("content = %q", got)
+	}
+
+	status, data, _, err := stager.roundTripMax(context.Background(), http.MethodGet, stager.nodeURL(host, testNodeID2, ""), nil, 0, "", StageOptions{}, shockMaxNodeReply)
+	if err != nil || status != http.StatusNotFound {
+		t.Fatalf("status = %d, err = %v", status, err)
+	}
+	if len(data) != shockMaxReply {
+		t.Errorf("error reply read = %d bytes, want %d (capped)", len(data), shockMaxReply)
+	}
+}
+
+// The client speaks HTTP/1.1 only (an empty, non-nil TLSNextProto), with
+// and without a custom TLS config, also to a server offering HTTP/2.
+func TestShockStager_HTTP1Only(t *testing.T) {
+	for i, cfg := range []*tls.Config{nil, {MinVersion: tls.VersionTLS12}} {
+		tr := NewShockStager(ShockConfig{TLSConfig: cfg}).client.Transport.(*shockHostCheck).next.(*http.Transport)
+		if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+			t.Errorf("config %d (custom TLS: %v): TLSNextProto = %v, want an empty non-nil map", i, cfg != nil, tr.TLSNextProto)
+		}
+	}
+
+	var mu sync.Mutex
+	var protos []int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos = append(protos, r.ProtoMajor)
+		mu.Unlock()
+		if _, ok := r.URL.Query()["download"]; ok {
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		writeNode(w, &ShockNode{ID: testNodeID, File: ShockFile{Size: 2}})
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+	tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	stager := NewShockStager(ShockConfig{Hosts: []string{host}, TLSConfig: tlsCfg})
+	if err := stager.StageIn(context.Background(), "shock://"+host+"/node/"+testNodeID, filepath.Join(t.TempDir(), "f"), StageOptions{}); err != nil {
+		t.Fatalf("StageIn: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, p := range protos {
+		if p != 1 {
+			t.Errorf("request %d used HTTP/%d, want HTTP/1.1", i, p)
+		}
+	}
+}
+
 // A link at the destination is replaced, never written through; the
 // temporary file is a fresh, exclusive file in the destination's directory.
 func TestShockStager_StageIn_DestinationLinkNotFollowed(t *testing.T) {

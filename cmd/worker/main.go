@@ -444,7 +444,7 @@ func main() {
 	// non-loopback host and --http-credentials entries for a Shock host).
 	shockHosts, err := parseShockHosts(shockHostArgs)
 	if err == nil {
-		err = checkShockInsecure(shockHosts, insecure)
+		err = checkShockInsecure(shockHosts, insecure, shockUseHTTP)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)

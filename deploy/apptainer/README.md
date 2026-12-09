@@ -140,6 +140,22 @@ loopback interface. With `GOWE_SHOCK_USE_HTTP=true` and a loopback Shock host
 first receives the users' tokens the worker sends (the worker logs a WARN at
 start). Prefer a Shock host reached over https.
 
+## Shock with this stack
+
+- `start-services.sh` configures the server's Shock upload proxy only when
+  `SHOCK_TOKEN` is set; otherwise it prints a notice and the server keeps its
+  default (no upload proxy).
+- Submissions must be authenticated: the worker uploads with the submitter's
+  credential that comes with each task.
+- Workers need `GOWE_SHOCK_HOST`; set `GOWE_SHOCK_USE_HTTP=true` only for a
+  loopback Shock (`127.0.0.1:7445`).
+- A node uploaded through the server's proxy belongs to the proxy's account
+  (`SHOCK_TOKEN`): it must be readable by the submitter, or the worker cannot
+  stage it in with the submitter's credential.
+- Workers default to `--stage-out local` (`GOWE_STAGE_OUT`): on multi-node
+  set-ups outputs stay on the worker's node unless the submission names a
+  `shock://` output destination.
+
 ## Managing Services
 
 ### Start

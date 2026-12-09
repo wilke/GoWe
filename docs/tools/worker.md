@@ -218,12 +218,14 @@ runs. Every request is checked before it is sent (also node reads, deletes
 and redirects; a redirect to another scheme, host or port is refused). The
 worker's `--ca-cert` applies; with `--insecure` the token is never sent over
 https (such a request fails), and the worker refuses to start with
-`--insecure` and a `--shock-host` that is not a loopback IP address.
+`--insecure` and a `--shock-host` that is not a loopback IP address, or a
+loopback one without `--shock-use-http`.
 
 - **Inputs**: a `shock://host/node/<uuid>` (or `shock://<uuid>`) File is
   downloaded into a fresh directory below the task's `_staging` directory
   (never the tool's working directory), under its CWL `basename` (else the
-  node id). The download is bounded by the node's reported size (more bytes
+  node id); a `shock://` secondaryFile of such a File goes into the same
+  directory. The download is bounded by the node's reported size (more bytes
   stop it, fewer fail it) and goes through an exclusive temporary file. A
   task with a `shock://` input or destination that this worker cannot serve
   (no `--shock-host`, host not listed) is FAILED before anything runs. For
@@ -262,7 +264,17 @@ https (such a request fails), and the worker refuses to start with
   `gowe:Execution` hint says `executor: worker`, or the server forces or
   defaults to the worker executor); a step that is merely auto-promoted
   (DockerRequirement) or names only a `worker_group` does not count: the
-  outputs it consumes stay final and never expire.
+  outputs it consumes stay final and never expire. Also:
+  - Under a `shock://` destination an output that is (a link to) a file
+    outside the task's own directories fails the task. Typical case: an
+    input from shared storage that the tool exposes again as an output
+    (index-in-place, an `outputEval` pass-through of a local input).
+  - An input that came from Shock and is passed through as an output is
+    uploaded again, as a new node.
+  - If the final report to the server fails and the task is re-queued, the
+    nodes uploaded by that attempt remain.
+  - A `Directory` output is one node per file (three requests each); there is
+    no cap on the number of files.
 
 #### Workspace Staging (BV-BRC)
 

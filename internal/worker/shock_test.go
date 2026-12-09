@@ -48,6 +48,9 @@ type workerFakeShock struct {
 	puts         int
 	deletes      []string
 	failPutsFrom int // > 0: this PUT and every later one answer 401, echoing the Authorization header
+	posts        int
+	failPost     func(n int) bool // set: called (under mu) for the n-th POST (from 1); true answers 500, no node handed out
+	afterPut     func(rel string) // set: called (under mu) once a PUT stored the file of relpath rel
 }
 
 func newWorkerFakeShock(t *testing.T, inContent string) (*workerFakeShock, string) {
@@ -72,6 +75,11 @@ func (f *workerFakeShock) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(rw, `{"status":200,"data":{"id":%q,"file":{"size":%d}}}`, id, len(f.inContent))
 	case http.MethodPost:
+		f.posts++
+		if f.failPost != nil && f.failPost(f.posts) {
+			http.Error(rw, "unavailable", http.StatusInternalServerError)
+			return
+		}
 		_ = r.ParseMultipartForm(1 << 20)
 		f.attrs = r.FormValue("attributes_str")
 		node := f.nodes[0]
@@ -99,6 +107,9 @@ func (f *workerFakeShock) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		f.uploaded, _ = io.ReadAll(part)
 		f.byRel[f.nodeRel[id]] = string(f.uploaded)
+		if f.afterPut != nil {
+			f.afterPut(f.nodeRel[id])
+		}
 		fmt.Fprintf(rw, `{"status":200,"data":{"id":%q,"file":{"size":%d}}}`, id, len(f.uploaded))
 	case http.MethodDelete:
 		f.deletes = append(f.deletes, id)
@@ -434,6 +445,72 @@ func TestExecuteWithCWLTool_StageOutFailure(t *testing.T) {
 	})
 }
 
+// The two other paths that delete what an attempt uploaded: a task the
+// server cancels during stage-out (SKIPPED), and an output refused after an
+// earlier one was uploaded (here it vanished: permanent FAILED, with the
+// "output file does not exist" refusal).
+func TestExecuteWithCWLTool_ShockUploadsDeleted(t *testing.T) {
+	newWorker := func(t *testing.T, host string) *Worker {
+		w := newCWLTestWorker(t, "", io.Discard)
+		w.containerRuntime = "none"
+		w.shock = staging.NewShockStager(staging.ShockConfig{DefaultHost: host, Hosts: []string{host}, UseHTTP: true})
+		return w
+	}
+	checkDeleted := func(t *testing.T, f *workerFakeShock) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.deletes) != 1 || f.deletes[0] != shockOutNode {
+			t.Errorf("deletes = %v, want [%s] (the node uploaded before)", f.deletes, shockOutNode)
+		}
+		if last := f.requests[len(f.requests)-1]; last != "DELETE OAuth "+testToken {
+			t.Errorf("last request = %q, want a DELETE with the task's token", last)
+		}
+	}
+
+	t.Run("cancelled during stage-out: SKIPPED, uploaded node deleted", func(t *testing.T) {
+		f, host := newWorkerFakeShock(t, "")
+		w := newWorker(t, host)
+		task := &model.Task{ID: "task_so_cancel", Job: map[string]any{}, Tool: twoFileTool(),
+			RuntimeHints: &model.RuntimeHints{OutputDestination: "shock://" + host, StagerOverrides: shockCred()}}
+		// The server's cancel arrives once the first output is uploaded,
+		// while the second one's node is being created.
+		f.failPost = func(n int) bool {
+			if n == 2 {
+				w.active.cancel(task.ID)
+				return true
+			}
+			return false
+		}
+		res := runCWLTask(t, w, task)
+		if res.State != model.TaskStateSkipped {
+			t.Fatalf("state = %s (stderr %q), want SKIPPED", res.State, res.Stderr)
+		}
+		checkDeleted(t, f)
+	})
+
+	t.Run("output refused after an upload: permanent FAILED, uploaded node deleted", func(t *testing.T) {
+		f, host := newWorkerFakeShock(t, "")
+		w := newWorker(t, host)
+		task := &model.Task{ID: "task_so_refused", Job: map[string]any{}, Tool: twoFileTool(),
+			RuntimeHints: &model.RuntimeHints{OutputDestination: "shock://" + host, StagerOverrides: shockCred()}}
+		taskDir := filepath.Join(w.workDir, task.ID)
+		// The output not uploaded yet vanishes once the first one is stored.
+		f.afterPut = func(rel string) {
+			other := "b.txt"
+			if rel == "b.txt" {
+				other = "a.txt"
+			}
+			_ = os.Remove(filepath.Join(taskDir, other))
+		}
+		res := runCWLTask(t, w, task)
+		if res.State != model.TaskStateFailed || !res.Permanent || !strings.Contains(res.Stderr, "output file does not exist") {
+			t.Fatalf("state = %s permanent = %v (stderr %q), want a permanent FAILED naming the missing file", res.State, res.Permanent, res.Stderr)
+		}
+		checkDeleted(t, f)
+	})
+}
+
 // shockUploadStager accepts every StageOut and records its options.
 type shockUploadStager struct {
 	countingStager
@@ -635,6 +712,23 @@ func TestOutputStager_ShockPrecheck(t *testing.T) {
 		}
 	})
 
+	t.Run("missing File: its own refusal", func(t *testing.T) {
+		w := quietWorker(t)
+		taskDir := filepath.Join(w.workDir, task.ID)
+		writeOut(t, filepath.Join(taskDir, "ok.txt"), "ok")
+		st := &shockUploadStager{}
+		outputs := map[string]any{"gone": fileObj(filepath.Join(taskDir, "gone.txt"))}
+		walker := w.newOutputStager(context.Background(), task, st, taskDir)
+		walker.precheckShock(outputs, "")
+		err := walker.err()
+		if err == nil || !strings.Contains(err.Error(), "File output gone.txt: output file does not exist") || strings.Contains(err.Error(), "resolves outside") {
+			t.Fatalf("err = %v, want only an \"output file does not exist\" refusal", err)
+		}
+		if len(st.opts) != 0 {
+			t.Errorf("uploads = %d, want none", len(st.opts))
+		}
+	})
+
 	t.Run("destination collision found before any upload", func(t *testing.T) {
 		w := quietWorker(t)
 		taskDir := filepath.Join(w.workDir, task.ID)
@@ -709,6 +803,46 @@ func TestStageRemoteInputs_ShockBasename(t *testing.T) {
 	}
 }
 
+// A shock:// secondaryFile of a primary staged from Shock lands beside it, in
+// the primary's fresh directory (x.bam.bai next to x.bam, both real files, no
+// co-location links), at the top level and for a File in a Directory
+// listing.
+func TestStageRemoteInputs_ShockSecondaryBesidePrimary(t *testing.T) {
+	loc := func(node string) string { return "shock://shock.example.org/node/" + node }
+	bam := func() map[string]any {
+		return map[string]any{"class": "File", "location": loc(shockInNode), "basename": "x.bam",
+			"secondaryFiles": []any{map[string]any{"class": "File", "location": loc(shockOutNode), "basename": "x.bam.bai"}}}
+	}
+	top, listed := bam(), bam()
+	localDir := t.TempDir() // an accessible Directory: its listing entries are staged one by one
+	inputs := map[string]any{
+		"top": top,
+		"d":   map[string]any{"class": "Directory", "location": "file://" + localDir, "basename": "d", "listing": []any{listed}},
+	}
+	workDir := filepath.Join(t.TempDir(), "task")
+	if err := stageRemoteInputs(context.Background(), &shockInStager{}, inputs, workDir, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatal(err)
+	}
+	stagingPrefix := taskStagingDir(workDir) + string(filepath.Separator)
+	for name, f := range map[string]map[string]any{"top level": top, "in a listing": listed} {
+		p, _ := f["path"].(string)
+		sec := f["secondaryFiles"].([]any)[0].(map[string]any)
+		sp, _ := sec["path"].(string)
+		if filepath.Base(p) != "x.bam" || !strings.HasPrefix(p, stagingPrefix) || sp != filepath.Join(filepath.Dir(p), "x.bam.bai") {
+			t.Errorf("%s: primary %s, secondary %s; want x.bam.bai beside x.bam below %s", name, p, sp, stagingPrefix)
+			continue
+		}
+		for _, q := range []string{p, sp} {
+			if fi, err := os.Lstat(q); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("%s: %s is not a regular file (%v)", name, q, err)
+			}
+		}
+		if got, err := os.ReadFile(sp); err != nil || string(got) != loc(shockOutNode) {
+			t.Errorf("%s: secondary = %q (%v), want its own data", name, got, err)
+		}
+	}
+}
+
 // Every basename that names a local path below a reconstructed Directory
 // (its listing entries, at any depth, and the Directory's own) must be a
 // plain file name; otherwise stage-in fails and writes nothing outside.
@@ -727,7 +861,10 @@ func TestStageRemoteInputs_ListingBasenames(t *testing.T) {
 		{"plain names", dir("d", remote("x.txt"), dir("sub", remote("y.txt"))), ""},
 		{"entry climbing out", dir("d", remote("../escape")), "not a plain file name"},
 		{"entry with a path", dir("d", remote("a/b")), "not a plain file name"},
-		{"empty entry name", dir("d", remote("")), "empty basename"},
+		{"no entry name and a location ending in /", dir("d", map[string]any{"class": "File", "location": "http://x.example/data/"}), "empty basename"},
+		{"no entry name and a location ending in ..", dir("d", map[string]any{"class": "File", "location": "http://x.example/data/.."}), "not a file name"},
+		{"nested Directory without a name", dir("d", dir("", remote("y.txt"))), "empty basename"},
+		{"empty nested Directory without a name", dir("d", dir("")), "empty basename"},
 		{"dot entry", dir("d", remote(".")), "not a file name"},
 		{"dot-dot entry", dir("d", remote("..")), "not a file name"},
 		{"NUL in entry", dir("d", remote("a\x00b")), "NUL"},
@@ -759,6 +896,28 @@ func TestStageRemoteInputs_ListingBasenames(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A remote File listing entry without a basename is named after the last
+// path segment of its location (no query), as a local entry is named after
+// its path.
+func TestStageRemoteInputs_ListingEntryWithoutBasename(t *testing.T) {
+	locShock := "shock://shock.example.org/node/" + shockInNode + "?download"
+	locHTTP := "http://x.example/data/file.bin?sig=abc"
+	inputs := map[string]any{"d": map[string]any{"class": "Directory", "basename": "d", "listing": []any{
+		map[string]any{"class": "File", "location": locShock},
+		map[string]any{"class": "File", "location": locHTTP},
+	}}}
+	workDir := filepath.Join(t.TempDir(), "task")
+	if err := stageRemoteInputs(context.Background(), &shockInStager{}, inputs, workDir, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := inputs["d"].(map[string]any)["path"].(string)
+	for name, want := range map[string]string{shockInNode: locShock, "file.bin": locHTTP} {
+		if got, err := os.ReadFile(filepath.Join(d, name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q (%v), want %q", name, got, err, want)
+		}
 	}
 }
 

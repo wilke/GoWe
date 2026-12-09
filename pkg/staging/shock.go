@@ -187,6 +187,15 @@ var shockRetryDelay = time.Second
 // shockMaxRetryAfter caps the delay a Retry-After header may ask for.
 const shockMaxRetryAfter = 60 * time.Second
 
+const (
+	// shockMaxReply caps the reply read for a request (and every error
+	// reply).
+	shockMaxReply = 1 << 20
+	// shockMaxNodeReply caps the node reply read before a download: a node
+	// may carry large attributes.
+	shockMaxNodeReply = 16 << 20
+)
+
 // shockOpenFile opens an upload source; a variable so tests can observe how
 // the file is read.
 var shockOpenFile = func(path string) (io.ReadCloser, error) { return os.Open(path) }
@@ -217,6 +226,10 @@ func NewShockStager(cfg ShockConfig) *ShockStager {
 		TLSClientConfig:     cfg.TLSConfig,
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     90 * time.Second,
+		// HTTP/1.1 only (an empty, non-nil map disables HTTP/2, also with a
+		// custom TLS config): the upload body bookkeeping (uploadBody) relies
+		// on HTTP/1.1 request body handling.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
 	s.client = &http.Client{
 		Transport:     &shockHostCheck{next: transport, allowed: s.allowed},
@@ -359,7 +372,7 @@ func (s *ShockStager) StageIn(ctx context.Context, location string, destPath str
 	var node *ShockNode
 	if err := s.retry(ctx, func() error {
 		var e error
-		node, e = s.GetNode(ctx, host, nodeID, opts)
+		node, e = s.getNode(ctx, host, nodeID, opts, shockMaxNodeReply)
 		return e
 	}); err != nil {
 		return fmt.Errorf("shock stager: read node %s on %s: %w", nodeID, host, err)
@@ -597,10 +610,16 @@ func closeBody(body io.Reader) {
 }
 
 // roundTrip sends one request under the stall watchdog and returns the
-// status, the reply (at most 1 MiB) and its headers. body, when set, is sent
-// with Content-Length size; when it is an io.Closer the transport closes it
-// once done reading it (on every path, see uploadBody).
+// status, the reply (at most shockMaxReply) and its headers. body, when set,
+// is sent with Content-Length size; when it is an io.Closer the transport
+// closes it once done reading it (on every path, see uploadBody).
 func (s *ShockStager) roundTrip(ctx context.Context, method, rawURL string, body io.Reader, size int64, contentType string, opts StageOptions) (int, []byte, http.Header, error) {
+	return s.roundTripMax(ctx, method, rawURL, body, size, contentType, opts, shockMaxReply)
+}
+
+// roundTripMax is roundTrip reading at most maxReply bytes of a 2xx reply
+// (an error reply: at most shockMaxReply).
+func (s *ShockStager) roundTripMax(ctx context.Context, method, rawURL string, body io.Reader, size int64, contentType string, opts StageOptions, maxReply int64) (int, []byte, http.Header, error) {
 	watch := newStallWatch(ctx, s.config.Timeout)
 	defer watch.stop()
 
@@ -635,7 +654,10 @@ func (s *ShockStager) roundTrip(ctx context.Context, method, rawURL string, body
 	}
 	defer resp.Body.Close()
 	watch.progress()
-	data, err := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watch: watch}, 1<<20))
+	if (resp.StatusCode < 200 || resp.StatusCode > 299) && maxReply > shockMaxReply {
+		maxReply = shockMaxReply
+	}
+	data, err := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watch: watch}, maxReply))
 	if err != nil {
 		if watch.stalled() {
 			return 0, nil, nil, fmt.Errorf("%w: no progress for %s while reading the reply", errShockStalled, s.config.Timeout)
@@ -997,10 +1019,15 @@ func (s *ShockStager) deleteNodeBestEffort(ctx context.Context, host, nodeID str
 
 // GetNode retrieves node metadata from Shock.
 func (s *ShockStager) GetNode(ctx context.Context, host, nodeID string, opts StageOptions) (*ShockNode, error) {
+	return s.getNode(ctx, host, nodeID, opts, shockMaxReply)
+}
+
+// getNode is GetNode reading at most maxReply bytes of the node reply.
+func (s *ShockStager) getNode(ctx context.Context, host, nodeID string, opts StageOptions, maxReply int64) (*ShockNode, error) {
 	if !validShockNodeID(nodeID) {
 		return nil, fmt.Errorf("invalid Shock node id %q", nodeID)
 	}
-	status, data, h, err := s.roundTrip(ctx, http.MethodGet, s.nodeURL(host, nodeID, ""), nil, 0, "", opts)
+	status, data, h, err := s.roundTripMax(ctx, http.MethodGet, s.nodeURL(host, nodeID, ""), nil, 0, "", opts, maxReply)
 	if err != nil {
 		return nil, err
 	}

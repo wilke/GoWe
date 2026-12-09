@@ -109,6 +109,22 @@ func (s *outputStager) refuseOutside(kind, rel string) {
 	s.refused = append(s.refused, fmt.Sprintf("stage-out: %s output %s resolves outside the task's own directories; a shock:// output_destination takes only what the task produced or staged in", kind, rel))
 }
 
+// refuseShockFile records a File output (destination rel, source src) a
+// shock:// destination does not take, and reports whether it did: a File
+// whose path does not exist, or whose real path is outside the task's own
+// directories (refuseOutside).
+func (s *outputStager) refuseShockFile(src, rel string) bool {
+	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: File output %s: output file does not exist", rel))
+		return true
+	}
+	if !s.inTaskDirs(src) {
+		s.refuseOutside("File", rel)
+		return true
+	}
+	return false
+}
+
 // precheckShock runs over all outputs before the first upload under a
 // shock:// destination and records every refusal (refused, collided): a File
 // (Directory listings and secondaryFiles included) whose real path is
@@ -126,8 +142,8 @@ func (s *outputStager) precheckShock(v any, destSubPath string) {
 				basename, _ := val["basename"].(string)
 				rel := s.relPath(src, destSubPath, basename)
 				switch prev, ok := s.dests[rel]; {
-				case !s.inTaskDirs(src):
-					s.refuseOutside("File", rel)
+				case s.refuseShockFile(src, rel):
+					// recorded
 				case ok && prev != src:
 					s.collided = append(s.collided, fmt.Sprintf("stage-out: destination %s claimed by both %s and %s", rel, prev, src))
 				default:
@@ -346,8 +362,7 @@ func (s *outputStager) stageFilePath(val map[string]any, p, destSubPath string) 
 	}
 	// Under a shock:// destination only what lies in the task's own
 	// directories is uploaded (precheckShock finds this before any upload).
-	if s.shockDest && !s.inTaskDirs(src) {
-		s.refuseOutside("File", rel)
+	if s.shockDest && s.refuseShockFile(src, rel) {
 		return
 	}
 

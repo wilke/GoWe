@@ -53,18 +53,21 @@ func TestCheckShockInsecure(t *testing.T) {
 		name     string
 		hosts    []string
 		insecure bool
+		useHTTP  bool
 		wantErr  bool
 	}{
 		{name: "no --insecure", hosts: []string{"shock.example.org"}},
+		{name: "no --insecure, loopback over https", hosts: []string{"127.0.0.1:7445"}},
 		{name: "--insecure, no Shock hosts", insecure: true},
-		{name: "--insecure with loopback IPs", hosts: []string{"127.0.0.1:7445", "[::1]:7445"}, insecure: true},
-		{name: "--insecure with a name", hosts: []string{"127.0.0.1:7445", "shock.example.org"}, insecure: true, wantErr: true},
+		{name: "--insecure with loopback IPs and --shock-use-http", hosts: []string{"127.0.0.1:7445", "[::1]:7445"}, insecure: true, useHTTP: true},
+		{name: "--insecure with a loopback IP without --shock-use-http", hosts: []string{"127.0.0.1:7445"}, insecure: true, wantErr: true},
+		{name: "--insecure with a name", hosts: []string{"127.0.0.1:7445", "shock.example.org"}, insecure: true, useHTTP: true, wantErr: true},
 		{name: "--insecure with localhost", hosts: []string{"localhost:7445"}, insecure: true, wantErr: true},
 		{name: "--insecure with a routable IP", hosts: []string{"10.0.0.5:7445"}, insecure: true, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkShockInsecure(tt.hosts, tt.insecure)
+			err := checkShockInsecure(tt.hosts, tt.insecure, tt.useHTTP)
 			if !tt.wantErr {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -75,6 +78,9 @@ func TestCheckShockInsecure(t *testing.T) {
 				t.Fatalf("err = %v, want a refusal naming --insecure and --shock-host", err)
 			}
 		})
+	}
+	if err := checkShockInsecure([]string{"127.0.0.1:7445"}, true, false); err == nil || !strings.Contains(err.Error(), "--shock-use-http") {
+		t.Errorf("loopback without --shock-use-http: err = %v, want it to name --shock-use-http", err)
 	}
 }
 

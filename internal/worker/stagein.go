@@ -117,7 +117,7 @@ func stageInputValue(ctx context.Context, stager execution.Stager, inputID strin
 	case map[string]any:
 		class, _ := val["class"].(string)
 		if class == "File" || class == "Directory" {
-			return stageFileOrDirectory(ctx, stager, inputID, val, workDir, stagingDir, taskStaging, logger)
+			return stageFileOrDirectory(ctx, stager, inputID, val, workDir, stagingDir, taskStaging, "", logger)
 		}
 		for k, nested := range val {
 			if err := stageInputValue(ctx, stager, inputID+"."+k, nested, workDir, stagingDir, taskStaging, logger); err != nil {
@@ -138,8 +138,10 @@ func stageInputValue(ctx context.Context, stager execution.Stager, inputID strin
 // stagingDir, when non-empty, is used for top-level directory reconstruction
 // (kept outside workDir to avoid polluting the tool's working directory).
 // taskStaging is the task's staging dir, set at every level: a shock:// File
-// is downloaded into a fresh directory below it.
-func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID string, obj map[string]any, workDir, stagingDir, taskStaging string, logger *slog.Logger) error {
+// is downloaded into a fresh directory below it. shockDir, when non-empty, is
+// the directory of a primary File staged from Shock: a shock:// secondaryFile
+// of it is downloaded there instead (beside the primary), see shockStageInPath.
+func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID string, obj map[string]any, workDir, stagingDir, taskStaging, shockDir string, logger *slog.Logger) error {
 	// File literals were materialized by stageRemoteInputs (materializeLiterals).
 	location := ""
 	if loc, ok := obj["location"].(string); ok {
@@ -197,7 +199,7 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	if listing, ok := obj["listing"].([]any); ok {
 		for i, item := range listing {
 			if itemMap, ok := item.(map[string]any); ok {
-				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.listing[%d]", inputID, i), itemMap, workDir, "", taskStaging, logger); err != nil {
+				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.listing[%d]", inputID, i), itemMap, workDir, "", taskStaging, "", logger); err != nil {
 					return err
 				}
 			}
@@ -233,17 +235,20 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	}
 
 	// For remote files, stage into workdir.
+	shockStaged := false
 	if !localFileExists && scheme != cwl.SchemeFile && scheme != "" {
 		basename := filepath.Base(path)
 		destPath := filepath.Join(workDir, basename)
 		// A shock:// File goes to a fresh directory below the task's staging
 		// dir (never the tool's working directory), under its CWL basename
-		// (else its node id).
+		// (else its node id); a secondaryFile of a primary staged from Shock
+		// goes to the primary's directory (shockDir).
 		if staging.IsShockLocation(location) {
 			var err error
-			if destPath, err = shockStageInPath(obj, location, taskStaging); err != nil {
+			if destPath, err = shockStageInPath(obj, location, taskStaging, shockDir); err != nil {
 				return fmt.Errorf("stage-in %s: %w", inputID, err)
 			}
+			shockStaged = true
 		}
 
 		logger.Debug("staging remote file", "location", location, "dest", destPath)
@@ -265,9 +270,15 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 		if p, ok := obj["path"].(string); ok && p != "" {
 			primaryDir = filepath.Dir(p)
 		}
+		// A primary staged from Shock sits alone in a fresh directory: its
+		// shock:// secondaryFiles go beside it (x.bam.bai next to x.bam).
+		secShockDir := ""
+		if shockStaged {
+			secShockDir = primaryDir
+		}
 		for i, sf := range secFiles {
 			if sfMap, ok := sf.(map[string]any); ok {
-				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.secondaryFiles[%d]", inputID, i), sfMap, primaryDir, "", taskStaging, logger); err != nil {
+				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.secondaryFiles[%d]", inputID, i), sfMap, primaryDir, "", taskStaging, secShockDir, logger); err != nil {
 					return err
 				}
 			}
@@ -285,14 +296,22 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 // shockStageInPath returns where a shock:// File is staged in: a fresh
 // directory below taskStaging (the task's staging dir, never the tool's
 // working directory), under its CWL basename when that is a plain file name,
-// else its node id (the last segment of its location).
-func shockStageInPath(obj map[string]any, location, taskStaging string) (string, error) {
+// else its node id (the last segment of its location). With shockDir (the
+// directory of a primary staged from Shock) the File goes there instead,
+// unless that name is already taken (the primary itself, a duplicate).
+func shockStageInPath(obj map[string]any, location, taskStaging, shockDir string) (string, error) {
 	name := shockLocationNodeID(location)
 	if b, _ := obj["basename"].(string); checkPlainFileName(b) == nil {
 		name = b
 	}
 	if err := checkPlainFileName(name); err != nil {
 		return "", fmt.Errorf("no usable file name: %w", err)
+	}
+	if shockDir != "" {
+		p := filepath.Join(shockDir, name)
+		if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+			return p, nil
+		}
 	}
 	if taskStaging == "" {
 		return "", errors.New("no staging directory for a shock:// input")
@@ -308,7 +327,7 @@ func shockStageInPath(obj map[string]any, location, taskStaging string) (string,
 }
 
 // shockLocationNodeID returns the last path segment of a shock:// location
-// (its node id), without a query or fragment.
+// (its node id), without a query or fragment. It is the same for any URI.
 func shockLocationNodeID(location string) string {
 	if i := strings.IndexAny(location, "?#"); i >= 0 {
 		location = location[:i]
@@ -481,8 +500,13 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 
 		scheme, srcPath := cwl.ParseLocationScheme(itemLoc)
 
-		// Stage remote files first.
+		// Stage remote files first. Without a basename the entry is named
+		// after the last path segment of its location (no query or fragment),
+		// as a local entry is named after its path.
 		if scheme != cwl.SchemeFile && scheme != "" {
+			if itemBasename == "" {
+				itemBasename = shockLocationNodeID(itemLoc)
+			}
 			if err := checkPlainFileName(itemBasename); err != nil {
 				return fmt.Errorf("%s: %w", childID, err)
 			}

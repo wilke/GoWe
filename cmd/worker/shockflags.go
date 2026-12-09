@@ -36,16 +36,19 @@ func checkNoShockToken(argvSet bool, getenv func(string) string, envVars, secret
 }
 
 // checkShockInsecure refuses --insecure with a --shock-host entry that is not
-// a loopback IP address: with TLS verification off the Shock client never
-// sends the task's credential over https, so every task using such a host
-// would fail.
-func checkShockInsecure(hosts []string, insecure bool) error {
+// a loopback IP address, and with a loopback entry without --shock-use-http
+// (useHTTP): with TLS verification off the Shock client never sends the
+// task's credential over https, so every task using such a host would fail.
+func checkShockInsecure(hosts []string, insecure, useHTTP bool) error {
 	if !insecure {
 		return nil
 	}
 	for _, h := range hosts {
 		if !stagingTokenHostIsLoopback(h) {
 			return fmt.Errorf("--insecure cannot be combined with --shock-host entry %q: with TLS verification off the task's credential is never sent to Shock over https; drop --insecure, or list loopback IP addresses only", h)
+		}
+		if !useHTTP {
+			return fmt.Errorf("--insecure with the loopback --shock-host entry %q needs --shock-use-http: without it Shock is reached over https with TLS verification off, where the task's credential is never sent; add --shock-use-http or drop --insecure", h)
 		}
 	}
 	return nil
