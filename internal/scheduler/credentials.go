@@ -16,7 +16,8 @@ package scheduler
 //
 // attachCredentials is the single entry point: applyTokenGrant -> addUserToken
 // -> addSecrets. dispatchStep, dispatchScatterStep and the retry re-attach
-// call it and nothing else. The single-writer meta-test
+// call it and nothing else (the web UI's resume/recompute through
+// AttachRequeueCredentials). The single-writer meta-test
 // (credentials_assign_test.go) fails the build if any other file in the
 // module writes RuntimeHints.InjectBVBRCToken, RuntimeHints.TokenBlessingID or
 // StagerOverrides.HTTPCredential (the allow-list is this file,
@@ -35,6 +36,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/me/gowe/internal/toolhash"
 	"github.com/me/gowe/pkg/model"
@@ -94,7 +96,49 @@ func cloneRuntimeHints(h *model.RuntimeHints) *model.RuntimeHints {
 // (re)submitted. step may be nil only on the retry path when the step no
 // longer exists. A non-nil error means the task must NOT be dispatched:
 // callers fail it pre-dispatch (failTaskPreDispatch / failRetryingTaskNow).
+//
+// It also checks the lifetime of the token a task gets (checkTokenLifetime)
+// and marks the outputs of a task under a shock:// destination as final or
+// intermediate (setOutputExpiration).
 func (l *Loop) attachCredentials(ctx context.Context, task *model.Task, step *model.Step, wf *model.Workflow, sub *model.Submission) error {
+	return l.attachCredentialsFor(ctx, task, step, wf, sub, true)
+}
+
+// AttachRequeueCredentials runs the credential policy on a FAILED task the
+// web UI puts back in the queue (resume / recompute), which bypasses the
+// scheduler's retry: the task's credential and secrets were scrubbed when it
+// failed. sub must be the task's submission as stored (with its token). A
+// non-nil error means the task must not be re-queued. The output
+// classification (OutputExpiration) is kept as dispatched. Safe to call from
+// an HTTP handler goroutine.
+func (l *Loop) AttachRequeueCredentials(ctx context.Context, task *model.Task, sub *model.Submission) error {
+	// The tasks the retry re-attaches (reattachCredentialsForRetry).
+	expects := task.ExecutorType == model.ExecutorTypeBVBRC || task.ExecutorType == model.ExecutorTypeWorker
+	if h := task.RuntimeHints; h != nil &&
+		(len(h.SecretEnvNames) > 0 || len(h.SecretInputs) > 0 || h.InjectBVBRCToken || h.TokenBlessingID != "") {
+		expects = true
+	}
+	if !expects {
+		return nil
+	}
+	wf, err := l.store.GetWorkflow(ctx, sub.WorkflowID)
+	if err != nil || wf == nil {
+		return fmt.Errorf("re-attach credentials: workflow %s unavailable", sub.WorkflowID)
+	}
+	task.RuntimeHints = cloneRuntimeHints(task.RuntimeHints)
+	task.RuntimeHints.SecretInputs = nil
+	task.RuntimeHints.SecretEnvNames = nil
+	if err := l.attachCredentialsFor(ctx, task, findStep(wf, task.StepID), wf, sub, false); err != nil {
+		task.RuntimeHints.ScrubSecrets() // never keep a half-attached credential
+		return err
+	}
+	return nil
+}
+
+// attachCredentialsFor is attachCredentials; classify says whether to
+// (re)compute the task's output classification, which needs the tick's
+// worker snapshot (setOutputExpiration).
+func (l *Loop) attachCredentialsFor(ctx context.Context, task *model.Task, step *model.Step, wf *model.Workflow, sub *model.Submission, classify bool) error {
 	task.RuntimeHints = cloneRuntimeHints(task.RuntimeHints)
 
 	// The BV-BRC executor starts a job only with the submitter's own token
@@ -109,6 +153,12 @@ func (l *Loop) attachCredentials(ctx context.Context, task *model.Task, step *mo
 		return err
 	}
 	l.addUserToken(task, sub)
+	if err := checkTokenLifetime(task, sub, time.Now()); err != nil {
+		return err
+	}
+	if classify {
+		l.setOutputExpiration(task, step, wf, sub)
+	}
 
 	var hints *model.StepHints
 	if step != nil {
@@ -367,6 +417,8 @@ func taskNeedsStagingToken(task *model.Task, sub *model.Submission) bool {
 func jobHasRemoteLocation(job map[string]any) bool {
 	found := false
 	walkLocations(job, func(loc string) {
+		// Lower-case schemes only: a location written otherwise never gets
+		// the token (the worker refuses a SHOCK:// location anyway).
 		if strings.HasPrefix(loc, "ws://") || strings.HasPrefix(loc, "shock://") {
 			found = true
 		}

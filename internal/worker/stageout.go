@@ -29,7 +29,21 @@ type outputStager struct {
 	staged   map[string]string // source path -> staged location
 	dests    map[string]string // destination RelPath -> source path
 	collided []string
-	failed   int // File/Directory objects left local because their stage-out failed
+	refused  []string // outputs a shock:// destination cannot take (outside the task's own directories)
+	failed   int      // File/Directory objects left local because their stage-out failed
+	firstErr error    // the first stage-out error behind failed
+
+	// shockDest: the outputs go to a shock:// output destination.
+	shockDest bool
+
+	// roots: the real paths of the task's own directories (taskRoots),
+	// computed on first use under a shock:// destination.
+	roots     []string
+	rootsDone bool
+
+	// uploaded: the locations this attempt uploaded to Shock (deleted when
+	// the attempt does not end in SUCCESS, Worker.deleteShockUploads).
+	uploaded []string
 }
 
 func (w *Worker) newOutputStager(ctx context.Context, task *model.Task, stager execution.Stager, taskDir string) *outputStager {
@@ -39,9 +53,210 @@ func (w *Worker) newOutputStager(ctx context.Context, task *model.Task, stager e
 	}
 	return &outputStager{
 		w: w, ctx: ctx, task: task, stager: stager, outDir: outDir,
-		staged: make(map[string]string),
-		dests:  make(map[string]string),
+		staged:    make(map[string]string),
+		dests:     make(map[string]string),
+		shockDest: hasShockDestination(task),
 	}
+}
+
+// fail records a stage-out failure.
+func (s *outputStager) fail(err error) {
+	s.failed++
+	if s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+// redact returns err's text with the task's credential masked, for a log
+// line (a Shock error reply may echo what it received).
+func (s *outputStager) redact(err error) string {
+	return redactSecrets(err.Error(), map[string]string{"_delegated_token": taskToken(s.task.RuntimeHints)})
+}
+
+// taskRoots returns the real paths of the task's own directories that
+// exist: the task dir (outDir) and its "_tmp", "_staging" and "_output"
+// siblings.
+func (s *outputStager) taskRoots() []string {
+	if !s.rootsDone {
+		s.rootsDone = true
+		for _, d := range []string{s.outDir, s.outDir + "_tmp", taskStagingDir(s.outDir), s.outDir + "_output"} {
+			if real, err := filepath.EvalSymlinks(d); err == nil {
+				s.roots = append(s.roots, real)
+			}
+		}
+	}
+	return s.roots
+}
+
+// inTaskDirs reports whether the real path of p (symbolic links resolved)
+// is one of the task's own directories or lies inside one.
+func (s *outputStager) inTaskDirs(p string) bool {
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false
+	}
+	for _, root := range s.taskRoots() {
+		if rel, err := filepath.Rel(root, real); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseOutside records an output (destination rel) a shock:// destination
+// does not take: its real path is outside the task's own directories.
+func (s *outputStager) refuseOutside(kind, rel string) {
+	s.refused = append(s.refused, fmt.Sprintf("stage-out: %s output %s resolves outside the task's own directories; a shock:// output_destination takes only what the task produced or staged in", kind, rel))
+}
+
+// refuseShockFile records a File output (destination rel, source src) a
+// shock:// destination does not take, and reports whether it did: a File
+// whose path does not exist, or whose real path is outside the task's own
+// directories (refuseOutside).
+func (s *outputStager) refuseShockFile(src, rel string) bool {
+	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: File output %s: output file does not exist", rel))
+		return true
+	}
+	if !s.inTaskDirs(src) {
+		s.refuseOutside("File", rel)
+		return true
+	}
+	return false
+}
+
+// precheckShock runs over all outputs before the first upload under a
+// shock:// destination and records every refusal (refused, collided): a File
+// (Directory listings and secondaryFiles included) whose real path is
+// outside the task's own directories, a Directory without a listing outside
+// them, and distinct sources claiming one destination. A Directory without a
+// listing inside them gets a deep listing (buildShockListing) and is then
+// uploaded like one with a listing.
+func (s *outputStager) precheckShock(v any, destSubPath string) {
+	switch val := v.(type) {
+	case map[string]any:
+		switch class, _ := val["class"].(string); class {
+		case "File":
+			if p, ok := val["path"].(string); ok && p != "" {
+				src := filepath.Clean(p)
+				basename, _ := val["basename"].(string)
+				rel := s.relPath(src, destSubPath, basename)
+				switch prev, ok := s.dests[rel]; {
+				case s.refuseShockFile(src, rel):
+					// recorded
+				case ok && prev != src:
+					s.collided = append(s.collided, fmt.Sprintf("stage-out: destination %s claimed by both %s and %s", rel, prev, src))
+				default:
+					s.dests[rel] = src
+				}
+			}
+			if secFiles, ok := val["secondaryFiles"].([]any); ok {
+				for _, sf := range secFiles {
+					s.precheckShock(sf, destSubPath)
+				}
+			}
+			return
+		case "Directory":
+			s.precheckShockDirectory(val, destSubPath)
+			return
+		}
+		for _, item := range val {
+			s.precheckShock(item, destSubPath)
+		}
+	case []any:
+		for _, item := range val {
+			s.precheckShock(item, destSubPath)
+		}
+	case []map[string]any:
+		for _, item := range val {
+			s.precheckShock(item, destSubPath)
+		}
+	}
+}
+
+// precheckShockDirectory is precheckShock for a Directory.
+func (s *outputStager) precheckShockDirectory(val map[string]any, destSubPath string) {
+	basename, _ := val["basename"].(string)
+	childSubPath := destSubPath
+	if basename != "" {
+		childSubPath = path.Join(destSubPath, basename)
+	}
+	switch listing := val["listing"].(type) {
+	case []any:
+		s.precheckShock(listing, childSubPath)
+		return
+	case []map[string]any:
+		s.precheckShock(listing, childSubPath)
+		return
+	}
+	p, _ := val["path"].(string)
+	if p == "" {
+		return
+	}
+	p = filepath.Clean(p)
+	rel := s.relPath(p, destSubPath, basename)
+	if !s.inTaskDirs(p) {
+		s.refuseOutside("Directory", rel)
+		return
+	}
+	listing, err := s.buildShockListing(p, map[string]bool{})
+	if err != nil {
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %v", rel, err))
+		return
+	}
+	val["listing"] = listing
+	s.precheckShock(listing, childSubPath)
+}
+
+// buildShockListing returns the deep listing of the directory at dir: its
+// regular files and sub-directories (recursively), by name. A symbolic link
+// is followed and must resolve inside the task's own directories; a link to
+// a directory being listed (a loop) and a dangling link are refused. Other
+// entries (sockets, devices, ...) are left out. ancestors holds the real
+// paths of the directories being listed.
+func (s *outputStager) buildShockListing(dir string, ancestors map[string]bool) ([]any, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
+	if ancestors[real] {
+		return nil, fmt.Errorf("%s: symbolic link loop", dir)
+	}
+	ancestors[real] = true
+	defer delete(ancestors, real)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	listing := make([]any, 0, len(entries))
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Stat(p) // follows a link
+		if err != nil {
+			return nil, err
+		}
+		if e.Type()&os.ModeSymlink != 0 && !s.inTaskDirs(p) {
+			return nil, fmt.Errorf("%s is a symbolic link that resolves outside the task's own directories", p)
+		}
+		switch {
+		case fi.Mode().IsRegular():
+			listing = append(listing, map[string]any{
+				"class": "File", "basename": e.Name(), "size": fi.Size(),
+				"path": p, "location": cwl.BuildLocation(cwl.SchemeFile, p),
+			})
+		case fi.IsDir():
+			sub, err := s.buildShockListing(p, ancestors)
+			if err != nil {
+				return nil, err
+			}
+			listing = append(listing, map[string]any{
+				"class": "Directory", "basename": e.Name(),
+				"path": p, "location": cwl.BuildLocation(cwl.SchemeFile, p), "listing": sub,
+			})
+		}
+	}
+	return listing, nil
 }
 
 // stageOutputValue stages the outputs in v with a fresh walker rooted at the
@@ -50,12 +265,15 @@ func (w *Worker) stageOutputValue(ctx context.Context, v any, task *model.Task, 
 	return w.newOutputStager(ctx, task, stager, filepath.Join(w.workDir, task.ID)).stage(v, destSubPath)
 }
 
-// err reports destination collisions found while staging.
+// err reports destination collisions found while staging, and outputs a
+// shock:// destination cannot take. Both are properties of the tool's
+// outputs: a retry would end the same way.
 func (s *outputStager) err() error {
-	if len(s.collided) == 0 {
+	msgs := append(append([]string(nil), s.collided...), s.refused...)
+	if len(msgs) == 0 {
 		return nil
 	}
-	return errors.New(strings.Join(s.collided, "\n"))
+	return errors.New(strings.Join(msgs, "\n"))
 }
 
 // relPath returns the destination path (slash-separated, below the task root)
@@ -142,6 +360,11 @@ func (s *outputStager) stageFilePath(val map[string]any, p, destSubPath string) 
 		markStaged(val, p, loc)
 		return
 	}
+	// Under a shock:// destination only what lies in the task's own
+	// directories is uploaded (precheckShock finds this before any upload).
+	if s.shockDest && s.refuseShockFile(src, rel) {
+		return
+	}
 
 	opts := execution.StageOptions{RelPath: rel}
 	if s.task.RuntimeHints != nil && s.task.RuntimeHints.OutputDestination != "" {
@@ -150,15 +373,21 @@ func (s *outputStager) stageFilePath(val map[string]any, p, destSubPath string) 
 			dest = strings.TrimRight(dest, "/") + "/" + destSubPath
 		}
 		opts.Metadata = map[string]string{"destination": dest}
+		if s.shockDest {
+			addShockUploadMetadata(s.task, opts.Metadata)
+		}
 		w.logger.Debug("staging file to ws", "file", filepath.Base(p), "dest", dest)
 	}
 	loc, err := s.stager.StageOut(s.ctx, p, s.task.ID, opts)
 	if err != nil {
-		w.logger.Warn("stage-out failed", "path", p, "error", err)
-		s.failed++
+		w.logger.Warn("stage-out failed", "path", p, "error", s.redact(err))
+		s.fail(err)
 		return
 	}
 	w.logger.Debug("staged file", "file", filepath.Base(p), "location", loc)
+	if s.shockDest {
+		s.uploaded = append(s.uploaded, loc)
+	}
 	s.dests[rel] = src
 	s.staged[src] = loc
 	markStaged(val, p, loc)
@@ -223,6 +452,10 @@ func (s *outputStager) stageDirectory(val map[string]any, destSubPath string) {
 		return
 	}
 	p = filepath.Clean(p)
+	if s.shockDest {
+		s.stageShockDirectory(val, p, destSubPath, basename, hasListing, failedBefore)
+		return
+	}
 	// Only directories produced inside the task output directory are staged
 	// as directories. Anything else (passthrough inputs, IWDR symlinks to
 	// shared storage) keeps its original location; its listing entries, if
@@ -258,7 +491,29 @@ func (s *outputStager) stageDirectory(val map[string]any, destSubPath string) {
 		// Leave the object untouched: the local location keeps the task
 		// dir pinned so the data is not deleted. A partially copied tree
 		// may remain under the stage-out root; nothing references it.
-		s.failed++
-		s.w.logger.Warn("directory stage-out failed", "path", p, "error", err)
+		s.fail(err)
+		s.w.logger.Warn("directory stage-out failed", "path", p, "error", s.redact(err))
 	}
+}
+
+// stageShockDirectory finishes a Directory output (at local path p) under a
+// shock:// destination, after its listing entries were staged. Shock stores
+// files only: a Directory with a listing keeps the listing, now holding the
+// uploaded locations, and loses its local path and location (an empty
+// Directory keeps an empty listing). precheckShock gave a Directory without
+// a listing one (or refused it); one still without a listing here (stage
+// called without precheckShock) is refused. When a listing entry failed to
+// upload the Directory is left as it is (the task fails).
+func (s *outputStager) stageShockDirectory(val map[string]any, p, destSubPath, basename string, hasListing bool, failedBefore int) {
+	if !hasListing {
+		rel := s.relPath(p, destSubPath, basename)
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s has no listing; a shock:// output_destination stores files only, so the Directory needs a listing (e.g. outputBinding loadListing: deep_listing) or the tool must return its Files", rel))
+		return
+	}
+	if s.failed != failedBefore {
+		return
+	}
+	delete(val, "path")
+	delete(val, "dirname")
+	delete(val, "location")
 }

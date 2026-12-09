@@ -175,6 +175,49 @@ func ParseLocationScheme(location string) (scheme string, path string) {
 	return "", location
 }
 
+// ValidateOutputDestination checks a submission's output_destination (REST
+// API and web UI). A ws:// path must be ASCII (the BV-BRC Workspace API
+// cannot escape anything else); a shock:// destination must be exactly
+// "shock://<host>" or "shock://<host>/" (host as in a URL, with an optional
+// port; scheme in lower case). Empty and other schemes are accepted
+// unchecked. Messages name output_destination and never repeat a query.
+func ValidateOutputDestination(dest string) error {
+	scheme, rest := ParseLocationScheme(dest)
+	switch {
+	case strings.HasPrefix(dest, "ws://"):
+		for _, r := range rest {
+			if r > 0x7F {
+				base := filepath.Base(strings.TrimRight(rest, "/"))
+				return fmt.Errorf("output_destination: workspace path contains a character (U+%04X) the BV-BRC Workspace API cannot escape: %s", r, base)
+			}
+		}
+	case strings.EqualFold(scheme, "shock"):
+		if scheme != "shock" {
+			return errors.New("output_destination: write the shock:// scheme in lower case")
+		}
+		host := strings.TrimSuffix(rest, "/")
+		if strings.ContainsAny(host, "/?#@") {
+			return errors.New("output_destination: a shock:// destination is shock://<host> or shock://<host>:<port>, without a path, query or user")
+		}
+		if err := checkShockHost(host); err != nil {
+			return fmt.Errorf("output_destination: shock:// %w", err)
+		}
+	}
+	return nil
+}
+
+// CheckShockDestinationCaller refuses a shock:// output_destination for a
+// caller without a provider token (REST API and web UI): Shock uploads use
+// the submitter's own token, never an anonymous request; a service identity
+// has none. hasToken: the caller has a provider token; service: the caller
+// is a service identity. nil for any other destination.
+func CheckShockDestinationCaller(dest string, hasToken, service bool) error {
+	if !IsShockLocation(dest) || (hasToken && !service) {
+		return nil
+	}
+	return errors.New("output_destination shock:// needs the submitter's own provider token (Shock uploads use it) and this caller has none: authenticate first; service identities are not supported yet")
+}
+
 // BuildLocation constructs a location URI from scheme and path.
 func BuildLocation(scheme string, path string) string {
 	if scheme == "" || scheme == "file" {

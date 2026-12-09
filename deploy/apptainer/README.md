@@ -11,7 +11,7 @@ Docker is unavailable.
 ┌──────────────┐ ┌──────────────┐       ┌──────────────────────────┐
 │ MongoDB 5.0  │ │ Shock Server │       │ gowe-worker binary       │
 │ :27017       │←│ :7445        │       │ --runtime apptainer      │
-└──────────────┘ └──────┬───────┘       │ --stage-out shock://...  │
+└──────────────┘ └──────┬───────┘       │ --shock-host <shock>     │
                         │               │ uses `apptainer exec`    │
                  ┌──────┴───────┐       │ for CWL tool containers  │
                  │ GoWe Server  │←──────│                          │
@@ -22,7 +22,11 @@ Docker is unavailable.
 ```
 
 - **Server, Shock, MongoDB** run as Apptainer instances (long-running daemons)
-- **Workers** run on bare metal and use `apptainer exec` to run CWL tools
+- **Workers** run on bare metal and use `apptainer exec` to run CWL tools.
+  They upload outputs to Shock only for a submission with
+  `output_destination: shock://<host>`, with the submitter's credential that
+  comes with each task; a worker holds no Shock token (`--shock-token` and
+  `SHOCK_TOKEN` are refused) and `--stage-out shock://` is refused
 - **CLI** runs on bare metal (no container needed)
 - All services use **host networking** (Apptainer default)
 - Persistent data via **bind mounts**
@@ -124,9 +128,33 @@ Key settings:
 | `MONGO_PORT` | `27017` | MongoDB port |
 | `GOWE_RUNTIME` | `apptainer` | Worker container runtime |
 | `GOWE_WORKDIR` | `/tmp/gowe-worker` | Worker scratch directory |
-| `SHOCK_TOKEN` | _(empty)_ | Shock auth token |
+| `SHOCK_TOKEN` | _(empty)_ | Shock token of the server's upload proxy (never passed to workers) |
+| `GOWE_SHOCK_HOST` | _(empty)_ | Shock host workers may stage through (`--shock-host`), over https; empty: workers use no Shock |
+| `GOWE_SHOCK_USE_HTTP` | `false` | Plain http to `GOWE_SHOCK_HOST` (`--shock-use-http`); loopback IP addresses only (see below) |
 | `GOWE_GPU` | `false` | Enable GPU passthrough |
 | `GOWE_GPU_ID` | _(empty)_ | Specific GPU device(s) |
+
+Apptainer uses host networking: a tool a worker runs shares the host's
+loopback interface. With `GOWE_SHOCK_USE_HTTP=true` and a loopback Shock host
+(`127.0.0.1:7445`), any local process, a tool included, that binds that port
+first receives the users' tokens the worker sends (the worker logs a WARN at
+start). Prefer a Shock host reached over https.
+
+## Shock with this stack
+
+- `start-services.sh` configures the server's Shock upload proxy only when
+  `SHOCK_TOKEN` is set; otherwise it prints a notice and the server keeps its
+  default (no upload proxy).
+- Submissions must be authenticated: the worker uploads with the submitter's
+  credential that comes with each task.
+- Workers need `GOWE_SHOCK_HOST`; set `GOWE_SHOCK_USE_HTTP=true` only for a
+  loopback Shock (`127.0.0.1:7445`).
+- A node uploaded through the server's proxy belongs to the proxy's account
+  (`SHOCK_TOKEN`): it must be readable by the submitter, or the worker cannot
+  stage it in with the submitter's credential.
+- Workers default to `--stage-out local` (`GOWE_STAGE_OUT`): on multi-node
+  set-ups outputs stay on the worker's node unless the submission names a
+  `shock://` output destination.
 
 ## Managing Services
 

@@ -218,6 +218,18 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 		if sub.OutputDestination == "" || sub.OutputState != "" {
 			continue // No destination or already processed.
 		}
+		// A shock:// destination is the workers' business: they upload each
+		// task's outputs themselves (with the task's credential, or the task
+		// fails). Nothing to post-stage; checked before the token, so a
+		// submission without one is not failed for it either.
+		if isShockLocation(sub.OutputDestination) {
+			sub.OutputState = "skipped"
+			if err := l.updateSubmission(ctx, sub); err != nil {
+				l.logger.Error("mark output staging skipped", "submission_id", sub.ID, "error", err)
+			}
+			affected[sub.ID] = true
+			continue
+		}
 		if sub.UserToken == "" {
 			l.logger.Warn("post-stage failed: no user token",
 				"submission_id", sub.ID)

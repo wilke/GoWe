@@ -27,10 +27,11 @@ module load apptainer 2>/dev/null || true
 # Configuration — REQUIRED: set these for your cluster
 # ---------------------------------------------------------------------------
 # GOWE_SERVER_URL must point to the head node running the GoWe server.
-# GOWE_SHOCK_HOST must point to the Shock server (if remote).
+# Shock is used only when GOWE_SHOCK_HOST is set (no default): the Shock
+# server as seen from the compute node, reached over https
+# (GOWE_SHOCK_USE_HTTP=true is accepted for loopback IP addresses only).
 # Set via environment or edit the defaults below.
 export GOWE_SERVER_URL="${GOWE_SERVER_URL:?ERROR: GOWE_SERVER_URL must be set (e.g. http://head-node:8080)}"
-export GOWE_SHOCK_HOST="${GOWE_SHOCK_HOST:-${GOWE_SERVER_URL##http*://}}"
 
 DEPLOY_DIR="${DEPLOY_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 

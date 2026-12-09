@@ -30,6 +30,7 @@ import (
 	"github.com/me/gowe/internal/validate"
 	bvbrcpkg "github.com/me/gowe/pkg/bvbrc"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // AdminChecker determines whether a username has admin privileges.
@@ -94,6 +95,18 @@ type UI struct {
 	// workerTimeout is the server reaper's heartbeat timeout; a worker may be
 	// deleted once it has sent no heartbeat for removalSilence (3 x this).
 	workerTimeout time.Duration
+	// credentials re-attaches a task's credentials before resume/recompute
+	// re-queue it (nil: re-queued without, as before).
+	credentials RequeueCredentials
+}
+
+// RequeueCredentials re-runs the scheduler's credential policy on a FAILED
+// task before the UI puts it back in the queue (resume, recompute): its
+// credential and secrets were scrubbed when it failed, and the policy may
+// refuse it now (an expired token, a revoked blessing). Implemented by
+// scheduler.Loop.AttachRequeueCredentials.
+type RequeueCredentials interface {
+	AttachRequeueCredentials(ctx context.Context, task *model.Task, sub *model.Submission) error
 }
 
 // Config holds UI configuration.
@@ -150,6 +163,10 @@ type Config struct {
 	// model.WorkerRemovalSilence(WorkerTimeout) (3 x this). Zero selects
 	// DefaultWorkerTimeout.
 	WorkerTimeout time.Duration
+	// Credentials re-attaches a FAILED task's credentials before resume and
+	// recompute re-queue it (the server passes its scheduler). nil: tasks are
+	// re-queued without credentials.
+	Credentials RequeueCredentials
 }
 
 // DefaultUploadMaxSize is the workspace upload cap when none is configured.
@@ -190,6 +207,7 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 		groupPolicy:         cfg.GroupPolicy,
 		groups:              cfg.GroupAdmin,
 		workerTimeout:       workerTimeout,
+		credentials:         cfg.Credentials,
 	}
 }
 
@@ -949,8 +967,20 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		sub.AuthProvider = "bvbrc"
 	}
 
-	// Output destination from form (optional).
+	// Output destination from form (optional), checked like the REST API's:
+	// its form, and a shock:// destination only with the submitter's own
+	// provider token.
 	if dest := r.FormValue("output_destination"); dest != "" {
+		if err := staging.ValidateOutputDestination(dest); err != nil {
+			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrValidation)+": "+err.Error())), http.StatusSeeOther)
+			return
+		}
+		hasToken := sess != nil && sess.Token != ""
+		service := sess != nil && model.IsServiceUsername(sess.Username)
+		if err := staging.CheckShockDestinationCaller(dest, hasToken, service); err != nil {
+			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrForbidden)+": "+err.Error())), http.StatusSeeOther)
+			return
+		}
 		sub.OutputDestination = dest
 	}
 
@@ -1296,7 +1326,16 @@ func (ui *UI) HandleSubmissionExport(w http.ResponseWriter, r *http.Request) {
 //
 // The same transaction archives the failed attempt (reason reset), only
 // when the write applies.
-func (ui *UI) resetFailedTaskForQueue(ctx context.Context, task model.Task) (bool, error) {
+//
+// Before that, the scheduler's credential policy re-attaches the task's
+// credential and secrets (ui.credentials; scrubbed when it failed). A
+// refusal is returned as a *requeueRefusal and nothing is written.
+func (ui *UI) resetFailedTaskForQueue(ctx context.Context, sub *model.Submission, task model.Task) (bool, error) {
+	if ui.credentials != nil {
+		if err := ui.credentials.AttachRequeueCredentials(ctx, &task, sub); err != nil {
+			return false, &requeueRefusal{reason: err.Error()}
+		}
+	}
 	task.State = model.TaskStateQueued
 	task.RetryCount = 0
 	task.Stdout = ""
@@ -1306,6 +1345,12 @@ func (ui *UI) resetFailedTaskForQueue(ctx context.Context, task model.Task) (boo
 	task.CompletedAt = nil
 	return ui.store.ArchiveAndResetTask(ctx, &task, model.TaskStateFailed, model.AttemptReasonReset)
 }
+
+// requeueRefusal is the credential policy's refusal to re-queue a task
+// (resetFailedTaskForQueue); it is reported like a worker-group denial.
+type requeueRefusal struct{ reason string }
+
+func (e *requeueRefusal) Error() string { return e.reason }
 
 // requeueGroupDenied returns the reason the worker-group policy (#261)
 // refuses putting task of sub back in the queue, or "" when it may go. Same
@@ -1383,7 +1428,16 @@ func (ui *UI) HandleSubmissionResume(w http.ResponseWriter, r *http.Request) {
 			ui.logger.Warn("resume: task not requeued: worker group not allowed for submitter", "task_id", task.ID, "submission_id", id, "reason", reason)
 			continue
 		}
-		applied, err := ui.resetFailedTaskForQueue(r.Context(), task)
+		applied, err := ui.resetFailedTaskForQueue(r.Context(), sub, task)
+		var refused *requeueRefusal
+		if errors.As(err, &refused) {
+			deniedCount++
+			if !slices.Contains(deniedReasons, refused.reason) {
+				deniedReasons = append(deniedReasons, refused.reason)
+			}
+			ui.logger.Warn("resume: task not requeued: credentials refused", "task_id", task.ID, "submission_id", id, "reason", refused.reason)
+			continue
+		}
 		if err != nil {
 			ui.logger.Error("failed to reset task", "task_id", task.ID, "error", err)
 			continue
@@ -1478,7 +1532,16 @@ func (ui *UI) HandleRecomputeFailed(w http.ResponseWriter, r *http.Request) {
 			ui.logger.Warn("recompute: task not requeued: worker group not allowed for submitter", "task_id", task.ID, "submission_id", id, "reason", reason)
 			continue
 		}
-		applied, err := ui.resetFailedTaskForQueue(r.Context(), task)
+		applied, err := ui.resetFailedTaskForQueue(r.Context(), sub, task)
+		var refused *requeueRefusal
+		if errors.As(err, &refused) {
+			deniedCount++
+			if !slices.Contains(deniedReasons, refused.reason) {
+				deniedReasons = append(deniedReasons, refused.reason)
+			}
+			ui.logger.Warn("recompute: task not requeued: credentials refused", "task_id", task.ID, "submission_id", id, "reason", refused.reason)
+			continue
+		}
 		if err != nil {
 			ui.logger.Error("failed to reset task", "task_id", task.ID, "error", err)
 			continue
@@ -1589,7 +1652,14 @@ func (ui *UI) HandleTaskRecompute(w http.ResponseWriter, r *http.Request) {
 	// above) makes the guard reject the write instead of this stale
 	// snapshot resurrecting/double-executing a task the scheduler already
 	// claimed.
-	applied, err := ui.resetFailedTaskForQueue(r.Context(), *task)
+	applied, err := ui.resetFailedTaskForQueue(r.Context(), sub, *task)
+	var refused *requeueRefusal
+	if errors.As(err, &refused) {
+		ui.logger.Warn("task recompute refused: credentials refused", "task_id", taskID, "submission_id", subID, "reason", refused.reason)
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, refused.reason)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return

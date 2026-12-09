@@ -108,11 +108,16 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 		}
 	}
 
-	// Create child submission. OutputDestination is deliberately NOT
+	// Create child submission. A ws:// OutputDestination is deliberately NOT
 	// inherited: every child would otherwise upload its shard of outputs to
 	// the same workspace destination, overwrite _gowe_outputs.json, and fail
 	// the parent on any upload error. The parent uploads the gathered
 	// outputs after fan-in, as today. [F6]
+	// A shock:// one IS inherited: there the workers upload every task's
+	// outputs to their own node (no shared file, no server post-stage), so a
+	// child's tasks must upload too, or the parent's outputs would point at
+	// local paths on some worker. All of a child's outputs count as final
+	// (outputsAreIntermediate).
 	//
 	// Secrets/SecretNames/SecretsRetention ARE inherited (unlike
 	// OutputDestination): a sub-workflow step's tools may need the same
@@ -138,6 +143,9 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 		SecretNames:      parentSub.SecretNames,
 		SecretsRetention: parentSub.SecretsRetention,
 		CreatedAt:        now,
+	}
+	if isShockLocation(parentSub.OutputDestination) {
+		childSub.OutputDestination = parentSub.OutputDestination
 	}
 
 	// StepInstances for each child workflow step, persisted with the

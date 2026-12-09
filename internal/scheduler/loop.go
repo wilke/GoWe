@@ -87,6 +87,12 @@ type Config struct {
 	// StuckTaskAction is the action to take when stuck tasks are detected:
 	// "warn" (default) logs an error, "fail" also fails the oldest task.
 	StuckTaskAction string
+
+	// ShockIntermediateExpiration (--shock-intermediate-expiration) is the
+	// expiration, in Shock's form (e.g. "30D"), of the Shock nodes holding a
+	// task's intermediate outputs under a shock:// output destination
+	// (RuntimeHints.OutputExpiration). Empty: no node expires.
+	ShockIntermediateExpiration string
 }
 
 // DefaultConfig returns sensible defaults.

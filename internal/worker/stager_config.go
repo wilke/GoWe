@@ -18,7 +18,8 @@ type StagerConfig struct {
 	// - "file:///path": copy to shared path
 	// - "http://upload.example.com" or "https://...": upload via HTTP PUT/POST
 	// - "s3://bucket": upload to S3
-	// - "shock://host": upload to Shock
+	// "shock://..." is refused: Shock uploads follow the submission's
+	// output_destination, with the task's credential.
 	StageOutMode string
 
 	// StageMode determines how files are staged (copy, symlink, reference).
@@ -118,22 +119,23 @@ type S3StagerConfig struct {
 	StageOutPrefix string
 }
 
-// ShockStagerConfig contains Shock stager settings.
+// ShockStagerConfig contains Shock stager settings. There is no worker-wide
+// Shock credential: a task's Shock requests carry the task's own credential
+// (StagerOverrides.HTTPCredential), or none.
 type ShockStagerConfig struct {
-	// DefaultHost is the default Shock server host (e.g., "p3.theseed.org").
-	DefaultHost string
+	// Hosts (--shock-host) are the Shock hosts ("host" or "host:port",
+	// lower-case) the worker may talk to; the first is the default host for
+	// shock://<node id> locations. Empty: no Shock stager.
+	Hosts []string
 
-	// Token is the default authentication token.
-	// Can be empty for anonymous access.
-	Token string
-
-	// Timeout is the HTTP request timeout.
+	// Timeout is the stall timeout of a Shock request or transfer.
 	Timeout time.Duration
 
 	// MaxRetries is the number of retry attempts.
 	MaxRetries int
 
-	// UseHTTP uses HTTP instead of HTTPS (for local development).
+	// UseHTTP uses HTTP instead of HTTPS (--shock-use-http; loopback hosts
+	// only, see validateShockSettings).
 	UseHTTP bool
 }
 
@@ -238,45 +240,4 @@ func LoadCredentialsFile(path string) (map[string]CredentialSet, error) {
 	}
 
 	return creds, nil
-}
-
-// StagerCredentials represents the full credentials file structure.
-// This supports multiple backend types in a single file.
-type StagerCredentials struct {
-	// HTTP credentials by hostname.
-	HTTP map[string]CredentialSet `json:"http,omitempty"`
-
-	// S3 credentials by endpoint/profile.
-	S3 map[string]S3Credentials `json:"s3,omitempty"`
-
-	// Shock credentials by hostname.
-	Shock map[string]ShockCredentials `json:"shock,omitempty"`
-}
-
-// S3Credentials holds S3-specific credentials.
-type S3Credentials struct {
-	Endpoint        string `json:"endpoint,omitempty"`
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key"`
-	UsePathStyle    bool   `json:"use_path_style,omitempty"`
-}
-
-// ShockCredentials holds Shock-specific credentials.
-type ShockCredentials struct {
-	Token string `json:"token,omitempty"` // Can be empty for anonymous.
-}
-
-// LoadStagerCredentialsFile loads the full credentials file.
-func LoadStagerCredentialsFile(path string) (*StagerCredentials, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read credentials file: %w", err)
-	}
-
-	var creds StagerCredentials
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return nil, fmt.Errorf("parse credentials file: %w", err)
-	}
-
-	return &creds, nil
 }

@@ -184,17 +184,20 @@ else
         SERVER_ARGS+=(-anonymous-executors "$GOWE_ANONYMOUS_EXECUTORS")
     fi
 
-    # Shock upload backend
+    # Shock upload backend: only with a token (the Shock client refuses
+    # anonymous uploads, so without one every proxy upload would fail).
     if [ "$SERVER_ONLY" = false ] || [ -n "${SHOCK_HOST:-}" ]; then
-        SERVER_ARGS+=(
-            -upload-backend shock
-            -upload-shock-host "$SHOCK_HOST"
-        )
-        if [ "$SHOCK_USE_HTTP" = true ]; then
-            SERVER_ARGS+=(-upload-shock-http)
-        fi
         if [ -n "$SHOCK_TOKEN" ]; then
-            SERVER_ARGS+=(-upload-shock-token "$SHOCK_TOKEN")
+            SERVER_ARGS+=(
+                -upload-backend shock
+                -upload-shock-host "$SHOCK_HOST"
+                -upload-shock-token "$SHOCK_TOKEN"
+            )
+            if [ "$SHOCK_USE_HTTP" = true ]; then
+                SERVER_ARGS+=(-upload-shock-http)
+            fi
+        else
+            log "NOTICE: SHOCK_TOKEN is not set — the Shock upload backend is not configured (server default upload backend)."
         fi
     fi
 

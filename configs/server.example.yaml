@@ -25,6 +25,10 @@ default_executor: ""
 # Scheduler settings
 scheduler:
   poll_interval: "2s"
+  # Expiration of the Shock nodes workers create for intermediate outputs
+  # under a shock:// output_destination (--shock-intermediate-expiration;
+  # Shock's form, e.g. 30D; empty = never). Final outputs never expire.
+  shock_intermediate_expiration: "30D"
 
 # Authentication
 auth:

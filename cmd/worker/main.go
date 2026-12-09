@@ -42,7 +42,7 @@ func main() {
 	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on every worker")
 	flag.StringVar(&cfg.Runtime, "runtime", "none", "Container runtime(s), comma-separated (docker, apptainer, none)")
 	flag.StringVar(&cfg.WorkDir, "workdir", "", "Local working directory (default: $TMPDIR/gowe-worker)")
-	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket, shock://host)")
+	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket; shock:// is refused: Shock uploads follow a submission's output_destination)")
 	flag.DurationVar(&cfg.Poll, "poll", 5*time.Second, "Poll interval")
 	flag.BoolVar(&cfg.KeepTaskDirs, "keep-task-dirs", false, "Retain task working directories after successful completion (failed tasks are always kept)")
 	flag.DurationVar(&cfg.KeptTaskDirTTL, "kept-task-dir-ttl", 0, "Remove kept task directories (failed, cancelled, debug, --keep-task-dirs, earlier attempts) whose <dir>.kept marker is older than this, checked at start-up and hourly (0 = never; otherwise at least 1h, e.g. 720h)")
@@ -155,13 +155,14 @@ func main() {
 	flag.BoolVar(&workspaceStager, "workspace-stager", false, "Enable workspace (ws://) staging for BV-BRC workspace files")
 	flag.StringVar(&workspaceURL, "workspace-url", "", "BV-BRC Workspace service URL (default: production)")
 
-	// Shock stager flags.
-	var shockHost string
-	var shockToken string
+	// Shock stager flags. There is no worker-wide Shock credential: a task's
+	// Shock requests carry the credential that came with the task.
+	var shockHostArgs []string
+	var shockTokenArgv string
 	var shockUseHTTP bool
-	flag.StringVar(&shockHost, "shock-host", "", "Default Shock server host (e.g., p3.theseed.org)")
-	flag.StringVar(&shockToken, "shock-token", "", "Shock authentication token (or SHOCK_TOKEN env)")
-	flag.BoolVar(&shockUseHTTP, "shock-use-http", false, "Use HTTP instead of HTTPS for Shock (local development)")
+	flag.Var(&rawListFlag{values: &shockHostArgs}, "shock-host", "Shock hosts ('host' or 'host:port', same form as --staging-token-http-hosts) the worker may stage from and upload to with the task's credential (repeatable, also comma-separated; the first is the default for shock://<node id>; default none: no Shock staging)")
+	flag.StringVar(&shockTokenArgv, "shock-token", "", "REFUSED (any use, even empty): a worker holds no Shock credential of its own; Shock staging uses the credential that comes with each task, and "+shockTokenEnv+" is refused too")
+	flag.BoolVar(&shockUseHTTP, "shock-use-http", false, "Use HTTP instead of HTTPS for Shock (only when every --shock-host is a loopback IP address)")
 
 	// Shared filesystem stager flags.
 	var sharedEnabled bool
@@ -189,12 +190,14 @@ func main() {
 	logger := logging.NewLogger(logging.ParseLevel(*logLevel), *logFormat)
 
 	// Resolve the worker key (file or env only; argv is refused).
-	workerKeyOnArgv := false
+	workerKeyOnArgv, shockTokenOnArgv := false, false
 	portRangeSet, advertiseHostSet := false, false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "worker-key":
 			workerKeyOnArgv = true
+		case "shock-token":
+			shockTokenOnArgv = true
 		case "service-port-range":
 			portRangeSet = true
 		case "advertise-host":
@@ -352,6 +355,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s must not be set via --env/--env-file: it would be injected into every tool\n", workerKeyEnv)
 		os.Exit(1)
 	}
+	if err := checkNoShockToken(shockTokenOnArgv, os.Getenv, envMap, secrets); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 	if len(envMap) > 0 {
 		cfg.EnvVars = envMap
 		// Names only: values may still be sensitive.
@@ -432,13 +439,25 @@ func main() {
 	cfg.WorkspaceStager = workspaceStager
 	cfg.WorkspaceURL = workspaceURL
 
-	// Shock configuration.
-	if shockToken == "" {
-		shockToken = os.Getenv("SHOCK_TOKEN")
+	// Shock configuration: the allowed hosts only, never a credential
+	// (worker.New refuses --stage-out shock://, --shock-use-http with a
+	// non-loopback host and --http-credentials entries for a Shock host).
+	shockHosts, err := parseShockHosts(shockHostArgs)
+	if err == nil {
+		err = checkShockInsecure(shockHosts, insecure, shockUseHTTP)
 	}
-	cfg.Stager.Shock.DefaultHost = shockHost
-	cfg.Stager.Shock.Token = shockToken
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	for _, h := range shockLoopbackHTTPHosts(shockHosts, shockUseHTTP) {
+		logger.Warn(shockLoopbackHTTPWarning, "host", h)
+	}
+	cfg.Stager.Shock.Hosts = shockHosts
 	cfg.Stager.Shock.UseHTTP = shockUseHTTP
+	if len(shockHosts) > 0 {
+		logger.Info("shock hosts", "hosts", shockHosts)
+	}
 
 	// Shared filesystem configuration.
 	cfg.Stager.Shared.Enabled = sharedEnabled
