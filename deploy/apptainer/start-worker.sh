@@ -2,7 +2,10 @@
 # start-worker.sh — Start a GoWe worker on a compute node (bare metal).
 #
 # The worker runs directly on the host and uses Apptainer to execute
-# CWL tool containers.  Shock is used for file staging by default.
+# CWL tool containers.  It stages through Shock only when GOWE_SHOCK_HOST
+# (or --shock-host) is set: over https, with the credential that comes with
+# each task (a submission with output_destination shock://<host>); the worker
+# has no Shock token of its own.
 #
 # Usage:
 #   ./start-worker.sh                           Start with defaults / env
@@ -36,9 +39,23 @@ RUNTIME="${GOWE_RUNTIME:-apptainer}"
 POLL="${GOWE_POLL:-5s}"
 STAGE_MODE="${GOWE_STAGE_MODE:-copy}"
 
-SHOCK_HOST="${GOWE_SHOCK_HOST:-localhost:7445}"
-SHOCK_TOKEN="${SHOCK_TOKEN:-}"
-SHOCK_USE_HTTP="${SHOCK_USE_HTTP:-true}"
+STAGE_OUT="${GOWE_STAGE_OUT:-local}"
+
+# No Shock host by default: Shock is used only when the operator sets one.
+# https by default; GOWE_SHOCK_USE_HTTP=true (--shock-use-http) is accepted
+# only for loopback IP addresses (not "localhost"), and any local process
+# (a tool included: Apptainer uses host networking) that binds that port
+# receives users' tokens. SHOCK_USE_HTTP (gowe-stack.env) is the server
+# upload proxy's setting and does not apply to the worker.
+SHOCK_HOST="${GOWE_SHOCK_HOST:-}"
+SHOCK_USE_HTTP="${GOWE_SHOCK_USE_HTTP:-false}"
+
+# SHOCK_TOKEN (gowe-stack.env) is the server upload proxy's token; the worker
+# refuses a Shock token of its own, also from its environment.
+if [ -n "${SHOCK_TOKEN:-}" ]; then
+    echo "NOTE: SHOCK_TOKEN is not passed to the worker (it holds no Shock credential; tasks bring their own)." >&2
+fi
+unset SHOCK_TOKEN
 
 GPU_ENABLED="${GOWE_GPU:-false}"
 GPU_ID="${GOWE_GPU_ID:-}"
@@ -65,14 +82,15 @@ while [[ $# -gt 0 ]]; do
         --poll)         POLL="$2";          shift ;;
         --stage-mode)   STAGE_MODE="$2";    shift ;;
         --shock-host)   SHOCK_HOST="$2";    shift ;;
-        --shock-token)  SHOCK_TOKEN="$2";   shift ;;
+        --shock-use-http) SHOCK_USE_HTTP=true ;;
+        --stage-out)    STAGE_OUT="$2";     shift ;;
         --gpu)          GPU_ENABLED=true    ;;
         --gpu-id)       GPU_ID="$2"; GPU_ENABLED=true; shift ;;
         --worker-key-file) WORKER_KEY_FILE="$2"; shift ;;
         --debug)        DEBUG=true          ;;
         --binary)       WORKER_BINARY="$2"; shift ;;
         -h|--help)
-            head -14 "$0" | tail -13 | sed 's/^# \?//'
+            head -17 "$0" | tail -16 | sed 's/^# \?//'
             exit 0
             ;;
         *)
@@ -109,8 +127,6 @@ mkdir -p "$WORKDIR"
 # ---------------------------------------------------------------------------
 # Build command
 # ---------------------------------------------------------------------------
-STAGE_OUT="shock://${SHOCK_HOST}"
-
 CMD=(
     "$WORKER_BINARY"
     -server     "$SERVER_URL"
@@ -120,16 +136,16 @@ CMD=(
     -workdir    "$WORKDIR"
     -stage-out  "$STAGE_OUT"
     -stage-mode "$STAGE_MODE"
-    -shock-host "$SHOCK_HOST"
     -poll       "$POLL"
 )
 
-if [ "$SHOCK_USE_HTTP" = true ]; then
-    CMD+=(-shock-use-http)
-fi
-
-if [ -n "$SHOCK_TOKEN" ]; then
-    CMD+=(-shock-token "$SHOCK_TOKEN")
+if [ -n "$SHOCK_HOST" ]; then
+    CMD+=(-shock-host "$SHOCK_HOST")
+    if [ "$SHOCK_USE_HTTP" = true ]; then
+        CMD+=(-shock-use-http)
+    fi
+elif [ "$SHOCK_USE_HTTP" = true ]; then
+    echo "NOTE: GOWE_SHOCK_USE_HTTP is ignored without a Shock host (GOWE_SHOCK_HOST)." >&2
 fi
 
 if [ "$GPU_ENABLED" = true ]; then
@@ -158,6 +174,7 @@ echo "  Name:     $WORKER_NAME"
 echo "  Runtime:  $RUNTIME"
 echo "  Workdir:  $WORKDIR"
 echo "  StageOut: $STAGE_OUT"
+echo "  Shock:    ${SHOCK_HOST:-none}"
 if [ "$GPU_ENABLED" = true ]; then
     echo "  GPU:      enabled (id=${GPU_ID:-all})"
 fi

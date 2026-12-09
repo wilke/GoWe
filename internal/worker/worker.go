@@ -58,6 +58,7 @@ type Worker struct {
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
+	shock             *staging.ShockStager     // Shock stager for shock:// URIs, no credential (nil without --shock-host)
 	active            *activeTaskSet           // In-flight tasks → per-task cancel funcs
 	concurrency       int                      // Max tasks run at once (--concurrency; 0 or 1 = one)
 	shareCores        int                      // Registered charge for a task requesting no cores (0 = not sent)
@@ -335,6 +336,10 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		)
 	}
 
+	if err := validateShockSettings(cfg); err != nil {
+		return nil, err
+	}
+
 	// Build TLS config.
 	tlsCfg, err := cfg.Stager.TLS.BuildTLSConfig()
 	if err != nil {
@@ -399,17 +404,20 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		logger.Info("S3 stager enabled", "endpoint", cfg.Stager.S3.Endpoint, "bucket", cfg.Stager.S3.DefaultBucket)
 	}
 
-	// Add Shock stager if configured.
-	if cfg.Stager.Shock.DefaultHost != "" {
-		shockStager := staging.NewShockStager(staging.ShockConfig{
-			DefaultHost: cfg.Stager.Shock.DefaultHost,
-			Token:       cfg.Stager.Shock.Token,
+	// Add the Shock stager if hosts are allowed (--shock-host). It holds no
+	// credential: a task's copy carries the task's (stagerWithOverrides).
+	var shockStager *staging.ShockStager
+	if hosts := cfg.Stager.Shock.Hosts; len(hosts) > 0 {
+		shockStager = staging.NewShockStager(staging.ShockConfig{
+			DefaultHost: hosts[0],
+			Hosts:       hosts,
 			Timeout:     cfg.Stager.Shock.Timeout,
 			MaxRetries:  cfg.Stager.Shock.MaxRetries,
 			UseHTTP:     cfg.Stager.Shock.UseHTTP,
+			TLSConfig:   tlsCfg,
 		})
 		handlers["shock"] = shockStager
-		logger.Info("Shock stager enabled", "host", cfg.Stager.Shock.DefaultHost, "https", !cfg.Stager.Shock.UseHTTP)
+		logger.Info("Shock stager enabled", "hosts", hosts, "https", !cfg.Stager.Shock.UseHTTP)
 	}
 
 	// Add Workspace stager if enabled.
@@ -440,21 +448,9 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		)
 	}
 
-	// Determine fallback stager for stage-out based on StageOutMode.
-	var stageOutStager execution.Stager
-	if strings.HasPrefix(cfg.StageOut, "http://") || strings.HasPrefix(cfg.StageOut, "https://") {
-		stageOutStager = httpStager
-	} else if strings.HasPrefix(cfg.StageOut, "s3://") {
-		stageOutStager = handlers["s3"]
-	} else if strings.HasPrefix(cfg.StageOut, "shock://") {
-		stageOutStager = handlers["shock"]
-	} else if strings.HasPrefix(cfg.StageOut, "ws://") {
-		stageOutStager = handlers["ws"]
-	} else {
-		stageOutStager = fileStager
-	}
-
-	stager := execution.NewCompositeStager(handlers, stageOutStager)
+	// Determine fallback stager for stage-out based on StageOutMode
+	// (shock:// was refused above).
+	stager := execution.NewCompositeStager(handlers, stageOutFallback(cfg.StageOut, handlers, fileStager))
 
 	client := NewClient(cfg.ServerURL, tlsCfg)
 	if cfg.WorkerKey != "" {
@@ -478,6 +474,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		stager:            stager,
 		httpStager:        httpStager,
 		wsStager:          wsStager,
+		shock:             shockStager,
 		parser:            parser.New(logger),
 		workDir:           cfg.WorkDir,
 		stageOut:          cfg.StageOut,
@@ -1139,6 +1136,14 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
+	// A shock:// output destination or input this worker cannot serve fails
+	// the task before anything runs (no Shock stager, a host not on
+	// --shock-host, a legacy task that could only upload without the task's
+	// credential).
+	if err := w.shockRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
 
 	// GPU access for this task: the worker's static config, or devices of its
 	// own (possibly after a wait), or none.
@@ -1613,7 +1618,18 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageOutStart := time.Now()
 	stagedOutputs := make(map[string]any)
 	walker := w.newOutputStager(ctx, task, outStager, taskDir)
+	// Under a shock:// destination every refusal (an output outside the
+	// task's own directories, a name collision) is found before the first
+	// upload, and nothing is uploaded after one; a Directory without a
+	// listing gets one.
+	if walker.shockDest {
+		walker.precheckShock(result.Outputs, "")
+	}
 	for outputID, output := range result.Outputs {
+		if walker.shockDest && walker.err() != nil {
+			stagedOutputs[outputID] = output
+			continue
+		}
 		w.logger.Debug("staging output", "task_id", task.ID, "output_id", outputID)
 		stagedOutputs[outputID] = walker.stage(output, "")
 	}
@@ -1622,9 +1638,11 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	// A cancel during stage-out leaves outputs at their local paths; never
 	// report that as SUCCESS. Same decision as a cancelled execution. A
 	// shutdown that lands after every output staged changes nothing: the
-	// finished task is reported below.
+	// finished task is reported below. The Shock nodes this attempt
+	// uploaded are deleted (best effort) whenever it does not end in SUCCESS.
 	if walker.failed > 0 || w.active.wasCancelled(task.ID) {
 		if handled, cerr := w.handleExecCancellation(ctx, task); handled {
+			w.deleteShockUploads(ctx, task, walker.uploaded)
 			return cerr
 		}
 	}
@@ -1634,6 +1652,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	// The collision is a property of the tool's output layout, so a retry
 	// would fail identically: report it as permanent.
 	if stageErr := walker.err(); stageErr != nil {
+		w.deleteShockUploads(ctx, task, walker.uploaded)
 		return w.reportComplete(ctx, task.ID, TaskResult{
 			State:      model.TaskStateFailed,
 			ExitCode:   &result.ExitCode,
@@ -1643,6 +1662,23 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 			StageInMs:  &stageInMs,
 			StageOutMs: &stageOutMs,
 			Permanent:  true,
+		})
+	}
+
+	// Under a shock:// destination an output that could not be uploaded
+	// fails the task (retryable): its local path is of no use to the next
+	// step or the submitter. Other destinations keep reporting SUCCESS with
+	// the local location.
+	if walker.failed > 0 && hasShockDestination(task) {
+		w.deleteShockUploads(ctx, task, walker.uploaded)
+		return w.reportComplete(ctx, task.ID, TaskResult{
+			State:      model.TaskStateFailed,
+			ExitCode:   &result.ExitCode,
+			Stdout:     result.Stdout,
+			Stderr:     result.Stderr + "\n" + fmt.Sprintf("stage-out: %d output(s) could not be uploaded to the shock:// output_destination; first error: %v", walker.failed, newRedactedError(walker.firstErr, tokenMask)),
+			Outputs:    w.redactOutputsForReport(task.ID, stagedOutputs, stageToken),
+			StageInMs:  &stageInMs,
+			StageOutMs: &stageOutMs,
 		})
 	}
 
@@ -2055,33 +2091,64 @@ func (w *Worker) stagerWithOverrides(overrides *model.StagerOverrides) execution
 	// Create overridden HTTP stager.
 	overriddenHTTP := w.httpStager.WithOverrides(execOverrides)
 
-	// Create new composite stager with overridden HTTP handler.
+	// Start from the base stager's handlers (file, s3, ... as configured),
+	// then replace every handler that may carry the task's credential.
 	fileStager := execution.NewFileStager(w.stageOut)
 	handlers := map[string]execution.Stager{
-		"file":  fileStager,
-		"":      fileStager,
-		"http":  overriddenHTTP,
-		"https": overriddenHTTP,
+		"file": fileStager,
+		"":     fileStager,
+	}
+	if base, ok := w.stager.(*execution.CompositeStager); ok {
+		for scheme, h := range base.Handlers() {
+			handlers[scheme] = h
+		}
+	}
+	handlers["http"] = overriddenHTTP
+	handlers["https"] = overriddenHTTP
+
+	token := ""
+	if overrides.HTTPCredential != nil {
+		token = overrides.HTTPCredential.Token
 	}
 
 	// Override workspace stager with per-task token if available.
+	delete(handlers, "ws")
 	if w.wsStager != nil {
-		if overrides.HTTPCredential != nil && overrides.HTTPCredential.Token != "" {
-			handlers["ws"] = w.wsStager.WithToken(overrides.HTTPCredential.Token)
+		if token != "" {
+			handlers["ws"] = w.wsStager.WithToken(token)
 		} else {
 			handlers["ws"] = w.wsStager
 		}
 	}
 
-	// Determine fallback stager for stage-out.
-	var stageOutStager execution.Stager
-	if strings.HasPrefix(w.stageOut, "http://") || strings.HasPrefix(w.stageOut, "https://") {
-		stageOutStager = overriddenHTTP
-	} else if strings.HasPrefix(w.stageOut, "ws://") && handlers["ws"] != nil {
-		stageOutStager = handlers["ws"]
-	} else {
-		stageOutStager = fileStager
+	// The Shock stager gets the task's token too; it sends it only to the
+	// hosts on --shock-host.
+	delete(handlers, "shock")
+	if w.shock != nil {
+		if token != "" {
+			handlers["shock"] = w.shock.WithToken(token)
+		} else {
+			handlers["shock"] = w.shock
+		}
 	}
 
-	return execution.NewCompositeStager(handlers, stageOutStager)
+	return execution.NewCompositeStager(handlers, stageOutFallback(w.stageOut, handlers, fileStager))
+}
+
+// stageOutFallback returns the stager for stage-out without a destination
+// scheme handler (--stage-out): the http(s), s3 or ws handler when the mode
+// names that scheme (nil when that stager is not configured: stage-out then
+// fails), else fileStager.
+func stageOutFallback(stageOut string, handlers map[string]execution.Stager, fileStager execution.Stager) execution.Stager {
+	switch {
+	case strings.HasPrefix(stageOut, "http://"):
+		return handlers["http"]
+	case strings.HasPrefix(stageOut, "https://"):
+		return handlers["https"]
+	case strings.HasPrefix(stageOut, "s3://"):
+		return handlers["s3"]
+	case strings.HasPrefix(stageOut, "ws://"):
+		return handlers["ws"]
+	}
+	return fileStager
 }

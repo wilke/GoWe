@@ -38,8 +38,9 @@ staging:
   #   local         - Keep files in place (file:// URI)
   #   file:///path  - Copy to shared filesystem path
   #   s3://bucket   - Upload to S3
-  #   shock://host  - Upload to Shock
   #   http://...    - Upload via HTTP
+  # (shock:// is refused: Shock uploads follow a submission's
+  # output_destination, see shock.hosts below)
   stage_out: "local"
 
   # How to stage input files: copy, symlink, reference
@@ -123,13 +124,13 @@ s3:
 # =============================================================================
 
 shock:
-  # Default Shock server host
-  host: ""
+  # Shock hosts the worker may stage through (--shock-host; the first is the
+  # default for shock://<node id>). There is no token: a worker holds no Shock
+  # credential (--shock-token and SHOCK_TOKEN are refused); each task brings
+  # the submitter's, sent only to these hosts.
+  hosts: []
 
-  # Authentication token (can also use SHOCK_TOKEN env var)
-  token: ""
-
-  # Use HTTP instead of HTTPS
+  # Use HTTP instead of HTTPS (only when every host is a loopback IP address)
   use_http: false
 
   timeout: "5m"

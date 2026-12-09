@@ -31,7 +31,8 @@ gowe-server [flags]
 | `--config` | `""` | Path to the server config file (JSON): `admins` and the PostgreSQL `database` block (see [Database](#database)); any other top-level key is a start-up error. The worker group access policy is stored in the database, not here (see [Worker Group Access](#worker-group-access)) |
 | `--scheduler-poll` | `2s` | Scheduler poll interval |
 | `--checkout-hold-after` | `10m` | After a queued task has waited this long for capacity on a worker that runs several tasks, that worker stops taking later tasks that need the same capacity (`0` disables; see [Capacity accounting at checkout](#capacity-accounting-at-checkout)) |
-| `--workspace-staging` | `""` | Workspace staging mode: `server` (pre/post-stage `ws://` on server) or empty (passthrough to workers) |
+| `--workspace-staging` | `""` | Workspace staging mode: `server` (pre/post-stage `ws://` on server) or empty (passthrough to workers). A `shock://` output destination is never post-staged (`output_state` `skipped`): the workers upload it |
+| `--shock-intermediate-expiration` | `30D` | Expiration of the Shock nodes workers create for intermediate outputs under a `shock://` output destination, in Shock's form (`^\d+(M\|H\|D)$`); empty = never. A task's outputs are intermediate only if its step feeds no workflow output, every consumer is a CommandLineTool certain to run on the worker executor whatever workers are online (forced/default executor `worker`, or the step's `gowe:Execution` says `executor: worker`; an auto-promoted DockerRequirement step or a `worker_group` alone does not count) and the submission is not a child; everything else (also any doubt) is final and never expires. The number must be at least 1. Invalid value: start-up error |
 | `--workspace-url` | `""` | BV-BRC Workspace service URL for server-side staging and the web UI workspace browser/uploads, which always run under the logged-in user's own token (default: production) |
 | `--redeliver-source-dirs` | `""` | Comma-separated directories the admin re-delivery endpoint may read staged originals from (typically the shared stage-out directory; symlinks resolved). Empty refuses local re-upload |
 | `--log-level` | `info` | Log level: debug, info, warn, error |
@@ -93,7 +94,7 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-shock-host` | `""` | Shock server host (e.g., `localhost:7445`) |
 | `--upload-shock-http` | `false` | Use HTTP instead of HTTPS |
-| `--upload-shock-token` | `""` | Shock authentication token |
+| `--upload-shock-token` | `""` | Shock authentication token (needed: an upload without a token is refused) |
 
 The upload proxy enables workers to upload output files through the server. Workers POST files to `/api/v1/upload`, and the server forwards them to the configured backend.
 

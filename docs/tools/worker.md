@@ -205,9 +205,64 @@ gowe-worker \
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--shock-host` | `""` | Default Shock server host (e.g., `p3.theseed.org`) |
-| `--shock-token` | `""` | Shock authentication token (env: `SHOCK_TOKEN`) |
-| `--shock-use-http` | `false` | Use HTTP instead of HTTPS (local development) |
+| `--shock-host` | (none) | Shock hosts the worker may stage through: `host` or `host:port`, same form and matching as `--staging-token-http-hosts` (exact, case-insensitive, default port implied); repeatable, also comma-separated; the first is the default host for `shock://<node id>`. Without it the worker has no Shock staging |
+| `--shock-token` | | **Refused** (any use), and so is `SHOCK_TOKEN` in the environment, `--env`/`--env-file` and `--secret`/`--secret-file`: a worker holds no Shock credential of its own |
+| `--shock-use-http` | `false` | Use HTTP instead of HTTPS; start-up error unless every `--shock-host` is a loopback IP address (`127.0.0.0/8`, `[::1]`; not `localhost`), and a WARN at start-up for each such entry (any local process, a tool included, that binds the port receives users' tokens) |
+
+Shock staging uses **only the credential that comes with the task** (the
+submitter's token, attached by the scheduler when the task has a `shock://`
+input or destination), sent as `Authorization: OAuth <token>` and only to
+the hosts on `--shock-host`. There is no anonymous Shock traffic: a task with
+a `shock://` input or destination but no token is FAILED before anything
+runs. Every request is checked before it is sent (also node reads, deletes
+and redirects; a redirect to another scheme, host or port is refused). The
+worker's `--ca-cert` applies; with `--insecure` the token is never sent over
+https (such a request fails), and the worker refuses to start with
+`--insecure` and a `--shock-host` that is not a loopback IP address.
+
+- **Inputs**: a `shock://host/node/<uuid>` (or `shock://<uuid>`) File is
+  downloaded into a fresh directory below the task's `_staging` directory
+  (never the tool's working directory), under its CWL `basename` (else the
+  node id). The download is bounded by the node's reported size (more bytes
+  stop it, fewer fail it) and goes through an exclusive temporary file. A
+  task with a `shock://` input or destination that this worker cannot serve
+  (no `--shock-host`, host not listed) is FAILED before anything runs. For
+  every scheme, a basename that names a path inside a staged Directory (its
+  own and its listing's) must be a plain file name, or the task fails.
+- **Outputs**: uploaded only when the submission's `output_destination` is
+  `shock://<host>` (host on `--shock-host`); `--stage-out shock://` is
+  refused at start-up, and so is an `--http-credentials` entry for a Shock
+  host. Only files whose real path (symbolic links resolved) is inside the
+  task's own directories (task dir, `_tmp`, `_staging`, `_output`) are
+  uploaded. Each file gets a node (attributes `submission_id`, `task_id`,
+  `step_id`, `relpath`, `gowe_role` = `output`/`intermediate`; intermediate
+  outputs expire after the server's `--shock-intermediate-expiration`), then
+  the file is streamed into it; size and sha256 (or md5) are verified, a
+  failed upload deletes the node. A `Directory` output keeps a listing (its
+  files are uploaded, it loses its local path; an empty Directory keeps an
+  empty listing); one without a listing gets a deep listing built by the
+  worker. Every refusal (a file or Directory outside the task's directories,
+  a link out of them, two outputs claiming one destination) is found before
+  the first upload and fails the task (permanent). If an upload fails the
+  task is FAILED (retryable) and the nodes the attempt already uploaded are
+  deleted (best effort). Legacy `_base_command` tasks cannot use a
+  `shock://` destination.
+- Transfers have no total time limit: a request that makes no progress for
+  5 minutes fails; 5xx, 408, 429 (and 503 with `Retry-After`) and network
+  errors are retried, other 4xx are not (a 4xx on a retried upload first
+  checks whether the earlier attempt stored the file: same size and
+  checksum = done).
+- **Known limits**: a step run by the local executor, or an ExpressionTool,
+  does not upload to Shock (its outputs stay local paths; the submission's
+  output state is `skipped`). A workflow's default `shock://` locations are
+  fetched with the runner's token: run only workflows you trust and list only
+  Shock hosts you trust (as with `ws://`). A lost reply to a node creation can
+  leave an empty orphan node. An output is intermediate (it expires) only
+  when every step consuming it is pinned to the worker executor (its
+  `gowe:Execution` hint says `executor: worker`, or the server forces or
+  defaults to the worker executor); a step that is merely auto-promoted
+  (DockerRequirement) or names only a `worker_group` does not count: the
+  outputs it consumes stay final and never expire.
 
 #### Workspace Staging (BV-BRC)
 
@@ -580,9 +635,10 @@ Tasks include the submitting user's token in `RuntimeHints.StagerOverrides.HTTPC
 - Uploading outputs using the user's identity
 - Running external jobs under the user's account
 
-The worker uses this token for `ws://` (BV-BRC Workspace) staging, and for
-`http://`/`https://` staging **only towards the hosts listed in
-`--staging-token-http-hosts`**:
+The worker uses this token for `ws://` (BV-BRC Workspace) staging, for
+`shock://` staging only towards the hosts on `--shock-host` (see
+[Shock Staging](#shock-staging)), and for `http://`/`https://` staging
+**only towards the hosts listed in `--staging-token-http-hosts`**:
 
 - The token is added to a request only when the request's host (`host` or
   `host:port` as written in the URL) is on the list, compared exactly and

@@ -279,6 +279,15 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 	// DB-backed per-worker keys managed via the admin API.
 	s.workerAuth = NewWorkerKeyAuthenticator(s.workerKeyConfig, st, s.logger)
 
+	// UI resume/recompute re-queue a FAILED task through the scheduler's
+	// credential policy (scheduler.Loop.AttachRequeueCredentials). A
+	// scheduler without it is reported once: a requeued task then gets no
+	// credential again.
+	requeueCreds, ok := sched.(ui.RequeueCredentials)
+	if !ok && sched != nil {
+		s.logger.Warn("the scheduler does not re-attach credentials on a UI resume/recompute (no AttachRequeueCredentials): requeued tasks run without the submitter's credential")
+	}
+
 	// Create UI handler. Session cookies are marked Secure when TLS is
 	// terminated in-process, when the operator opts in explicitly, or (behind a
 	// trusted proxy) per-request based on X-Forwarded-Proto.
@@ -295,6 +304,7 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 		GroupPolicy:         s.groupPolicy,
 		GroupAdmin:          s, // the worker group pages use the REST routes' operations (group_admin.go)
 		WorkerTimeout:       defaultWorkerTimeout,
+		Credentials:         requeueCreds,
 	})
 	if s.bvbrcCaller != nil {
 		s.ui.WithBVBRCCaller(s.bvbrcCaller)

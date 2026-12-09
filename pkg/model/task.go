@@ -189,6 +189,13 @@ type RuntimeHints struct {
 	// (e.g., "ws:///user@bvbrc/home/results/"). Propagated from Submission.
 	OutputDestination string `json:"output_destination,omitempty"`
 
+	// OutputExpiration is the expiration (Shock's form, e.g. "30D") of the
+	// Shock nodes the worker creates for this task's outputs under a
+	// shock:// OutputDestination. Set by the scheduler only on tasks whose
+	// outputs are intermediate (no workflow output can point at them); empty
+	// means final outputs, which never expire.
+	OutputExpiration string `json:"output_expiration,omitempty"`
+
 	// Debug marks this task as part of a debug submission: workers keep all
 	// task working data (no cleanup) so it can be inspected afterwards.
 	// Propagated from the submission's "debug" label.

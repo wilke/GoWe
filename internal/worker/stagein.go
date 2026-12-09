@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/me/gowe/internal/execution"
 	"github.com/me/gowe/internal/fileliteral"
@@ -36,9 +38,25 @@ func stageRemoteInputs(ctx context.Context, stager execution.Stager, inputs map[
 	}
 
 	for inputID, v := range inputs {
-		if err := stageInputValue(ctx, stager, inputID, v, workDir, stagingDir, logger); err != nil {
+		if err := stageInputValue(ctx, stager, inputID, v, workDir, stagingDir, stagingDir, logger); err != nil {
 			return fmt.Errorf("input %s: %w", inputID, err)
 		}
+	}
+	return nil
+}
+
+// checkPlainFileName checks a basename used to build a local path: a plain
+// file name (not empty, not "." or "..", no path separator, no NUL byte).
+func checkPlainFileName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("empty basename")
+	case name == "." || name == "..":
+		return fmt.Errorf("basename %q is not a file name", name)
+	case strings.ContainsRune(name, 0):
+		return errors.New("basename contains a NUL byte")
+	case strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) || name != filepath.Base(name):
+		return fmt.Errorf("basename %q is not a plain file name (path separator)", name)
 	}
 	return nil
 }
@@ -92,22 +110,23 @@ func materializeLiterals(inputID string, v any, baseDir string) error {
 }
 
 // stageInputValue recursively stages a single input value.
-// stagingDir is used for top-level directory reconstruction (outside workDir).
-func stageInputValue(ctx context.Context, stager execution.Stager, inputID string, v any, workDir, stagingDir string, logger *slog.Logger) error {
+// stagingDir is used for top-level directory reconstruction (outside workDir);
+// taskStaging is always the task's staging dir (shock:// Files go below it).
+func stageInputValue(ctx context.Context, stager execution.Stager, inputID string, v any, workDir, stagingDir, taskStaging string, logger *slog.Logger) error {
 	switch val := v.(type) {
 	case map[string]any:
 		class, _ := val["class"].(string)
 		if class == "File" || class == "Directory" {
-			return stageFileOrDirectory(ctx, stager, inputID, val, workDir, stagingDir, logger)
+			return stageFileOrDirectory(ctx, stager, inputID, val, workDir, stagingDir, taskStaging, logger)
 		}
 		for k, nested := range val {
-			if err := stageInputValue(ctx, stager, inputID+"."+k, nested, workDir, stagingDir, logger); err != nil {
+			if err := stageInputValue(ctx, stager, inputID+"."+k, nested, workDir, stagingDir, taskStaging, logger); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for i, item := range val {
-			if err := stageInputValue(ctx, stager, fmt.Sprintf("%s[%d]", inputID, i), item, workDir, stagingDir, logger); err != nil {
+			if err := stageInputValue(ctx, stager, fmt.Sprintf("%s[%d]", inputID, i), item, workDir, stagingDir, taskStaging, logger); err != nil {
 				return err
 			}
 		}
@@ -118,7 +137,9 @@ func stageInputValue(ctx context.Context, stager execution.Stager, inputID strin
 // stageFileOrDirectory stages a File or Directory object.
 // stagingDir, when non-empty, is used for top-level directory reconstruction
 // (kept outside workDir to avoid polluting the tool's working directory).
-func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID string, obj map[string]any, workDir, stagingDir string, logger *slog.Logger) error {
+// taskStaging is the task's staging dir, set at every level: a shock:// File
+// is downloaded into a fresh directory below it.
+func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID string, obj map[string]any, workDir, stagingDir, taskStaging string, logger *slog.Logger) error {
 	// File literals were materialized by stageRemoteInputs (materializeLiterals).
 	location := ""
 	if loc, ok := obj["location"].(string); ok {
@@ -133,8 +154,10 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	// reconstruct the directory from listing entries.
 	// reconstructDirectoryFromListing handles everything (file literals, remote staging,
 	// local file copying), so we skip individual listing entry processing.
+	// A Directory with an empty listing and no location (an empty directory
+	// uploaded to Shock) becomes an empty local directory.
 	if class == "Directory" {
-		if listing, ok := obj["listing"].([]any); ok && len(listing) > 0 {
+		if listing, ok := obj["listing"].([]any); ok && (len(listing) > 0 || location == "") {
 			basename, _ := obj["basename"].(string)
 			if basename == "" {
 				basename = inputID
@@ -150,6 +173,9 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 			}
 
 			if needsReconstruct {
+				if err := checkPlainFileName(basename); err != nil {
+					return fmt.Errorf("directory %s: %w", inputID, err)
+				}
 				// Use stagingDir (outside workDir) when available to avoid polluting
 				// the tool's working directory. Fall back to workDir for secondaryFile
 				// directories that need adjacency to primary files.
@@ -171,7 +197,7 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	if listing, ok := obj["listing"].([]any); ok {
 		for i, item := range listing {
 			if itemMap, ok := item.(map[string]any); ok {
-				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.listing[%d]", inputID, i), itemMap, workDir, "", logger); err != nil {
+				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.listing[%d]", inputID, i), itemMap, workDir, "", taskStaging, logger); err != nil {
 					return err
 				}
 			}
@@ -210,6 +236,15 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	if !localFileExists && scheme != cwl.SchemeFile && scheme != "" {
 		basename := filepath.Base(path)
 		destPath := filepath.Join(workDir, basename)
+		// A shock:// File goes to a fresh directory below the task's staging
+		// dir (never the tool's working directory), under its CWL basename
+		// (else its node id).
+		if staging.IsShockLocation(location) {
+			var err error
+			if destPath, err = shockStageInPath(obj, location, taskStaging); err != nil {
+				return fmt.Errorf("stage-in %s: %w", inputID, err)
+			}
+		}
 
 		logger.Debug("staging remote file", "location", location, "dest", destPath)
 
@@ -232,7 +267,7 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 		}
 		for i, sf := range secFiles {
 			if sfMap, ok := sf.(map[string]any); ok {
-				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.secondaryFiles[%d]", inputID, i), sfMap, primaryDir, "", logger); err != nil {
+				if err := stageFileOrDirectory(ctx, stager, fmt.Sprintf("%s.secondaryFiles[%d]", inputID, i), sfMap, primaryDir, "", taskStaging, logger); err != nil {
 					return err
 				}
 			}
@@ -245,6 +280,40 @@ func stageFileOrDirectory(ctx context.Context, stager execution.Stager, inputID 
 	}
 
 	return nil
+}
+
+// shockStageInPath returns where a shock:// File is staged in: a fresh
+// directory below taskStaging (the task's staging dir, never the tool's
+// working directory), under its CWL basename when that is a plain file name,
+// else its node id (the last segment of its location).
+func shockStageInPath(obj map[string]any, location, taskStaging string) (string, error) {
+	name := shockLocationNodeID(location)
+	if b, _ := obj["basename"].(string); checkPlainFileName(b) == nil {
+		name = b
+	}
+	if err := checkPlainFileName(name); err != nil {
+		return "", fmt.Errorf("no usable file name: %w", err)
+	}
+	if taskStaging == "" {
+		return "", errors.New("no staging directory for a shock:// input")
+	}
+	if err := os.MkdirAll(taskStaging, 0o755); err != nil {
+		return "", fmt.Errorf("create staging dir: %w", err)
+	}
+	dir, err := os.MkdirTemp(taskStaging, "shock")
+	if err != nil {
+		return "", fmt.Errorf("create stage-in dir: %w", err)
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// shockLocationNodeID returns the last path segment of a shock:// location
+// (its node id), without a query or fragment.
+func shockLocationNodeID(location string) string {
+	if i := strings.IndexAny(location, "?#"); i >= 0 {
+		location = location[:i]
+	}
+	return location[strings.LastIndexByte(location, '/')+1:]
 }
 
 // colocateSecondaryFiles makes a File's secondaryFiles sit beside it, as CWL
@@ -324,6 +393,8 @@ func cwlBasename(obj map[string]any, path string) string {
 
 // reconstructDirectoryFromListing creates a directory at dirPath and populates it
 // from the listing entries. Nested subdirectories are staged directly under dirPath.
+// Every entry's basename must be a plain file name (checkPlainFileName): it
+// names a path below dirPath.
 func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stager, inputID string, obj map[string]any, dirPath string, logger *slog.Logger) error {
 	listing, _ := obj["listing"].([]any)
 	if err := os.MkdirAll(dirPath, 0o755); err != nil {
@@ -344,6 +415,9 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 			// Reconstruct subdirectory directly under dirPath (no _inputs).
 			subListing, hasListing := itemMap["listing"].([]any)
 			if hasListing && len(subListing) > 0 {
+				if err := checkPlainFileName(itemBasename); err != nil {
+					return fmt.Errorf("%s: %w", childID, err)
+				}
 				subDirPath := filepath.Join(dirPath, itemBasename)
 				if err := reconstructDirectoryFromListing(ctx, stager, childID, itemMap, subDirPath, logger); err != nil {
 					return err
@@ -361,7 +435,14 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 				_, localPath := cwl.ParseLocationScheme(loc)
 				if _, err := os.Stat(localPath); err == nil {
 					// Symlink the accessible directory into place.
-					destInDir := filepath.Join(dirPath, itemBasename)
+					name := itemBasename
+					if name == "" {
+						name = filepath.Base(localPath)
+					}
+					if err := checkPlainFileName(name); err != nil {
+						return fmt.Errorf("%s: %w", childID, err)
+					}
+					destInDir := filepath.Join(dirPath, name)
 					if destInDir != localPath {
 						if err := os.Symlink(localPath, destInDir); err != nil {
 							return fmt.Errorf("symlink %s -> %s: %w", localPath, destInDir, err)
@@ -373,6 +454,9 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 				}
 			}
 			// Empty directory with no accessible location — just create it.
+			if err := checkPlainFileName(itemBasename); err != nil {
+				return fmt.Errorf("%s: %w", childID, err)
+			}
 			subDirPath := filepath.Join(dirPath, itemBasename)
 			if err := os.MkdirAll(subDirPath, 0o755); err != nil {
 				return fmt.Errorf("create subdirectory %s: %w", subDirPath, err)
@@ -399,6 +483,9 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 
 		// Stage remote files first.
 		if scheme != cwl.SchemeFile && scheme != "" {
+			if err := checkPlainFileName(itemBasename); err != nil {
+				return fmt.Errorf("%s: %w", childID, err)
+			}
 			destPath := filepath.Join(dirPath, itemBasename)
 			logger.Debug("staging remote file in dir", "location", itemLoc, "dest", destPath)
 			opts := staging.StageOptions{}
@@ -415,6 +502,9 @@ func reconstructDirectoryFromListing(ctx context.Context, stager execution.Stage
 			if _, err := os.Stat(srcPath); err == nil {
 				if itemBasename == "" {
 					itemBasename = filepath.Base(srcPath)
+				}
+				if err := checkPlainFileName(itemBasename); err != nil {
+					return fmt.Errorf("%s: %w", childID, err)
 				}
 				destInDir := filepath.Join(dirPath, itemBasename)
 				if destInDir != srcPath {

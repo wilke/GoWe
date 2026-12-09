@@ -20,6 +20,7 @@ import (
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // maxSubmissionBodyBytes caps the POST /submissions request body (#273): the
@@ -64,13 +65,10 @@ func validateWorkspacePaths(inputs map[string]any, outputDestination string) *mo
 			}
 		}
 	}
-	if strings.HasPrefix(outputDestination, "ws://") {
-		path := strings.TrimPrefix(outputDestination, "ws://")
-		if r, bad := findNonASCIIRune(path); bad {
-			base := filepath.Base(strings.TrimRight(path, "/"))
-			msg := fmt.Sprintf("output_destination: workspace path contains a character (U+%04X) the BV-BRC Workspace API cannot escape: %s", r, base)
-			return model.NewValidationError(msg, model.FieldError{Field: "output_destination", Message: msg})
-		}
+	// The output destination: ws:// as above, shock:// for form (the same
+	// check as the web UI's).
+	if err := staging.ValidateOutputDestination(outputDestination); err != nil {
+		return model.NewValidationError(err.Error(), model.FieldError{Field: "output_destination", Message: err.Error()})
 	}
 	return nil
 }
@@ -243,6 +241,18 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
+	}
+
+	// A shock:// output destination is written with the submitter's own
+	// provider token: never anonymously, never by a service identity.
+	if err := staging.CheckShockDestinationCaller(req.OutputDestination, userCtx.Token != "", isServiceCaller(userCtx)); err != nil {
+		s.logger.Warn("submission refused: shock:// output_destination without a provider token",
+			"user", userCtx.User.Username, "workflow_id", wf.ID)
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code:    model.ErrForbidden,
+			Message: err.Error(),
+		})
+		return
 	}
 
 	// Worker-group access fast-fail (#261): the groups known now (the

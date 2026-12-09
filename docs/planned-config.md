@@ -71,9 +71,10 @@ The planned precedence order (not yet implemented):
   - `DOCKER_HOST_PATH_MAP` (worker)
   - `INPUT_PATH_MAP` (worker)
   - `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (server and worker)
-  - `SHOCK_TOKEN` (worker)
   - `GOWE_ADMINS` (server)
   - `BVBRC_TOKEN` (server, via token resolution chain)
+- The worker refuses `SHOCK_TOKEN` (and `--shock-token`): it holds no Shock
+  credential; Shock staging uses the credential that comes with each task.
 
 ## Environment Variable Interpolation in YAML
 

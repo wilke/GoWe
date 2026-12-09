@@ -87,6 +87,15 @@ func (s *CompositeStager) Supports(scheme string) bool {
 	return false
 }
 
+// Handlers returns a copy of the scheme handlers.
+func (s *CompositeStager) Handlers() map[string]Stager {
+	out := make(map[string]Stager, len(s.handlers))
+	for scheme, h := range s.handlers {
+		out[scheme] = h
+	}
+	return out
+}
+
 // RegisterHandler adds a handler for a specific scheme.
 func (s *CompositeStager) RegisterHandler(scheme string, handler Stager) {
 	if s.handlers == nil {

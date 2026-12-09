@@ -114,7 +114,16 @@ request (Bearer token)
 
 There is no longer a "passthrough mode puts the token in every task" clause. A step cannot request the token; unblessed requests are refused (`400 TOOL_NOT_BLESSED` at submit, task failed pre-dispatch otherwise). `--token-blessing=dev` grants unblessed requests too (loud; development only).
 
-Who uploads what: the worker uploads its own outputs to the output destination whenever it holds the credential; in server-staging mode the server pre-stages `ws://` inputs and its post-stage uploads only leftover `file://` outputs plus `_gowe_outputs.json`.
+Who uploads what: the worker uploads its own outputs to the output destination whenever it holds the credential; in server-staging mode the server pre-stages `ws://` inputs and its post-stage uploads only leftover `file://` outputs plus `_gowe_outputs.json` (never for a `shock://` destination: `output_state` `skipped`).
+
+Token lifetime: `attachCredentials` also fails a task that gets the token when the token has expired, and a worker task with a `shock://` input or destination when the token expires within 1 hour (dispatch, scatter, retry, and the web UI's resume/recompute, which now re-queue a task through the same policy, `Loop.AttachRequeueCredentials`).
+
+**Shock (`shock://`).** A worker holds **no Shock credential of its own** (`--shock-token`, `SHOCK_TOKEN`, also in `--env`/`--secret`, and `--http-credentials` entries for a Shock host are refused). A task's Shock requests carry only the token that came with the task (rule 3 above), as `Authorization: OAuth <token>`, and only to the hosts on the worker's `--shock-host`: the check sits in the Shock client's transport, before anything is sent (downloads, node creation, uploads, deletes, ACLs and redirects; a redirect to another scheme, host or port is refused). Uploads happen only for a submission whose `output_destination` is `shock://<host>` (`--stage-out shock://` is refused); child submissions inherit such a destination (never a `ws://` one).
+
+- **No anonymous Shock traffic.** A `shock://` output destination is refused at submission (REST `403`, web UI error) for a caller without a provider token: anonymous callers and service identities (service identities are not supported yet). A worker refuses, before running it, a task with a `shock://` input or destination that carries no token, and the Shock client refuses an upload without one. Only a location whose scheme is written `ws://`/`shock://` in lower case gets the token (rule 3).
+- **TLS.** With `--insecure` the Shock client never sends the token over https (the request fails); the worker refuses to start with `--insecure` and a `--shock-host` that is not a loopback IP address. Plain http (`--shock-use-http`) is allowed for loopback IP addresses only, with a start-up WARN per entry: any local process, a tool included (Apptainer uses host networking), that binds the port receives users' tokens.
+- **What a worker uploads.** Under a `shock://` destination only files whose real path (symbolic links resolved) is inside the task's own directories (task dir, `_tmp`, `_staging`, `_output`) are uploaded; anything else fails the task before any upload.
+- **Known limits.** A workflow's default `shock://` locations (and any `shock://` input) are fetched with the runner's token: run only workflows you trust, and list only Shock hosts you trust with `--shock-host` (as with `ws://`). A step run by the local executor or an ExpressionTool does not upload to Shock (its outputs stay local paths; the submission's output state is `skipped`). A lost reply to a node creation can leave an empty orphan node. Intermediate outputs (with an expiration) need consumers pinned to the worker executor (see `docs/tools/worker.md`).
 
 ## 5. How the token reaches the BV-BRC API
 
@@ -125,6 +134,7 @@ All BV-BRC-side calls authenticate with the **submitter's own token** — GoWe h
 | `AppService.start_app` / `query_tasks` / kill | `internal/executor/bvbrc.go` (reads `taskToken()` from the task's runtime hints) | token in the JSON-RPC `Authorization` header |
 | Workspace create/ls/get/upload/download (server-side pre/post-staging) | `internal/scheduler/workspace.go` → stager `.WithToken(sub.UserToken)` | `Authorization: OAuth <token>` |
 | Shock uploads/downloads | `pkg/bvbrc/workspace.go` | `Authorization: OAuth <token>` |
+| Worker `shock://` staging (task's token, `--shock-host` hosts only) | `pkg/staging/shock.go` via `stagerWithOverrides` | `Authorization: OAuth <token>` |
 
 Workspace paths are derived from the **verified** `un=` claim, used verbatim (`/<un>/home/...` — never suffixed with a domain).
 
