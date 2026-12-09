@@ -81,6 +81,12 @@ type HTTPStagerConfig struct {
 	// Supports placeholders: {taskID}, {filename}, {basename}, {relpath}
 	// Example: "https://upload.example.com/files/{taskID}/{filename}"
 	UploadPath string
+
+	// StagingTokenHosts (--staging-token-http-hosts) lists the hosts, as
+	// "host" or "host:port", that may receive the submitter's per-task token
+	// over https (not with InsecureSkipVerify) or http to a loopback IP
+	// address. Empty: the token is never sent over http(s).
+	StagingTokenHosts []string
 }
 
 // S3StagerConfig contains S3/S3-compatible stager settings.

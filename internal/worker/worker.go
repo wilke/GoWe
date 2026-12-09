@@ -349,6 +349,9 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		DefaultHeaders: cfg.Stager.HTTP.DefaultHeaders,
 		UploadMethod:   cfg.Stager.HTTP.UploadMethod,
 		UploadPath:     cfg.Stager.HTTP.UploadPath,
+
+		StagingTokenHosts: cfg.Stager.HTTP.StagingTokenHosts,
+		Logger:            logger,
 	}
 
 	// Convert credentials.

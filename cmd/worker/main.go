@@ -2,18 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/me/gowe/internal/hostres"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/me/gowe/internal/logging"
 	"github.com/me/gowe/internal/worker"
@@ -126,6 +130,8 @@ func main() {
 	flag.StringVar(&httpCredentials, "http-credentials", "", "Path to credentials JSON file")
 	flag.StringVar(&httpUploadURL, "http-upload-url", "", "URL template for StageOut uploads (e.g., https://data.example.com/outputs/{taskID}/{filename}; {relpath} expands to the output path below the task root)")
 	flag.StringVar(&httpUploadMethod, "http-upload-method", "PUT", "HTTP method for uploads (PUT or POST)")
+	var stagingTokenHostArgs []string
+	flag.Var(&rawListFlag{values: &stagingTokenHostArgs}, "staging-token-http-hosts", "Hosts ('host' or 'host:port', ASCII names only, exact and case-insensitive match against the URL's host, the scheme's default port implied when absent, no wildcards) that may receive the submitter's staging token over https (never with --insecure), or http to a loopback IP address (127.0.0.0/8, [::1]; not 'localhost') (repeatable, also comma-separated; default none: the token is never sent over http(s))")
 
 	// S3 stager flags.
 	var s3Endpoint string
@@ -380,6 +386,21 @@ func main() {
 	cfg.Stager.HTTP.RetryDelay = httpRetryDelay
 	cfg.Stager.HTTP.UploadMethod = httpUploadMethod
 	cfg.Stager.HTTP.UploadPath = httpUploadURL
+	stagingTokenHosts, err := parseStagingTokenHTTPHosts(stagingTokenHostArgs)
+	if err == nil {
+		err = checkStagingTokenInsecure(stagingTokenHosts, insecure)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	for _, h := range stagingTokenHosts {
+		if stagingTokenHostIsLoopback(h) {
+			logger.Warn("--staging-token-http-hosts lists a loopback address: plain http to a loopback port has no server authentication, any local process that binds the port receives the staging token", "host", h)
+		}
+	}
+	cfg.Stager.HTTP.StagingTokenHosts = stagingTokenHosts
+	logger.Info("staging token http hosts", "hosts", stagingTokenHosts)
 
 	// Load credentials from file if specified.
 	if httpCredentials != "" {
@@ -536,6 +557,153 @@ func validateInstalledRuntimes(declared string, logger *slog.Logger) string {
 		return "none"
 	}
 	return strings.Join(valid, ",")
+}
+
+// rawListFlag is a repeatable flag whose values are also split on commas,
+// like hostres.StringSliceFlag, but keeps every entry as given (no trimming,
+// empty entries kept) so that parseStagingTokenHTTPHosts can refuse them.
+type rawListFlag struct {
+	values *[]string
+}
+
+func (f *rawListFlag) String() string {
+	if f == nil || f.values == nil {
+		return ""
+	}
+	return strings.Join(*f.values, ",")
+}
+
+func (f *rawListFlag) Set(val string) error {
+	*f.values = append(*f.values, strings.Split(val, ",")...)
+	return nil
+}
+
+// parseStagingTokenHTTPHosts checks the --staging-token-http-hosts entries
+// and returns them lower-cased (they are ASCII once checked). Each entry is
+// "host" or "host:port" (an IPv6 address in brackets), as it appears in a
+// URL's host; see checkStagingTokenHTTPHost.
+func parseStagingTokenHTTPHosts(entries []string) ([]string, error) {
+	hosts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if err := checkStagingTokenHTTPHost(e); err != nil {
+			return nil, fmt.Errorf("--staging-token-http-hosts: %w", err)
+		}
+		hosts = append(hosts, strings.ToLower(e))
+	}
+	return hosts, nil
+}
+
+// checkStagingTokenHTTPHost checks one --staging-token-http-hosts entry: a
+// host name or IPv4 address of ASCII letters, digits, '.' and '-' (no empty
+// label, not starting or ending with '.' or '-'), or an IPv6 address in
+// brackets, either optionally followed by ":port" (1-65535, no leading
+// zeros). Anything else, non-ASCII names included (give their xn-- form), is
+// refused.
+func checkStagingTokenHTTPHost(e string) error {
+	switch {
+	case e == "":
+		return errors.New("empty entry")
+	case strings.IndexFunc(e, unicode.IsSpace) >= 0:
+		return fmt.Errorf("%q: must not contain whitespace", e)
+	case strings.Contains(e, "://"):
+		return fmt.Errorf("%q: give host or host:port, without a scheme", e)
+	case strings.ContainsAny(e, "/@"):
+		return fmt.Errorf("%q: must not contain '/' or '@' (give host or host:port)", e)
+	case strings.Contains(e, "*"):
+		return fmt.Errorf("%q: wildcards are not supported (exact host or host:port only)", e)
+	}
+	var port string
+	hasPort := false
+	if strings.HasPrefix(e, "[") {
+		end := strings.IndexByte(e, ']')
+		if end < 0 {
+			return fmt.Errorf("%q: missing ']' after the IPv6 address", e)
+		}
+		addr := e[1:end]
+		if !strings.Contains(addr, ":") || net.ParseIP(addr) == nil {
+			return fmt.Errorf("%q: not an IPv6 address in brackets", e)
+		}
+		if rest := e[end+1:]; rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return fmt.Errorf("%q: not [IPv6] or [IPv6]:port", e)
+			}
+			port, hasPort = rest[1:], true
+		}
+	} else {
+		host := e
+		if i := strings.LastIndexByte(e, ':'); i >= 0 {
+			host, port, hasPort = e[:i], e[i+1:], true
+			if strings.Contains(host, ":") {
+				return fmt.Errorf("%q: not host or host:port (an IPv6 address goes in brackets)", e)
+			}
+		}
+		if err := checkStagingTokenHostName(host); err != nil {
+			return fmt.Errorf("%q: %v", e, err)
+		}
+	}
+	if hasPort {
+		if port == "" || len(port) > 5 || port[0] == '0' || strings.Trim(port, "0123456789") != "" {
+			return fmt.Errorf("%q: port must be a number in 1-65535 without leading zeros", e)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("%q: port must be a number in 1-65535 without leading zeros", e)
+		}
+	}
+	return nil
+}
+
+// checkStagingTokenHostName checks the host part (not bracketed) of a
+// --staging-token-http-hosts entry.
+func checkStagingTokenHostName(h string) error {
+	if h == "" {
+		return errors.New("missing host")
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '-') {
+			return errors.New("the host must be ASCII letters, digits, '.' and '-' only (a non-ASCII name in its xn-- form) or an IPv6 address in brackets")
+		}
+	}
+	switch {
+	case strings.HasPrefix(h, ".") || strings.HasSuffix(h, "."):
+		return errors.New("the host must not start or end with '.'")
+	case strings.HasPrefix(h, "-") || strings.HasSuffix(h, "-"):
+		return errors.New("the host must not start or end with '-'")
+	case strings.Contains(h, ".."):
+		return errors.New("the host must not have an empty label ('..')")
+	}
+	return nil
+}
+
+// stagingTokenHostIsLoopback reports whether a checked
+// --staging-token-http-hosts entry is a loopback IP address literal
+// (127.0.0.0/8, ::1, IPv4-mapped 127.0.0.0/8), with or without a port. A
+// name, even "localhost", is not.
+func stagingTokenHostIsLoopback(e string) bool {
+	var host string
+	if h, _, err := net.SplitHostPort(e); err == nil {
+		host = h
+	} else {
+		host = strings.TrimSuffix(strings.TrimPrefix(e, "["), "]")
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkStagingTokenInsecure refuses --insecure with a
+// --staging-token-http-hosts entry that is not a loopback IP address: with
+// TLS verification off, the stager never sends the token over https, so
+// such an entry would only ever be a silent no-op.
+func checkStagingTokenInsecure(hosts []string, insecure bool) error {
+	if !insecure {
+		return nil
+	}
+	for _, h := range hosts {
+		if !stagingTokenHostIsLoopback(h) {
+			return fmt.Errorf("--insecure cannot be combined with --staging-token-http-hosts entry %q: with TLS verification off the staging token is never sent over https; drop --insecure, or list loopback IP addresses only", h)
+		}
+	}
+	return nil
 }
 
 // parseStageMode parses a stage mode string.
