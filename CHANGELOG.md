@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.38.0](https://github.com/wilke/GoWe/compare/v0.37.0...v0.38.0) (2026-12-11)
+
+
+### Features
+
+* gpu_memory hint and fraction input for services ([#411](https://github.com/wilke/GoWe/issues/411)) ([6e10058](https://github.com/wilke/GoWe/commit/6e100581fa77454502dfc1a14d55303271e993e9))
+* **server:** place services on shared GPUs by declared memory ([#413](https://github.com/wilke/GoWe/issues/413)) ([1250114](https://github.com/wilke/GoWe/commit/1250114d89eaef4203a20c91e5a4a8ad92d84745))
+* **worker:** --gpu-share, services share a GPU by declared memory ([#414](https://github.com/wilke/GoWe/issues/414)) ([7d4d2ea](https://github.com/wilke/GoWe/commit/7d4d2ea0e9332b420eb8d7a42c71e937eafd48c0))
+
 ## [0.37.0](https://github.com/wilke/GoWe/compare/v0.36.0...v0.37.0) (2026-12-11)
 
 
