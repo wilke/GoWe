@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.37.0](https://github.com/wilke/GoWe/compare/v0.36.0...v0.37.0) (2026-12-11)
+
+
+### Features
+
+* services list (REST, UI tab, CLI) ([#409](https://github.com/wilke/GoWe/issues/409)) ([9238b62](https://github.com/wilke/GoWe/commit/9238b62976a06206b0ba6f504537e150dc108d59))
+
 ## [0.36.0](https://github.com/wilke/GoWe/compare/v0.35.0...v0.36.0) (2026-12-09)
 
 
