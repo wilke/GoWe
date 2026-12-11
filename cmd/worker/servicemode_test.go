@@ -47,6 +47,9 @@ func TestCheckServiceModeFlags(t *testing.T) {
 		{"advertise host without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{advertiseHostSet: true} }, "require --service-mode", 0, 0},
 		{"keep services without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{keepServices: true} }, "--keep-services requires --service-mode", 0, 0},
 		{"keep services with service mode", func(f *serviceModeFlags) { f.keepServices = true }, "", 20000, 20999},
+		{"gpu share without service mode", func(f *serviceModeFlags) { *f = serviceModeFlags{gpuShare: true, gpu: true} }, "--gpu-share requires --service-mode", 0, 0},
+		{"gpu share without gpu", func(f *serviceModeFlags) { f.gpuShare = true }, "--gpu-share requires --gpu", 0, 0},
+		{"gpu share with service mode and gpu", func(f *serviceModeFlags) { f.gpuShare, f.gpu = true, true }, "", 20000, 20999},
 		{"batch mode untouched", func(f *serviceModeFlags) {
 			*f = serviceModeFlags{portRange: "20000-20999", declaredRuntime: "none", installedRuntime: "none", inheritHostEnv: true, noContainall: true}
 		}, "", 0, 0},
@@ -71,5 +74,23 @@ func TestCheckServiceModeFlags(t *testing.T) {
 				t.Errorf("range = %d-%d, want %d-%d", lo, hi, tt.lo, tt.hi)
 			}
 		})
+	}
+}
+
+func TestGPUShare_RequiresServiceMode(t *testing.T) {
+	for _, gpu := range []bool{false, true} {
+		if _, _, err := checkServiceModeFlags(serviceModeFlags{gpuShare: true, gpu: gpu}); err == nil || err.Error() != "--gpu-share requires --service-mode" {
+			t.Errorf("gpu %v: err = %v, want the service-mode refusal", gpu, err)
+		}
+	}
+}
+
+func TestGPUShare_RequiresGPU(t *testing.T) {
+	f := serviceModeFlags{
+		serviceMode: true, gpuShare: true, portRange: "20000-20999", declaredRuntime: "apptainer",
+		installedRuntime: "apptainer", apptainerOnPath: true, goos: "linux", workerKeyFile: "/k", concurrency: 2,
+	}
+	if _, _, err := checkServiceModeFlags(f); err == nil || err.Error() != "--gpu-share requires --gpu" {
+		t.Errorf("err = %v, want the --gpu refusal", err)
 	}
 }

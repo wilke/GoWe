@@ -76,6 +76,9 @@ type Worker struct {
 	svcStateDir       string                   // <workdir>/.gowe-services: service state files (servicestate.go); "" until Run in service mode
 	svcIdent          serviceIdentity          // Host, boot and process written into service state files
 	keepServices      bool                     // --keep-services: services survive a restart (serviceadopt.go); service mode only
+	gpuShareFlag      bool                     // --gpu-share given (service mode with --gpu only)
+	gpuShare          atomic.Bool              // --gpu-share given and confirmed by the server's gpu_share echo: tasks with gpu_memory are accepted
+	gpuMemory         gpuMemoryReader          // reads per-GPU memory for the start check of a shared service (gpu_memcheck.go)
 	workerIDUnsaved   atomic.Bool              // --keep-services: worker.json could not be written, so no service is kept (keepsServices)
 	superseded        atomic.Bool              // a newer process of this worker took up its row (409 WorkerRowTakenOver)
 	stopRun           context.CancelFunc       // cancels Run's context (set by Run; shutdown of a superseded process)
@@ -202,6 +205,12 @@ type Config struct {
 	// them up again at the next start on the same work directory
 	// (--keep-services; serviceadopt.go). Only with ServiceMode.
 	KeepServices bool
+
+	// GPUShare lets services that declare gowe:Execution.gpu_memory share a
+	// GPU (--gpu-share): the worker asks for it at registration and, when
+	// the server confirms it, follows the server's device and share
+	// assignment. Only with ServiceMode and GPU.Enabled.
+	GPUShare bool
 }
 
 // GPUWorkerConfig holds GPU settings for the worker.
@@ -322,8 +331,11 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.GPUShare && slots == 1 {
+		logger.Warn("--gpu-share with --concurrency 1: one service at a time: nothing is shared")
+	}
 	if ledger != nil {
-		logger.Info("per-task GPU assignment", "devices", strings.Join(ledger.devices, ","))
+		logger.Info("per-task GPU assignment", "devices", strings.Join(ledger.ids(), ","))
 	}
 	var services *serviceRegistry
 	if cfg.ServiceMode {
@@ -507,6 +519,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		advertiseHost:     svc.advertiseHost,
 		services:          services,
 		keepServices:      cfg.ServiceMode && cfg.KeepServices,
+		gpuShareFlag:      cfg.ServiceMode && cfg.GPU.Enabled && cfg.GPUShare,
+		gpuMemory:         readGPUMemory,
 		logger:            logger.With("component", "worker"),
 	}, nil
 }
@@ -717,6 +731,7 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		regOpts.DefaultTaskRamMB = w.shareRamMB
 	}
 	regOpts.ServiceMode = w.serviceMode
+	regOpts.GPUShare = w.gpuShareFlag
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
 		regOpts.Resumable = true
@@ -740,6 +755,12 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		// their state files (a wrong --server must not stop them).
 		return errors.New("register: the server did not confirm service mode (no service_mode: true in its registration response; it is older than this worker): upgrade the server or start without --service-mode")
 	}
+	w.gpuShare.Store(w.gpuShareFlag && worker.GPUShare)
+	if w.gpuShareFlag && !worker.GPUShare {
+		// Not fatal, unlike service mode: whole GPUs are safe. The server
+		// hands this row no task that declares gpu_memory.
+		w.logger.Warn("the server does not support or did not accept --gpu-share: services get whole GPUs")
+	}
 	if w.concurrency > 1 && worker.DefaultTaskCores == nil {
 		// A server that does not echo the share does not charge tasks at
 		// checkout either, so it cannot keep several tasks within capacity.
@@ -756,6 +777,9 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		"max_mem_mb", w.resources.MaxMemMB,
 		"concurrency", w.slotLimit(),
 	)
+	if w.gpuShare.Load() {
+		w.logger.Info("GPU sharing confirmed by the server: services that declare gpu_memory may share a GPU")
+	}
 
 	// One slot per running task. --keep-services: the services an earlier
 	// process left are taken up (or stopped) now, holding their slots, GPUs
@@ -846,7 +870,7 @@ func (w *Worker) sendHeartbeat(ctx context.Context, usage *model.WorkerUsage) (*
 	// Detached before their goroutine leaves w.active: each is in one list
 	// or the other at any moment.
 	running := mergeTaskIDs(w.active.ids(), w.services.detachedIDs())
-	return w.client.ServiceHeartbeat(ctx, running, w.services.reports(w.advertiseHost), usage)
+	return w.client.ServiceHeartbeat(ctx, running, w.services.reports(w.advertiseHost), usage, w.gpuShare.Load())
 }
 
 // mergeTaskIDs returns the sorted union of the sorted lists a and b (a itself
@@ -1182,7 +1206,7 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// A service (only a service-mode worker gets here with one) runs until it
 	// is stopped; this goroutine, its slot and its GPU devices live as long.
 	if w.serviceMode {
-		return w.executeService(runCtx, task, taskDir, gpu)
+		return w.executeService(runCtx, task, taskDir, gpu, hold)
 	}
 
 	// Check if task has Tool+Job (new format) or legacy _base_command.
@@ -1209,18 +1233,43 @@ func taskGPUCount(task *model.Task) int {
 
 // taskGPU returns the GPU configuration task runs with. Without a device
 // ledger (one task at a time, or no --gpu) every task gets the worker's
-// static configuration, as before per-task assignment. With the ledger, a
-// task needing k > 0 GPUs (taskGPUCount) first acquires k devices into hold,
-// waiting at most gpuAcquireWait (a WARN is logged once when it has to wait);
-// a task needing none gets GPU access denied. An error means the task cannot
-// run: ctx was cancelled (ctx.Err()), the wait timed out, or the task needs
-// more GPUs than the worker has.
+// static configuration, as before per-task assignment. With the ledger:
+//
+//   - a task the server assigned devices to (Task.GPUAssignment, a
+//     --gpu-share row) acquires exactly those devices and shares
+//     (taskGPUAssignment);
+//   - a task that declares gpu_memory without an assignment, or on a worker
+//     that does not share GPUs, is refused;
+//   - any other task needing k > 0 GPUs (taskGPUCount) acquires the first k
+//     free devices.
+//
+// Either way it waits at most gpuAcquireWait (a WARN is logged once when it
+// has to wait) and records the devices in hold; a task needing none gets GPU
+// access denied. An error means the task cannot run: ctx was cancelled
+// (ctx.Err()), the wait timed out, the assignment is not usable, or the task
+// needs more GPUs than the worker has.
 func (w *Worker) taskGPU(ctx context.Context, task *model.Task, hold *gpuHold) (GPUConfig, error) {
 	if w.gpuLedger == nil {
 		return toolexecGPU(w.gpu), nil
 	}
 	k := taskGPUCount(task)
-	if k == 0 {
+	var mem int64
+	if task.RuntimeHints != nil {
+		mem = task.RuntimeHints.GPUMemoryMB
+	}
+	if mem > 0 && !w.gpuShare.Load() {
+		return GPUConfig{}, fmt.Errorf("the task declares gpu_memory (%d MiB per GPU) but this worker does not share GPUs (start it with --gpu-share, and use a server that supports it)", mem)
+	}
+	if mem > 0 && len(task.GPUAssignment) == 0 {
+		return GPUConfig{}, errors.New("the task declares gpu_memory but the server assigned no GPU devices (the server is too old to share GPUs)")
+	}
+	var claims []gpuClaim
+	if len(task.GPUAssignment) > 0 {
+		var err error
+		if claims, err = taskGPUAssignment(task.GPUAssignment, k, mem); err != nil {
+			return GPUConfig{}, err
+		}
+	} else if k == 0 {
 		return GPUConfig{AccessDenied: true}, nil
 	}
 	if n := w.gpuLedger.size(); k > n {
@@ -1228,32 +1277,66 @@ func (w *Worker) taskGPU(ctx context.Context, task *model.Task, hold *gpuHold) (
 	}
 	actx, cancel := context.WithTimeout(ctx, gpuAcquireWait)
 	defer cancel()
-	devices, err := w.gpuLedger.acquire(actx, k, func() {
+	onWait := func() {
 		w.logger.Warn("waiting for GPU devices still held by another task of this worker (its process outlived the server's charge)",
 			"task_id", task.ID, "gpus", k, "max_wait", gpuAcquireWait)
-	})
+	}
+	var err error
+	if claims != nil {
+		err = w.gpuLedger.acquireNamed(actx, claims, onWait)
+	} else {
+		claims, err = w.gpuLedger.acquire(actx, k, onWait)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return GPUConfig{}, ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
+			if len(task.GPUAssignment) > 0 {
+				return GPUConfig{}, fmt.Errorf("the assigned GPU devices (%s) were not free after waiting %s: other tasks of this worker still hold them", claimsString(claims), gpuAcquireWait)
+			}
 			return GPUConfig{}, fmt.Errorf("no %d free GPU devices after waiting %s: other tasks of this worker still hold them", k, gpuAcquireWait)
 		}
 		return GPUConfig{}, fmt.Errorf("acquire GPU devices: %w", err)
 	}
-	hold.devices = devices
-	w.logger.Info("GPU devices assigned", "task_id", task.ID, "devices", strings.Join(devices, ","))
+	hold.claims = claims
+	devices := hold.devices()
+	w.logger.Info("GPU devices assigned", "task_id", task.ID, "devices", strings.Join(devices, ","), "mem_mb", hold.memMB())
 	return GPUConfig{Enabled: true, Devices: devices}, nil
+}
+
+// taskGPUAssignment checks the server's device assignment of a task charged
+// k GPUs that declares mem MiB per GPU (0: whole devices) and returns it as
+// ledger claims: one entry per charged GPU, every device named, each with
+// the task's memory (a share) or none (whole). Unknown and repeated devices
+// are left to the ledger, whose message names the device.
+func taskGPUAssignment(asg []model.GPUAssignment, k int, mem int64) ([]gpuClaim, error) {
+	if len(asg) != k {
+		return nil, fmt.Errorf("the server assigned %d GPU devices for a task charged %d", len(asg), k)
+	}
+	claims := make([]gpuClaim, len(asg))
+	for i, a := range asg {
+		switch {
+		case a.UUID == "":
+			return nil, fmt.Errorf("the server's GPU assignment names no device in entry %d", i)
+		case mem > 0 && a.MemMB != mem:
+			return nil, fmt.Errorf("the assignment's memory does not match the task's gpu_memory (GPU %s: %d MiB assigned, %d MiB declared)", a.UUID, a.MemMB, mem)
+		case mem == 0 && a.MemMB != 0:
+			return nil, fmt.Errorf("the server assigned a GPU share (%d MiB of GPU %s) to a task that declares no gpu_memory", a.MemMB, a.UUID)
+		}
+		claims[i] = gpuClaim{Device: a.UUID, MemMB: a.MemMB}
+	}
+	return claims, nil
 }
 
 // releaseTaskGPUs returns the devices recorded in hold to the ledger.
 func (w *Worker) releaseTaskGPUs(taskID string, hold *gpuHold) {
-	if w.gpuLedger == nil || hold == nil || len(hold.devices) == 0 {
+	if w.gpuLedger == nil || hold == nil || len(hold.claims) == 0 {
 		return
 	}
-	w.gpuLedger.release(hold.devices)
-	w.logger.Debug("GPU devices released", "task_id", taskID, "devices", strings.Join(hold.devices, ","))
-	hold.devices = nil
+	w.gpuLedger.release(hold.claims)
+	w.logger.Debug("GPU devices released", "task_id", taskID, "devices", claimsString(hold.claims))
+	hold.claims = nil
 }
 
 // cleanupTaskDir removes a completed task's working directories (the task dir

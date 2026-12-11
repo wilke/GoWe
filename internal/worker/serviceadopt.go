@@ -535,6 +535,44 @@ func sameServiceGPUs(devices []string, gpus []model.ServiceGPU) bool {
 	return true
 }
 
+// serviceStateClaims returns the ledger claims of the GPU devices a state
+// file records: one per gpu_devices entry, with the memory budget of the
+// matching gpus entry (0, a whole device, when it records none). Call it
+// after sameServiceGPUs.
+func serviceStateClaims(st serviceState) []gpuClaim {
+	if len(st.GPUDevices) == 0 {
+		return nil
+	}
+	budget := make(map[string]int64, len(st.GPUs))
+	for _, g := range st.GPUs {
+		budget[gpuDeviceID(model.GPUInfo{UUID: g.UUID, Index: g.Index})] = g.MemBudgetMB
+	}
+	claims := make([]gpuClaim, len(st.GPUDevices))
+	for i, d := range st.GPUDevices {
+		claims[i] = gpuClaim{Device: d, MemMB: budget[d]}
+	}
+	return claims
+}
+
+// sameGPUClaims reports whether claims name the same devices with the same
+// memory as the server's assignment asg, in any order.
+func sameGPUClaims(claims []gpuClaim, asg []model.GPUAssignment) bool {
+	if len(claims) != len(asg) {
+		return false
+	}
+	want := make(map[gpuClaim]int, len(asg))
+	for _, a := range asg {
+		want[gpuClaim{Device: a.UUID, MemMB: a.MemMB}]++
+	}
+	for _, c := range claims {
+		if want[c] == 0 {
+			return false
+		}
+		want[c]--
+	}
+	return true
+}
+
 // adoptService takes up the running service of as, recorded by st (a state
 // file of this host and boot whose process runs): it takes the recorded GPU
 // devices from the ledger, a slot and the recorded port (registry), names
@@ -591,16 +629,22 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		return errors.New("its state file's GPU devices and GPUs name different devices")
 	}
 
-	// GPUs: exactly the recorded devices.
+	// GPUs: exactly the recorded devices, each whole or with the share
+	// recorded as its memory budget (a state file written before GPU sharing
+	// records none: whole devices, as then).
+	claims := serviceStateClaims(st)
+	if len(task.GPUAssignment) > 0 && !sameGPUClaims(claims, task.GPUAssignment) {
+		return errors.New("its state file's GPU devices differ from the server's assignment")
+	}
 	hold := &gpuHold{}
-	if len(st.GPUDevices) > 0 {
+	if len(claims) > 0 {
 		if w.gpuLedger == nil {
 			return fmt.Errorf("it holds GPU devices %s and this worker hands out none (start it with the same --gpu settings)", strings.Join(st.GPUDevices, ","))
 		}
-		if err := w.gpuLedger.hold(st.GPUDevices); err != nil {
+		if err := w.gpuLedger.hold(claims); err != nil {
 			return err
 		}
-		hold.devices = append([]string(nil), st.GPUDevices...)
+		hold.claims = claims
 	}
 	// A slot of --concurrency, as a launched service holds.
 	select {
@@ -670,8 +714,8 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		// not be killed keeps its devices held for the rest of this worker
 		// process, so no other task of this worker gets them.
 		defer func() {
-			if h.stuck.Load() && len(hold.devices) > 0 {
-				w.logger.Warn("GPU devices of a service that could not be killed stay held", "task_id", task.ID, "devices", strings.Join(hold.devices, ","))
+			if h.stuck.Load() && len(hold.claims) > 0 {
+				w.logger.Warn("GPU devices of a service that could not be killed stay held", "task_id", task.ID, "devices", claimsString(hold.claims))
 			} else {
 				w.releaseTaskGPUs(task.ID, hold)
 			}

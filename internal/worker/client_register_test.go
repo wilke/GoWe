@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/me/gowe/pkg/model"
@@ -105,6 +106,64 @@ func TestClientRegister_SendsHostInventory(t *testing.T) {
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("%s = %#v, want %#v", key, got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestRegister_SendsGPUShare(t *testing.T) {
+	for _, share := range []bool{false, true} {
+		fs := newFakeServer(t, regRespOld)
+		c := NewClient(fs.srv.URL, nil)
+		if _, err := c.Register(t.Context(), "n", "h", "g", "apptainer", RegisterOptions{ServiceMode: true, GPUShare: share}); err != nil {
+			t.Fatal(err)
+		}
+		got, present := fs.registration()["gpu_share"]
+		if share && got != true {
+			t.Errorf("gpu_share = %v, want true", got)
+		}
+		if !share && present {
+			t.Errorf("gpu_share sent without the flag (%v)", got)
+		}
+	}
+}
+
+// The worker shares GPUs only when it has the flag and the server echoes
+// gpu_share; a missing echo is a WARN, not a refusal.
+func TestRegister_NoEchoDisablesSharing(t *testing.T) {
+	const echo = `{"id":"wrk_1","name":"w","default_task_cores":1,"default_task_ram_mb":100,"gpu_share":true}`
+	tests := []struct {
+		name     string
+		flag     bool
+		regResp  string
+		want     bool
+		wantWarn bool
+	}{
+		{"flag and echo", true, echo, true, false},
+		{"flag, no echo", true, regRespCharging, false, true},
+		{"echo without flag", false, echo, false, false},
+		{"neither", false, regRespCharging, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := newFakeServer(t, tt.regResp)
+			logs := &syncBuffer{}
+			w := newLoopTestWorker(t, fs.srv.URL, newBlockingRuntime(), 1, logs)
+			w.gpuShareFlag = tt.flag
+			run := startWorker(t, w)
+			waitFor(t, "registered", func() bool { return strings.Contains(logs.String(), "registered with server") })
+			if got := w.gpuShare.Load(); got != tt.want {
+				t.Errorf("gpuShare = %v, want %v", got, tt.want)
+			}
+			if sent := fs.registration()["gpu_share"] == true; sent != tt.flag {
+				t.Errorf("gpu_share sent = %v, want %v", sent, tt.flag)
+			}
+			warned := strings.Contains(logs.String(), "did not accept --gpu-share")
+			if warned != tt.wantWarn {
+				t.Errorf("WARN logged = %v, want %v:\n%s", warned, tt.wantWarn, logs.String())
+			}
+			if err := run.stop(); err != nil {
+				t.Errorf("Run: %v", err)
 			}
 		})
 	}

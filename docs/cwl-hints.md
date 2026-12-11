@@ -92,12 +92,48 @@ hints:
   step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
-- Placing services on a GPU by declared memory needs a `--gpu-share` worker and a server of the same release.
+- Placing services on a GPU by declared memory needs a `--gpu-share` worker (see
+  [Sharing a GPU between services](tools/worker.md#sharing-a-gpu-between-services)) and a server of the same release.
   `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`). The server hands a service with `gpu_memory` only to a
-  worker whose registration it accepted as sharing GPUs (`gpu_share`, see [Server behaviour](#server-behaviour)); no
-  worker reports `gpu_share` until the worker change ships, so until then such a service waits QUEUED.
-- Until the worker side ships, the worker does not set `gpu_memory_fraction_input`: the tool gets what the job or the
-  input's default supplies, and a `float` input without a default must be given by the submitter.
+  worker whose registration it accepted as sharing GPUs (`gpu_share`, see [Server behaviour](#server-behaviour)); while
+  the service's group has no such worker it waits QUEUED.
+- A `--gpu-share` worker checks right before the launch that the declared memory is free on every assigned device
+  (one `nvidia-smi` reading); when it is not, or when the memory cannot be read, the service is reported FAILED
+  without being started, naming each device with its free, total and used memory.
+- GoWe does not limit what a service actually allocates on its GPUs: the service must keep to its declared memory
+  itself. `gpu_memory_fraction_input` names a `float` (or `double`) input of the tool that a `--gpu-share` worker sets
+  to the declared memory divided by the device's total memory (with several devices of different size, divided by the
+  largest total; rounded down to 4 decimals), for example for vLLM's `--gpu-memory-utilization`:
+
+  ```yaml
+  class: CommandLineTool
+  baseCommand: [vllm, serve, /models/llama-3-8b]
+  inputs:
+    port:
+      type: int
+      inputBinding: {prefix: --port}
+    gpu_fraction:
+      type: float
+      default: 0.9            # replaced by the worker
+      inputBinding: {prefix: --gpu-memory-utilization}
+  outputs: []
+  requirements:
+    DockerRequirement:
+      dockerPull: vllm.sif
+  hints:
+    gowe:Execution:
+      worker_group: llm
+      gpu_memory: 24GiB       # on a 96 GiB device the worker passes 0.25
+    gowe:Service:
+      port_input: port
+      gpu_memory_fraction_input: gpu_fraction
+      health: {path: /health, ready_path: /v1/models}
+  ```
+
+  A service with `gpu_memory` always runs on a `--gpu-share` worker, so the input is always set; its default is
+  only what a reader of the tool sees. When the fraction cannot be expressed above 0 (a `gpu_memory` too small for
+  4 decimals of the device total, or an unknown device total), the worker reports the service FAILED before it starts
+  instead of leaving the default in place.
 - Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`) creates a
   new row instead of returning the old one, because the old row has no GPU memory.
 
@@ -431,7 +467,7 @@ hints:
 | `health.failure_threshold` | integer | 3 | 1..100 |
 | `stop_grace` | integer (seconds) | 30 | 1..600 |
 | `weights_checksum` | string | none | Recorded only; printable ASCII only (0x21-0x7e); at most 256 bytes |
-| `gpu_memory_fraction_input` | string | none | Id of an input of the tool whose type is exactly `float` or `double`; different from `port_input`; printable ASCII only; requires `gowe:Execution.gpu_memory` (the worker will set it to the declared memory divided by the device's total; set by a `--gpu-share` worker, see above) |
+| `gpu_memory_fraction_input` | string | none | Id of an input of the tool whose type is exactly `float` or `double`; different from `port_input`; printable ASCII only; requires `gowe:Execution.gpu_memory`. A `--gpu-share` worker sets it to the declared memory divided by the device's total memory (the largest total among several devices), rounded down to 4 decimals, when the service shares its GPUs; otherwise it is left as submitted (see [GPU memory for services](#gpu-memory-for-services)) |
 
 Lengths are counted in bytes (UTF-8), not characters.
 
@@ -528,8 +564,8 @@ A task created from a service step is a service task (`is_service`). The server 
   device reports its total memory and has a UUID no other device has; otherwise it stores false, logs one WARN
   naming the reason and registers the worker anyway. The registration answer echoes `gpu_share` when it was
   accepted, and a resume rewrites it. A service with `gpu_memory` is handed out only to such a worker; on any other
-  worker it is not offered (it waits QUEUED, never failed). No worker sends `gpu_share` until the worker change ships,
-  so until then every service with `gpu_memory` waits QUEUED.
+  worker it is not offered (it waits QUEUED, never failed). Only a `gowe-worker --service-mode --gpu --gpu-share`
+  sends `gpu_share`; while the service's group has no such worker, a service with `gpu_memory` waits QUEUED.
 
   On a `gpu_share` worker the server accounts per GPU device instead of by count, and records the devices it gives a
   GPU service in the task's `gpu_assignment` (a list of `{uuid, mem_mb}`; `mem_mb` omitted means the whole device);

@@ -225,6 +225,29 @@ func TestServiceStatus_Line(t *testing.T) {
 	}
 }
 
+func TestLine_MemBudget(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		gpus []ServiceGPU
+		want string
+	}{
+		{"equal budgets", []ServiceGPU{{Index: 0, MemBudgetMB: 24576}, {Index: 3, MemBudgetMB: 24576}}, "ready  GPUs 0,3 (24576 MiB each)"},
+		{"one device", []ServiceGPU{{Index: 2, MemBudgetMB: 512}}, "ready  GPUs 2 (512 MiB each)"},
+		{"no budget", []ServiceGPU{{Index: 0}, {Index: 3}}, "ready  GPUs 0,3"},
+		{"different budgets", []ServiceGPU{{Index: 0, MemBudgetMB: 1024}, {Index: 3, MemBudgetMB: 2048}}, "ready  GPUs 0,3"},
+		{"one budget missing", []ServiceGPU{{Index: 0, MemBudgetMB: 1024}, {Index: 3}}, "ready  GPUs 0,3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &ServiceStatus{State: ServiceStateReady, GPUs: tt.gpus, UpdatedAt: now}
+			if got := st.Line(now); got != tt.want {
+				t.Errorf("Line = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // Line marks a status in a state a worker reports with the time it was last
 // reported once that is more than ServiceStatusStaleAfter ago; never the
 // states the server shows in its place (lost, stopped).

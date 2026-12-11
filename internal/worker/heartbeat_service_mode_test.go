@@ -95,7 +95,7 @@ func TestHeartbeat_ServiceModeBody(t *testing.T) {
 	if _, err := w.sendHeartbeat(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := hr.last(), `{"running_tasks":[],"services":[]}`; got != want {
+	if got, want := hr.last(), `{"running_tasks":[],"services":[],"gpu_share":false}`; got != want {
 		t.Errorf("empty service heartbeat = %s, want %s", got, want)
 	}
 
@@ -138,6 +138,45 @@ func TestHeartbeat_ServiceModeBody(t *testing.T) {
 		s.Scheme != "http" || s.PID != 4242 || s.ImageSHA256 != "ab" || s.ReadyAt == nil || !s.ReadyAt.Equal(readyAt) ||
 		len(s.GPUs) != 1 || s.GPUs[0].UUID != "GPU-a" || s.GPUs[0].Index != 2 {
 		t.Errorf("service entry = %+v", s)
+	}
+}
+
+// Every service-mode heartbeat carries the worker's actual sharing state
+// (flag set and confirmed), true or false; the batch body never does.
+func TestHeartbeat_GPUShareField(t *testing.T) {
+	tests := []struct {
+		name        string
+		serviceMode bool
+		share       bool
+		want        string
+	}{
+		{"service mode, sharing", true, true, `{"running_tasks":[],"services":[],"gpu_share":true}`},
+		{"service mode, not sharing", true, false, `{"running_tasks":[],"services":[],"gpu_share":false}`},
+		{"batch, sharing state set anyway", false, true, `{}`},
+		{"batch, not sharing", false, false, `{}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hr := newHeartbeatRecorder(t)
+			w := &Worker{
+				client:        NewClient(hr.srv.URL, nil),
+				active:        newActiveTaskSet(),
+				serviceMode:   tt.serviceMode,
+				advertiseHost: "gpu01.example.org",
+				logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			if tt.serviceMode {
+				w.services = newServiceRegistry(20000, 20009)
+			}
+			w.gpuShareFlag = tt.share
+			w.gpuShare.Store(tt.share)
+			if _, err := w.sendHeartbeat(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := hr.last(); got != tt.want {
+				t.Errorf("body = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 

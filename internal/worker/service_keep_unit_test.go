@@ -162,7 +162,7 @@ func TestServiceState_NewFieldsOptional(t *testing.T) {
 
 func TestGPULedger_Hold(t *testing.T) {
 	l := newGPULedger(fakeGPUs(3))
-	if err := l.hold([]string{"GPU-1"}); err != nil {
+	if err := l.hold(whole("GPU-1")); err != nil {
 		t.Fatalf("hold GPU-1: %v", err)
 	}
 	for _, tt := range []struct {
@@ -174,17 +174,17 @@ func TestGPULedger_Hold(t *testing.T) {
 		{[]string{"GPU-2", "GPU-2"}, "named twice"},
 		{[]string{"GPU-0", "GPU-1"}, "already held"},
 	} {
-		if err := l.hold(tt.devices); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if err := l.hold(whole(tt.devices...)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("hold %v = %v, want %q", tt.devices, err, tt.want)
 		}
 	}
 	// All or none: GPU-0 stayed free after the refused GPU-0+GPU-1.
 	got, err := l.acquire(context.Background(), 2, nil)
-	if err != nil || !reflect.DeepEqual(got, []string{"GPU-0", "GPU-2"}) {
+	if err != nil || !reflect.DeepEqual(got, whole("GPU-0", "GPU-2")) {
 		t.Errorf("acquire 2 = %v, %v; want GPU-0 and GPU-2", got, err)
 	}
-	l.release([]string{"GPU-1"})
-	if err := l.hold([]string{"GPU-1"}); err != nil {
+	l.release(whole("GPU-1"))
+	if err := l.hold(whole("GPU-1")); err != nil {
 		t.Errorf("hold after release: %v", err)
 	}
 }
@@ -638,5 +638,76 @@ func TestSuperviseService_StopRequestAtShutdownCarriedOut(t *testing.T) {
 	}
 	if ids := w.services.detachedIDs(); len(ids) != 0 {
 		t.Errorf("detached: %v", ids)
+	}
+}
+
+// sharedState is a state file's GPU part: device on GPU-<i> with budget mb
+// (0: none, as written before GPU sharing).
+func sharedState(i int, mb int64) serviceState {
+	id := fmt.Sprintf("GPU-%d", i)
+	return serviceState{GPUDevices: []string{id}, GPUs: []model.ServiceGPU{{UUID: id, Index: i, MemBudgetMB: mb}}}
+}
+
+// Two services that shared one device before a restart are both held again,
+// whatever --gpu-share says now (the ledger always holds shares).
+func TestAdopt_SharedServicesSameDevice(t *testing.T) {
+	l := newGPULedger(fakeGPUs(2)) // 1000 MiB each
+	a, b := sharedState(0, 600), sharedState(0, 400)
+	ca, cb := serviceStateClaims(a), serviceStateClaims(b)
+	if !reflect.DeepEqual(ca, []gpuClaim{{Device: "GPU-0", MemMB: 600}}) {
+		t.Fatalf("claims of a = %+v", ca)
+	}
+	if err := l.hold(ca); err != nil {
+		t.Fatalf("hold a: %v", err)
+	}
+	if err := l.hold(cb); err != nil {
+		t.Fatalf("hold b on the same device: %v", err)
+	}
+	if err := l.hold(serviceStateClaims(sharedState(0, 1))); err == nil {
+		t.Error("a third share above the device total was held")
+	}
+	if err := l.hold(whole("GPU-0")); err == nil {
+		t.Error("a whole claim on the shared device was held")
+	}
+}
+
+func TestAdopt_AssignmentMismatchRefused(t *testing.T) {
+	claims := serviceStateClaims(sharedState(1, 400))
+	tests := []struct {
+		name string
+		asg  []model.GPUAssignment
+		want bool
+	}{
+		{"same device and memory", []model.GPUAssignment{{UUID: "GPU-1", MemMB: 400}}, true},
+		{"other device", []model.GPUAssignment{{UUID: "GPU-0", MemMB: 400}}, false},
+		{"other memory", []model.GPUAssignment{{UUID: "GPU-1", MemMB: 500}}, false},
+		{"whole instead of a share", []model.GPUAssignment{{UUID: "GPU-1"}}, false},
+		{"one device more", []model.GPUAssignment{{UUID: "GPU-1", MemMB: 400}, {UUID: "GPU-0", MemMB: 400}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sameGPUClaims(claims, tt.asg); got != tt.want {
+				t.Errorf("sameGPUClaims = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A state file written before GPU sharing (no memory budget) is taken up
+// with whole devices, as before: a second service on the device is refused.
+func TestAdopt_PreUpgradeStateFileExclusive(t *testing.T) {
+	l := newGPULedger(fakeGPUs(2))
+	c := serviceStateClaims(sharedState(0, 0))
+	if !reflect.DeepEqual(c, whole("GPU-0")) {
+		t.Fatalf("claims = %+v, want GPU-0 whole", c)
+	}
+	if err := l.hold(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.hold(serviceStateClaims(sharedState(0, 0))); err == nil || !strings.Contains(err.Error(), "already held") {
+		t.Errorf("second pre-upgrade service on GPU-0 = %v, want already held", err)
+	}
+	if err := l.hold(serviceStateClaims(sharedState(0, 100))); err == nil || !strings.Contains(err.Error(), "held whole") {
+		t.Errorf("share on GPU-0 held whole = %v, want held whole", err)
 	}
 }
