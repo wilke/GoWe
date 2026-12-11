@@ -458,7 +458,7 @@ func TestKeepServices_Adoption(t *testing.T) {
 		if !e.w.active.has("svc_g1") {
 			t.Error("svc_g1 was not taken up")
 		}
-		if err := e.w.gpuLedger.hold([]string{"GPU-0"}); err == nil {
+		if err := e.w.gpuLedger.hold(whole("GPU-0")); err == nil {
 			t.Error("GPU-0 is free although svc_g1 holds it")
 		}
 		_ = run.stop()
@@ -1195,7 +1195,7 @@ func TestKeepServices_StartupStopsEndBeforeCheckout(t *testing.T) {
 	if _, err := os.Lstat(serviceStatePath(serviceStateDir(w.workDir), "svc_unlisted")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("state file: %v, want it removed", err)
 	}
-	if err := w.gpuLedger.hold([]string{"GPU-0"}); err != nil {
+	if err := w.gpuLedger.hold(whole("GPU-0")); err != nil {
 		t.Errorf("GPU-0 after the stop: %v, want it free", err)
 	}
 	if len(ts.slots) != 0 {
@@ -1592,4 +1592,95 @@ func TestKeepServices_Superseded(t *testing.T) {
 		t.Errorf("no INFO for the service left running:\n%s", logs.String())
 	}
 	checkNoIncarnationLogged(t, logs)
+}
+
+// GPU sharing and --keep-services: shared services are taken up again with
+// their shares (the worker restarted without --gpu-share: the ledger holds
+// shares anyway); a state file that disagrees with the server's assignment
+// is refused; state files without a memory budget stay exclusive.
+func TestKeepServices_AdoptSharedGPU(t *testing.T) {
+	type svc struct {
+		id  string
+		mb  int64                 // budget in the state file (0: none)
+		asg []model.GPUAssignment // the server's assignment
+	}
+	tests := []struct {
+		name     string
+		services []svc
+		refused  string // task refused (FAILED), "" = all taken up
+		wantErr  string
+	}{
+		{"two shares of one device", []svc{
+			{"svc_s1", 600, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 600}}},
+			{"svc_s2", 400, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 400}}},
+		}, "", ""},
+		{"assignment differs from the state file", []svc{
+			{"svc_s1", 600, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 600}}},
+			{"svc_s2", 400, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 300}}},
+		}, "svc_s2", "its state file's GPU devices differ from the server's assignment"},
+		{"pre-upgrade state files stay exclusive", []svc{
+			{"svc_s1", 0, nil},
+			{"svc_s2", 0, nil},
+		}, "svc_s2", "GPU device GPU-0 is already held"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shrinkServiceTimers(t)
+			setHook(t, &adoptedPollInterval, 20*time.Millisecond)
+			fs := newFakeServer(t, regRespResumed)
+			logs := &syncBuffer{}
+			lo, _ := freePortRange(t, 3)
+			w := keepTestWorker(t, fs, 2, logs)
+			w.gpu = GPUWorkerConfig{Enabled: true}
+			w.gpuInventory = fakeGPUs(2)
+			w.gpuLedger = newGPULedger(w.gpuInventory) // as New builds it, --gpu-share or not
+			exited := map[string]<-chan struct{}{}
+			var assigned []model.AssignedService
+			for i, s := range tt.services {
+				cmd, ex := startGroupLeader(t)
+				exited[s.id] = ex
+				st := keptState(t, w, s.id, cmd.Process.Pid, lo+i)
+				st.GPUDevices = []string{"GPU-0"}
+				st.GPUs = []model.ServiceGPU{{UUID: "GPU-0", Index: 0, MemBudgetMB: s.mb}}
+				if err := writeServiceState(serviceStateDir(w.workDir), st); err != nil {
+					t.Fatal(err)
+				}
+				as := assignedService(s.id)
+				as.Task.ChargedGPUs = loopPtr(1)
+				as.Task.GPUAssignment = s.asg
+				if s.mb > 0 {
+					as.Task.RuntimeHints.GPUMemoryMB = s.mb
+				}
+				assigned = append(assigned, as)
+			}
+			fs.assigned = assigned
+			run := startWorker(t, w)
+			if tt.refused != "" {
+				waitLong(t, "report", func() bool { _, ok := fs.result(tt.refused); return ok })
+				res, _ := fs.result(tt.refused)
+				if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, tt.wantErr) {
+					t.Errorf("result = %s %q, want FAILED with %q", res.State, res.Stderr, tt.wantErr)
+				}
+				if !stoppedWithin(exited[tt.refused], 10*time.Second) {
+					t.Error("the refused service was not stopped")
+				}
+			}
+			for _, s := range tt.services {
+				if s.id == tt.refused {
+					continue
+				}
+				waitLong(t, s.id+" taken up", func() bool { return w.active.has(s.id) })
+			}
+			if tt.refused == "" {
+				// Both shares stay held: nothing more fits, no whole claim.
+				if err := w.gpuLedger.hold([]gpuClaim{{Device: "GPU-0", MemMB: 1}}); err == nil {
+					t.Error("GPU-0 has room although its two shares fill it")
+				}
+				if _, ok := fs.result("svc_s2"); ok {
+					t.Error("svc_s2 was reported although it was taken up")
+				}
+			}
+			_ = run.stop()
+		})
+	}
 }

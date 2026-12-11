@@ -2,8 +2,11 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -275,6 +278,168 @@ func TestTaskGPUCount(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := taskGPUCount(tt.task); got != tt.want {
 				t.Errorf("taskGPUCount = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// shareTestWorker is a worker with a ledger over two 98304 MiB devices
+// (GPU-a, GPU-b) whose --gpu-share was confirmed when share is true.
+func shareTestWorker(share bool) *Worker {
+	inv := []model.GPUInfo{{Index: 0, UUID: "GPU-a", MemTotalMB: 98304}, {Index: 1, UUID: "GPU-b", MemTotalMB: 98304}}
+	w := &Worker{
+		gpu:          GPUWorkerConfig{Enabled: true},
+		gpuInventory: inv,
+		gpuLedger:    newGPULedger(inv),
+		gpuShareFlag: share,
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	w.gpuShare.Store(share)
+	return w
+}
+
+// shareTask is a service task charged k GPUs declaring mem MiB per GPU, with
+// the server's assignment asg.
+func shareTask(id string, k int, mem int64, asg ...model.GPUAssignment) *model.Task {
+	return &model.Task{
+		ID:            id,
+		IsService:     true,
+		ChargedGPUs:   loopPtr(k),
+		GPUAssignment: asg,
+		RuntimeHints:  &model.RuntimeHints{RequiresGPU: k > 0, GPUs: k, GPUMemoryMB: mem, Service: &model.ServiceSpec{PortInput: "port"}},
+	}
+}
+
+func TestTaskGPU_FollowsAssignment(t *testing.T) {
+	w := shareTestWorker(true)
+	ctx := context.Background()
+	// Two shares on GPU-b (not the first device: the server's choice wins).
+	h1, h2 := &gpuHold{}, &gpuHold{}
+	g1, err := w.taskGPU(ctx, shareTask("s1", 1, 40960, model.GPUAssignment{UUID: "GPU-b", MemMB: 40960}), h1)
+	if err != nil {
+		t.Fatalf("s1: %v", err)
+	}
+	g2, err := w.taskGPU(ctx, shareTask("s2", 1, 40960, model.GPUAssignment{UUID: "GPU-b", MemMB: 40960}), h2)
+	if err != nil {
+		t.Fatalf("s2: %v", err)
+	}
+	for name, g := range map[string]GPUConfig{"s1": g1, "s2": g2} {
+		if !g.Enabled || len(g.Devices) != 1 || g.Devices[0] != "GPU-b" {
+			t.Errorf("%s GPU config = %+v, want GPU-b", name, g)
+		}
+	}
+	if h1.memMB() != 40960 || !reflect.DeepEqual(h1.claims, []gpuClaim{{Device: "GPU-b", MemMB: 40960}}) {
+		t.Errorf("s1 hold = %+v", h1.claims)
+	}
+	// A whole-GPU assignment of the other device.
+	h3 := &gpuHold{}
+	g3, err := w.taskGPU(ctx, shareTask("s3", 1, 0, model.GPUAssignment{UUID: "GPU-a"}), h3)
+	if err != nil || len(g3.Devices) != 1 || g3.Devices[0] != "GPU-a" || h3.memMB() != 0 {
+		t.Fatalf("whole assignment = (%+v, %v), hold %+v", g3, err, h3.claims)
+	}
+	// Released shares make room exactly as large as they were.
+	w.releaseTaskGPUs("s1", h1)
+	w.releaseTaskGPUs("s2", h2)
+	if err := w.gpuLedger.hold(whole("GPU-b")); err != nil {
+		t.Errorf("GPU-b after both shares ended: %v", err)
+	}
+}
+
+func TestTaskGPU_RefusesGPUMemoryWithoutAssignment(t *testing.T) {
+	w := shareTestWorker(true)
+	_, err := w.taskGPU(context.Background(), shareTask("s1", 1, 1024), &gpuHold{})
+	if err == nil || !strings.Contains(err.Error(), "the server assigned no GPU devices") {
+		t.Errorf("err = %v, want the missing-assignment refusal", err)
+	}
+}
+
+func TestTaskGPU_RefusesGPUMemoryWithoutShareFlag(t *testing.T) {
+	w := shareTestWorker(false)
+	_, err := w.taskGPU(context.Background(), shareTask("s1", 1, 1024, model.GPUAssignment{UUID: "GPU-a", MemMB: 1024}), &gpuHold{})
+	if err == nil || !strings.Contains(err.Error(), "declares gpu_memory (1024 MiB per GPU) but this worker does not share GPUs") {
+		t.Errorf("err = %v, want the no-share refusal", err)
+	}
+	if err := w.gpuLedger.hold(whole("GPU-a")); err != nil {
+		t.Errorf("GPU-a held after the refusal: %v", err)
+	}
+}
+
+func TestTaskGPU_RefusesAssignmentCountMismatch(t *testing.T) {
+	tests := []struct {
+		name string
+		task *model.Task
+		want string
+	}{
+		{"fewer devices than charged", shareTask("s", 2, 1024, model.GPUAssignment{UUID: "GPU-a", MemMB: 1024}),
+			"the server assigned 1 GPU devices for a task charged 2"},
+		{"more devices than charged", shareTask("s", 1, 0, model.GPUAssignment{UUID: "GPU-a"}, model.GPUAssignment{UUID: "GPU-b"}),
+			"the server assigned 2 GPU devices for a task charged 1"},
+		{"memory differs from gpu_memory", shareTask("s", 1, 1024, model.GPUAssignment{UUID: "GPU-a", MemMB: 2048}),
+			"the assignment's memory does not match the task's gpu_memory"},
+		{"share without gpu_memory", shareTask("s", 1, 0, model.GPUAssignment{UUID: "GPU-a", MemMB: 2048}),
+			"assigned a GPU share"},
+		{"empty uuid", shareTask("s", 1, 1024, model.GPUAssignment{MemMB: 1024}), "names no device"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := shareTestWorker(true)
+			_, err := w.taskGPU(context.Background(), tt.task, &gpuHold{})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestTaskGPU_RefusesUnknownDevice(t *testing.T) {
+	tests := []struct {
+		name string
+		asg  []model.GPUAssignment
+		want string
+	}{
+		{"unknown", []model.GPUAssignment{{UUID: "GPU-z", MemMB: 1024}}, "GPU device GPU-z is not in this worker's inventory"},
+		{"named twice", []model.GPUAssignment{{UUID: "GPU-a", MemMB: 1024}, {UUID: "GPU-a", MemMB: 1024}}, "GPU device GPU-a is named twice"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shortGPUWait(t, 10*time.Second)
+			w := shareTestWorker(true)
+			start := time.Now()
+			_, err := w.taskGPU(context.Background(), shareTask("s", len(tt.asg), 1024, tt.asg...), &gpuHold{})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want %q", err, tt.want)
+			}
+			if time.Since(start) > 5*time.Second {
+				t.Error("the refusal waited")
+			}
+		})
+	}
+}
+
+// Without gpu_memory and without an assignment the count path runs as
+// before: the first free devices, whole; none needed: access denied.
+func TestTaskGPU_CountPathUnchanged(t *testing.T) {
+	for _, share := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gpu share %v", share), func(t *testing.T) {
+			w := shareTestWorker(share)
+			h := &gpuHold{}
+			g, err := w.taskGPU(context.Background(), shareTask("s1", 1, 0), h)
+			if err != nil || !g.Enabled || !reflect.DeepEqual(g.Devices, []string{"GPU-a"}) {
+				t.Fatalf("count path = (%+v, %v), want GPU-a", g, err)
+			}
+			if !reflect.DeepEqual(h.claims, whole("GPU-a")) {
+				t.Errorf("hold = %+v, want GPU-a whole", h.claims)
+			}
+			g0, err := w.taskGPU(context.Background(), shareTask("s0", 0, 0), &gpuHold{})
+			if err != nil || !g0.AccessDenied {
+				t.Errorf("no GPU = (%+v, %v), want access denied", g0, err)
+			}
+			// No ledger: the static config, whatever the task says.
+			w.gpuLedger = nil
+			w.gpu.DeviceID = "0,1"
+			gs, err := w.taskGPU(context.Background(), shareTask("s2", 1, 0), &gpuHold{})
+			if err != nil || gs.DeviceID != "0,1" || len(gs.Devices) != 0 {
+				t.Errorf("static = (%+v, %v)", gs, err)
 			}
 		})
 	}

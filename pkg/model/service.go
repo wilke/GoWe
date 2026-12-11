@@ -279,7 +279,9 @@ type ServiceStatus struct {
 type ServiceGPU struct {
 	UUID  string `json:"uuid,omitempty"`
 	Index int    `json:"index"`
-	// MemBudgetMB is reserved for a later per-GPU memory budget; keep the object shape.
+	// MemBudgetMB is the memory (MiB) the service may use on this device when
+	// it shares it with other services (gowe:Execution.gpu_memory on a
+	// --gpu-share worker); 0 = the whole device.
 	MemBudgetMB int64 `json:"mem_budget_mb,omitempty"`
 }
 
@@ -481,7 +483,8 @@ func isHexDigits(v string) bool {
 }
 
 // Line renders the status on one line for people (web UI, gowe status):
-// state, scheme://host:port, GPU indexes, ready since, and, when the state is
+// state, scheme://host:port, GPU indexes (with " (<n> MiB each)" when every
+// device has the same non-zero memory budget), ready since, and, when the state is
 // one a worker reports (starting, ready, unhealthy, stopping; not lost or
 // stopped) and UpdatedAt is more than ServiceStatusStaleAfter before now,
 // " (last reported <UpdatedAt in RFC 3339 UTC>)". A nil receiver gives "".
@@ -521,7 +524,21 @@ func (s *ServiceStatus) line() string {
 		for i, g := range s.GPUs {
 			idx[i] = strconv.Itoa(g.Index)
 		}
-		parts = append(parts, "GPUs "+strings.Join(idx, ","))
+		gpus := "GPUs " + strings.Join(idx, ",")
+		if b := s.GPUs[0].MemBudgetMB; b > 0 {
+			equal := true
+			for _, g := range s.GPUs[1:] {
+				if g.MemBudgetMB != b {
+					equal = false
+					break
+				}
+			}
+			if equal {
+				// A share of each device (gowe:Execution.gpu_memory).
+				gpus += " (" + strconv.FormatInt(b, 10) + " MiB each)"
+			}
+		}
+		parts = append(parts, gpus)
 	}
 	if s.ReadyAt != nil {
 		parts = append(parts, "ready since "+s.ReadyAt.UTC().Format(time.RFC3339))

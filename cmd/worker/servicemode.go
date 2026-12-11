@@ -13,6 +13,8 @@ import (
 type serviceModeFlags struct {
 	serviceMode      bool
 	keepServices     bool   // --keep-services
+	gpuShare         bool   // --gpu-share
+	gpu              bool   // --gpu
 	portRangeSet     bool   // --service-port-range given
 	advertiseHostSet bool   // --advertise-host given
 	portRange        string // --service-port-range value (or its default)
@@ -38,7 +40,13 @@ func checkServiceModeFlags(f serviceModeFlags) (lo, hi int, err error) {
 		if f.keepServices {
 			return 0, 0, errors.New(worker.KeepServicesNeedsServiceMode)
 		}
+		if f.gpuShare {
+			return 0, 0, errors.New(worker.GPUShareNeedsServiceMode)
+		}
 		return 0, 0, nil
+	}
+	if f.gpuShare && !f.gpu {
+		return 0, 0, errors.New(worker.GPUShareNeedsGPU)
 	}
 	if f.goos != "linux" {
 		return 0, 0, fmt.Errorf("--service-mode runs on Linux only (this system is %s)", f.goos)

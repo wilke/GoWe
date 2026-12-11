@@ -104,6 +104,7 @@ At registration the worker also reports the host's physical CPU and memory total
 | `--service-port-range` | `20000-20999` | Ports given to services, `LO-HI` within 1024-65535, at least `--concurrency` ports; keep the ranges of workers on one host disjoint. Only with `--service-mode` |
 | `--advertise-host` | hostname | Host name or address reported as the services' `host` (checked with the server's host rule). Only with `--service-mode` |
 | `--keep-services` | `false` | A shutdown leaves running services running and the next start of the worker on the same `--workdir` takes them up again. Only with `--service-mode`; needs a server of GoWe 0.35.0 or later. See [Keeping services across a restart](#keeping-services-across-a-restart) |
+| `--gpu-share` | `false` | Services that declare `gowe:Execution.gpu_memory` may share a GPU; the server places them by declared memory and names each service's devices and shares. Only with `--service-mode` and `--gpu`; every GPU of the inventory must report its total memory. See [Sharing a GPU between services](#sharing-a-gpu-between-services) |
 
 #### Reference Data Pre-staging
 
@@ -464,10 +465,9 @@ devices:
   memory and, when fresh, the reported usage minus a 1024 MiB reserve; it
   cannot tell a share still loading from memory of a process GoWe did not
   start, so it can still over-place a device in that case, and the
-  worker's free-memory check before the launch is the guard. No worker
-  reports `gpu_share` until
-  the worker change ships, so until then a service with `gpu_memory` waits
-  QUEUED.
+  worker's free-memory check before the launch is the guard. Only a worker started
+  with `--gpu-share` reports `gpu_share`; while the group has none, a
+  service with `gpu_memory` waits QUEUED.
 - The worker assigns the task that many devices of its inventory, in
   inventory order, identified by UUID (by index only if the inventory has no
   UUID), and logs `GPU devices assigned` with the task id. Docker gets
@@ -1079,6 +1079,102 @@ run, the worker then refuses to start (see above) until the old key is revoked.
 included. Use `KillMode=process` for a `--keep-services` worker, so only the worker process is signalled; the
 services stay in the unit's control group and the next start of the unit takes them up. Keep `TimeoutStopSec=` at
 least 630 s for services that are stopped (on a server request) during a shutdown.
+
+### Sharing a GPU between services
+
+With `--gpu-share` (only with `--service-mode` and `--gpu`) several services can run on one GPU, each with the memory
+it declares in [`gowe:Execution.gpu_memory`](../cwl-hints.md#gpu-memory-for-services) (MiB per GPU). A service without `gpu_memory`
+still gets whole devices.
+
+```bash
+gowe-worker --server https://gowe.example.org --group llm \
+  --runtime apptainer --image-dir /scout/containers \
+  --worker-key-file /etc/gowe/worker.key \
+  --service-mode --gpu --gpu-share --concurrency 4 \
+  --default-task-cores 8 --default-task-ram 65536
+```
+
+**Requirements.** Every GPU of the inventory must report its total memory (`memory.total` above 0) and have a UUID
+of its own; otherwise the worker refuses to start (`--gpu-share: GPU <index> reports no total memory`). The worker
+sends `"gpu_share": true` at registration; it shares GPUs only when the server's answer confirms `gpu_share`. A server
+that does not (an older one, or one that did not accept it) gets one WARN (`the server does not support or did not
+accept --gpu-share: services get whole GPUs`) and the worker runs as without the flag. Every service-mode heartbeat
+carries the worker's actual sharing state as `"gpu_share": true` or `false` (always present; false lets the server
+correct a row that still says it shares).
+
+**Placement.** The server decides: it keeps 1024 MiB free on every shared device, prefers a device that already has
+shares (so empty devices stay free for whole-GPU services) and, among those, the closest fit; it never mixes a
+whole-GPU service and shares on one device. It names the devices and the share of each service in the task
+(`gpu_assignment`, one entry per charged GPU, the same share on each). The worker follows that assignment exactly; it
+fails a service before anything runs when the assignment does not match the task (wrong number of devices, a device
+not in its inventory or named twice, a share other than the task's `gpu_memory`), and when a task that declares
+`gpu_memory` arrives without an assignment or at a worker that does not share GPUs (a server that is too old, or a
+worker without the flag). Shares of one device never exceed its total memory in the worker's own accounting either;
+a service waits (at most 60 s, as for whole devices) while other services of the worker still hold its share. On a
+`--gpu-share` worker every GPU service, whole-GPU ones included, gets the device the server named and waits (up to
+60 s, then fails) for exactly that device; it no longer takes whichever device is free.
+
+**Driver memory.** The driver itself holds some memory on every device (about 0.6 GiB on H200 cards: total 143771
+MiB, free 143157 MiB with nothing running). The server keeps 1 GiB per device back for it, and the start check below
+compares the declared amount with nvidia-smi's `memory.free`.
+
+**What is enforced, and what is not.** GoWe enforces the *declared* amounts: placement, the worker's accounting and
+the start check below. It does **not** limit what a service actually allocates. Apptainer `--nv` exposes every device
+of the host and `CUDA_VISIBLE_DEVICES` is advisory (see *Isolation* above); nothing stops a service from using more
+memory than it declared, or another device. A service that does takes memory its neighbours were promised, and they
+fail when they run out of memory. The service must limit itself: name a float input of the tool as
+`gpu_memory_fraction_input` in `gowe:Service`, and the worker sets it to the declared memory divided by the device's
+total memory (with several devices of different size, divided by the largest total, rounded down to 4 decimals, so no
+device gets more than declared; one value for all devices). Pass it to the model server, for example vLLM's
+`--gpu-memory-utilization` (see the example in the [CWL hints](../cwl-hints.md#gpu-memory-for-services)).
+Without shares (a whole-GPU service) the input is left as submitted.
+
+**Start check.** Right before it launches a shared service (after stage-in), the worker reads the free memory of its
+devices once (`nvidia-smi --query-gpu=uuid,memory.total,memory.used,memory.free -i <its device UUIDs>`, so another
+GPU of the host that cannot be read does not matter) and starts the service only when at
+least the declared memory is free on every assigned device. Otherwise the service is not started and is reported
+FAILED, one line per device without room:
+
+```
+GPU 3 (GPU-…) has 18304 MiB free, the service declares 24576 MiB per GPU (gowe:Execution.gpu_memory): total 98304 MiB, used 80000 MiB. Memory is held by a process GoWe did not start, or by a service that uses more than it declared. The service was not started; submit it again when the memory is free.
+```
+
+The check fails closed: when `nvidia-smi` fails, does not list an assigned device or prints a value that cannot be
+read for one, it is tried once more after 2 s, then the service is reported FAILED (`cannot read the free memory of GPU
+<uuid>: <error>`). A FAILED service is not retried; submit it again when the memory is free. Whole-GPU services are
+not checked, as before.
+
+A shared service whose `gpu_memory_fraction_input` cannot be set to a fraction above 0 (a declared amount too small to
+express with 4 decimals, or a device total that is unknown) is reported FAILED before it starts, naming the declared
+amount and the device total: leaving the input as submitted would let a default such as 0.9 take most of a shared
+device.
+
+The check is **one reading**, and nothing is checked again afterwards. Two services of this worker placed on one
+device both pass while the first is still loading, which is correct: the server accounted for both. During that
+loading time, memory taken by a process GoWe did not start can hide behind the share that is not yet allocated; the
+service that loads last then runs out of memory and exits (FAILED with its stderr tail, as any exit).
+
+**Concurrency.** `--concurrency` is the total number of services the worker runs at once, whole-GPU and shared
+together. At `--concurrency 1` nothing is shared (the worker logs one WARN, `one service at a time: nothing is
+shared`, and starts); above it the server packs new shares onto devices that already have shares, so even
+`--concurrency 2` on an 8-GPU worker can put two services on one device. A higher `--concurrency` also lowers the default CPU and RAM share of a service that
+requests none (`max(1, CPUs/N)` cores, memory/N): set `--default-task-cores` / `--default-task-ram`, or give the tool
+a `ResourceRequirement`.
+
+**Status.** Each GPU of a shared service carries its share as `mem_budget_mb` in the heartbeat's status (and in the
+service's state file); `gowe status` and the web UI show `GPUs 0,3 (24576 MiB each)`.
+
+**With `--keep-services`.** A shared service is taken up again with its share (from its state file, which must agree
+with the server's assignment). This also works when the worker is restarted without `--gpu-share`: the worker's
+accounting always knows shares, the flag only decides which new services it accepts. Services launched before GPU
+sharing (their state files record no share) are taken up with whole devices, as before. A `--keep-services` worker
+restarted *with* `--gpu-share` after running without it can share at once: for its old services (no assignment) the
+server uses the devices from their stored status, which survives the resume. Only an old service that has never
+reported its status keeps all of the worker's devices closed to new services until it does.
+
+**Downgrade.** Stop the shared services before you downgrade a `--gpu-share` worker to a release without GPU sharing:
+an older worker takes services up with whole devices only, so the second service of a shared device fails its adoption
+and is stopped (no device is overcommitted, but the services are lost).
 
 ## Output Staging
 

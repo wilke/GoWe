@@ -152,6 +152,13 @@ func ServiceConcurrencyError(concurrency int) error {
 // --service-mode (start-up error).
 const KeepServicesNeedsServiceMode = "--keep-services requires --service-mode"
 
+// GPUShareNeedsServiceMode and GPUShareNeedsGPU refuse --gpu-share without
+// --service-mode or without --gpu (start-up errors).
+const (
+	GPUShareNeedsServiceMode = "--gpu-share requires --service-mode"
+	GPUShareNeedsGPU         = "--gpu-share requires --gpu"
+)
+
 // resolveServiceSettings checks the service-mode requirements at start-up
 // and resolves the port range and the advertised host. Without ServiceMode it
 // only refuses service settings given anyway. hostname is the name sent at
@@ -163,6 +170,9 @@ func resolveServiceSettings(cfg Config, hostname, hostID string, inventory []mod
 		}
 		if cfg.KeepServices {
 			return serviceSettings{}, errors.New(KeepServicesNeedsServiceMode)
+		}
+		if cfg.GPUShare {
+			return serviceSettings{}, errors.New(GPUShareNeedsServiceMode)
 		}
 		return serviceSettings{}, nil
 	}
@@ -197,6 +207,23 @@ func resolveServiceSettings(cfg Config, hostname, hostID string, inventory []mod
 			if g.UUID == "" {
 				return serviceSettings{}, fmt.Errorf("--service-mode with --gpu: GPU %d has no UUID in the nvidia-smi inventory", g.Index)
 			}
+		}
+	}
+	if cfg.GPUShare {
+		if !cfg.GPU.Enabled {
+			return serviceSettings{}, errors.New(GPUShareNeedsGPU)
+		}
+		// The server places shares by each device's total memory, and the
+		// worker's ledger holds them per UUID.
+		seen := make(map[string]bool, len(inventory))
+		for _, g := range inventory {
+			if g.MemTotalMB <= 0 {
+				return serviceSettings{}, fmt.Errorf("--gpu-share: GPU %d reports no total memory", g.Index)
+			}
+			if seen[g.UUID] {
+				return serviceSettings{}, fmt.Errorf("--gpu-share: GPU %d repeats UUID %s in the nvidia-smi inventory", g.Index, g.UUID)
+			}
+			seen[g.UUID] = true
 		}
 	}
 	lo, hi := cfg.ServicePortLo, cfg.ServicePortHi
@@ -513,18 +540,25 @@ func (w *Worker) KillServices() int {
 }
 
 // serviceGPUs lists the GPUs a service was given: its own devices (per-task
-// assignment, matched to the inventory by gpuDeviceID), or without a ledger
+// assignment, matched to the inventory by gpuDeviceID), each with the memory
+// budget of its share in hold (none for a whole device), or without a ledger
 // the worker's whole configured set; none without GPU access.
-func (w *Worker) serviceGPUs(gpu GPUConfig) []model.ServiceGPU {
+func (w *Worker) serviceGPUs(gpu GPUConfig, hold *gpuHold) []model.ServiceGPU {
 	if !gpu.HasAccess() {
 		return nil
 	}
 	var out []model.ServiceGPU
 	if len(gpu.Devices) > 0 {
+		budget := map[string]int64{}
+		if hold != nil {
+			for _, c := range hold.claims {
+				budget[c.Device] = c.MemMB
+			}
+		}
 		for _, d := range gpu.Devices {
 			for _, g := range w.gpuInventory {
 				if gpuDeviceID(g) == d {
-					out = append(out, model.ServiceGPU{UUID: g.UUID, Index: g.Index})
+					out = append(out, model.ServiceGPU{UUID: g.UUID, Index: g.Index, MemBudgetMB: budget[d]})
 					break
 				}
 			}
@@ -613,8 +647,9 @@ func isClosed(ch <-chan struct{}) bool {
 
 // executeService runs a service task in its task dir (runTask) until the
 // service ends, and reports the end. gpu is the task's GPU configuration
-// (taskGPU), held by the caller until this returns.
-func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig) error {
+// (taskGPU) and hold the devices and shares behind it, held by the caller
+// until this returns.
+func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig, hold *gpuHold) error {
 	if err := serviceRefusal(task); err != nil {
 		return w.reportFailure(ctx, task, err)
 	}
@@ -669,7 +704,18 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	if resolvedImage != "" {
 		cfg.ResolvedImage = resolvedImage
 	}
-	gpus := w.serviceGPUs(gpu)
+	gpus := w.serviceGPUs(gpu, hold)
+	// The declared memory of a shared service (0: whole devices or none).
+	shareMB := hold.memMB()
+	// A shared service's fraction input: the same value for every device,
+	// declared / the largest total. One that cannot be expressed is refused.
+	var fraction float64
+	if spec.GPUMemoryFractionInput != "" && shareMB > 0 {
+		if fraction, err = w.serviceMemoryFraction(spec.GPUMemoryFractionInput, shareMB, hold.claims); err != nil {
+			w.logger.Warn("shared service not started", "task_id", task.ID, "error", err)
+			return w.reportFailure(ctx, task, err)
+		}
+	}
 	stopGrace := time.Duration(spec.StopGraceSeconds) * serviceTimeUnit
 	// A service cancelled or shut down meanwhile is never started: checked
 	// right before the port is reserved and again right before the launch.
@@ -690,6 +736,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	defer w.services.removeUnlessDetached(task.ID)
 
 	job[spec.PortInput] = port
+	if fraction > 0 {
+		job[spec.GPUMemoryFractionInput] = fraction
+	}
 	stderrPath := filepath.Join(taskDir, serviceStderrFile)
 	// The process is in the registry (KillServices) from the moment it has
 	// started, before ExecuteTool even returns.
@@ -710,6 +759,18 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	}
 	if ctx.Err() != nil {
 		return w.endServiceBeforeLaunch(ctx, task, ctx.Err())
+	}
+	// A shared service starts only when its declared memory is free on
+	// every assigned device (one reading, right before the launch; fails
+	// closed). The deferred registry removal frees the port.
+	if shareMB > 0 {
+		if err := w.gpuStartCheck(ctx, gpus, shareMB); err != nil {
+			if ctx.Err() != nil {
+				return w.endServiceBeforeLaunch(ctx, task, ctx.Err())
+			}
+			w.logger.Warn("shared service not started: GPU memory start check failed", "task_id", task.ID, "error", err)
+			return w.reportFailure(ctx, task, err)
+		}
 	}
 	result, err := cwltool.ExecuteTool(ctx, cfg, tool, job, taskDir)
 	if result != nil && result.Service != nil {

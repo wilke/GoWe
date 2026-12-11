@@ -1556,3 +1556,257 @@ func TestService_ExitedServiceIsStoppingUntilReported(t *testing.T) {
 	}
 	_ = run.stop()
 }
+
+// regRespShare is a server that confirms service mode and --gpu-share.
+const regRespShare = `{"id":"wrk_1","name":"w","default_task_cores":1,"default_task_ram_mb":100,"service_mode":true,"gpu_share":true}`
+
+// shareInventory is a fake inventory of a 98304 and a 49152 MiB GPU.
+var shareInventory = []model.GPUInfo{
+	{Index: 0, UUID: "GPU-a", Name: "Fake GPU", MemTotalMB: 98304},
+	{Index: 1, UUID: "GPU-b", Name: "Fake GPU", MemTotalMB: 49152},
+}
+
+// sharedServiceTask is a healthy fake-model service charged one GPU, with a
+// float input "fraction" (--gpu-fraction) named as its
+// gpu_memory_fraction_input, declaring mem MiB (0: none) and assigned asg.
+func sharedServiceTask(id string, mem int64, asg ...model.GPUAssignment) *model.Task {
+	task := serviceTask(id, "healthy", func(s *model.ServiceSpec) { s.GPUMemoryFractionInput = "fraction" })
+	task.Tool["inputs"].(map[string]any)["fraction"] = map[string]any{"type": "float", "inputBinding": map[string]any{"prefix": "--gpu-fraction"}}
+	task.Job["fraction"] = 0.9
+	task.RuntimeHints.RequiresGPU = true
+	task.RuntimeHints.GPUs = 1
+	task.RuntimeHints.GPUMemoryMB = mem
+	task.ChargedGPUs = loopPtr(1)
+	task.GPUAssignment = asg
+	return task
+}
+
+// shareServiceWorker is a --gpu-share service-mode worker over
+// shareInventory on fs, with the ledger as New builds it and a memory reader
+// that reports read() (counting its calls in reads).
+func shareServiceWorker(t *testing.T, fs *fakeServer, share bool, reads *atomic.Int32, read func() (map[string]gpuMemSample, error)) *Worker {
+	t.Helper()
+	w := serviceTestWorker(t, fs, 2, &syncBuffer{})
+	w.gpu = GPUWorkerConfig{Enabled: true}
+	w.gpuInventory = shareInventory
+	_, ledger, err := resolveGPUAndServiceSettings(
+		Config{ServiceMode: true, Runtime: "apptainer", WorkerKey: "k", GPU: w.gpu, GPUShare: share},
+		"gpu01", "h1", w.gpuInventory, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.gpuLedger = ledger
+	w.gpuShareFlag = share
+	w.gpuMemory = func(context.Context, []string) (map[string]gpuMemSample, error) {
+		reads.Add(1)
+		return read()
+	}
+	return w
+}
+
+// A shared service whose share is too small for its fraction input is
+// FAILED before launch, not started with the input's default.
+func TestService_FractionTooSmallFailsBeforeLaunch(t *testing.T) {
+	shrinkServiceTimers(t)
+	stub := installFakeModelApptainer(t)
+	task := sharedServiceTask("svc_tiny", 4, model.GPUAssignment{UUID: "GPU-a", MemMB: 4})
+	fs := newFakeServer(t, regRespShare, task)
+	var reads atomic.Int32
+	w := shareServiceWorker(t, fs, true, &reads, plentyFree)
+	run := startWorker(t, w)
+	waitLong(t, "report", func() bool { _, ok := fs.result("svc_tiny"); return ok })
+	res, _ := fs.result("svc_tiny")
+	if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, "too small to express as a fraction of the device total of 98304 MiB") {
+		t.Errorf("result = %s %q, want FAILED naming the fraction", res.State, res.Stderr)
+	}
+	if len(stubPIDs(stub)) != 0 {
+		t.Error("the service was launched")
+	}
+	waitFor(t, "task goroutine done", func() bool { return len(w.active.ids()) == 0 })
+	if err := w.gpuLedger.hold(whole("GPU-a")); err != nil {
+		t.Errorf("GPU-a after the refusal: %v", err)
+	}
+	_ = run.stop()
+}
+
+// plentyFree is a memory reading with every device of shareInventory empty.
+func plentyFree() (map[string]gpuMemSample, error) {
+	return map[string]gpuMemSample{
+		"GPU-a": {TotalMB: 98304, FreeMB: 98304},
+		"GPU-b": {TotalMB: 49152, FreeMB: 49152},
+	}, nil
+}
+
+// launchArgv returns the argv of the stub's first launch ("" before one).
+func launchArgv(stub string) string {
+	pids := stubPIDs(stub)
+	if len(pids) == 0 {
+		return ""
+	}
+	argv, _ := os.ReadFile(filepath.Join(stub, "args."+strconv.Itoa(pids[0])))
+	return string(argv)
+}
+
+// readyReport waits for a heartbeat reporting id ready and returns it.
+func readyReport(t *testing.T, fs *fakeServer, id string) model.ServiceReport {
+	t.Helper()
+	var rep model.ServiceReport
+	waitLong(t, "heartbeat reporting "+id+" ready", func() bool {
+		for _, s := range fs.lastServices() {
+			if s.TaskID == id && s.State == model.ServiceStateReady {
+				rep = s
+				return true
+			}
+		}
+		return false
+	})
+	return rep
+}
+
+func TestService_FractionInputSet(t *testing.T) {
+	t.Run("launch gets declared over the device total", func(t *testing.T) {
+		shrinkServiceTimers(t)
+		stub := installFakeModelApptainer(t)
+		task := sharedServiceTask("svc_frac", 24576, model.GPUAssignment{UUID: "GPU-a", MemMB: 24576})
+		fs := newFakeServer(t, regRespShare, task)
+		var reads atomic.Int32
+		w := shareServiceWorker(t, fs, true, &reads, plentyFree)
+		run := startWorker(t, w)
+		readyReport(t, fs, "svc_frac")
+		argv := launchArgv(stub)
+		if !strings.Contains(argv, "--gpu-fraction\n0.25\n") {
+			t.Errorf("launch argv lacks --gpu-fraction 0.25:\n%s", argv)
+		}
+		if !strings.Contains(argv, "CUDA_VISIBLE_DEVICES=GPU-a\n") {
+			t.Errorf("launch argv lacks the assigned device:\n%s", argv)
+		}
+		if reads.Load() != 1 {
+			t.Errorf("%d memory readings, want 1 (the start check)", reads.Load())
+		}
+		_ = run.stop()
+	})
+	t.Run("devices of different size use the larger total", func(t *testing.T) {
+		w := &Worker{gpuInventory: shareInventory}
+		claims := []gpuClaim{{Device: "GPU-a", MemMB: 24576}, {Device: "GPU-b", MemMB: 24576}}
+		if got := gpuMemoryFraction(24576, w.claimsMaxTotalMB(claims)); got != 0.25 {
+			t.Errorf("fraction = %v, want 0.25 (24576 of the larger 98304)", got)
+		}
+		if got := gpuMemoryFraction(24576, w.claimsMaxTotalMB(claims[1:])); got != 0.5 {
+			t.Errorf("fraction on GPU-b alone = %v, want 0.5", got)
+		}
+	})
+}
+
+// A whole-GPU service keeps its fraction input as submitted, and gets no
+// start check.
+func TestService_FractionInputUntouchedWithoutShare(t *testing.T) {
+	tests := []struct {
+		name  string
+		share bool
+		asg   []model.GPUAssignment
+	}{
+		{"whole assignment on a --gpu-share worker", true, []model.GPUAssignment{{UUID: "GPU-b"}}},
+		{"count path without --gpu-share", false, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shrinkServiceTimers(t)
+			stub := installFakeModelApptainer(t)
+			task := sharedServiceTask("svc_whole", 0, tt.asg...)
+			regResp := regRespService
+			if tt.share {
+				regResp = regRespShare
+			}
+			fs := newFakeServer(t, regResp, task)
+			var reads atomic.Int32
+			w := shareServiceWorker(t, fs, tt.share, &reads, plentyFree)
+			run := startWorker(t, w)
+			rep := readyReport(t, fs, "svc_whole")
+			if argv := launchArgv(stub); !strings.Contains(argv, "--gpu-fraction\n0.9\n") {
+				t.Errorf("launch argv lacks the submitted --gpu-fraction 0.9:\n%s", argv)
+			}
+			if len(rep.GPUs) != 1 || rep.GPUs[0].MemBudgetMB != 0 {
+				t.Errorf("status GPUs = %+v, want one whole device", rep.GPUs)
+			}
+			if reads.Load() != 0 {
+				t.Errorf("%d memory readings for a whole-GPU service, want none", reads.Load())
+			}
+			_ = run.stop()
+		})
+	}
+}
+
+func TestService_StatusCarriesMemBudget(t *testing.T) {
+	shrinkServiceTimers(t)
+	installFakeModelApptainer(t)
+	task := sharedServiceTask("svc_budget", 20480, model.GPUAssignment{UUID: "GPU-b", MemMB: 20480})
+	fs := newFakeServer(t, regRespShare, task)
+	var reads atomic.Int32
+	w := shareServiceWorker(t, fs, true, &reads, plentyFree)
+	run := startWorker(t, w)
+	rep := readyReport(t, fs, "svc_budget")
+	want := []model.ServiceGPU{{UUID: "GPU-b", Index: 1, MemBudgetMB: 20480}}
+	if len(rep.GPUs) != 1 || rep.GPUs[0] != want[0] {
+		t.Errorf("status GPUs = %+v, want %+v", rep.GPUs, want)
+	}
+	st, err := readServiceState(serviceStatePath(serviceStateDir(w.workDir), "svc_budget"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.GPUs) != 1 || st.GPUs[0] != want[0] || len(st.GPUDevices) != 1 || st.GPUDevices[0] != "GPU-b" {
+		t.Errorf("state file gpus %+v devices %v, want %+v on GPU-b", st.GPUs, st.GPUDevices, want)
+	}
+	if got := rep.ServiceStatus.Line(time.Now()); !strings.Contains(got, "GPUs 1 (20480 MiB each)") {
+		t.Errorf("Line = %q", got)
+	}
+	_ = run.stop()
+}
+
+// A shared service whose start check fails is reported FAILED with the
+// figures and never launched; its port and devices are free again.
+func TestStartCheck_FailureReportedBeforeLaunch(t *testing.T) {
+	shrinkServiceTimers(t)
+	stub := installFakeModelApptainer(t)
+	task := sharedServiceTask("svc_full", 24576, model.GPUAssignment{UUID: "GPU-a", MemMB: 24576})
+	fs := newFakeServer(t, regRespShare, task)
+	var reads atomic.Int32
+	w := shareServiceWorker(t, fs, true, &reads, func() (map[string]gpuMemSample, error) {
+		return map[string]gpuMemSample{"GPU-a": {TotalMB: 98304, UsedMB: 90000, FreeMB: 8304}}, nil
+	})
+	run := startWorker(t, w)
+	waitLong(t, "report", func() bool { _, ok := fs.result("svc_full"); return ok })
+	res, _ := fs.result("svc_full")
+	if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, "GPU 0 (GPU-a) has 8304 MiB free, the service declares 24576 MiB per GPU") {
+		t.Errorf("result = %s %q, want FAILED with the figures", res.State, res.Stderr)
+	}
+	if len(stubPIDs(stub)) != 0 {
+		t.Error("the service was launched although the start check failed")
+	}
+	waitFor(t, "task goroutine done", func() bool { return len(w.active.ids()) == 0 })
+	if s, _ := registryState(w, "svc_full"); s != "" {
+		t.Errorf("registry still holds the service (state %q)", s)
+	}
+	if err := w.gpuLedger.hold(whole("GPU-a")); err != nil {
+		t.Errorf("GPU-a after the refused start: %v", err)
+	}
+	_ = run.stop()
+}
+
+// A whole-GPU service never reads the GPU memory, even when the reading
+// would fail.
+func TestStartCheck_SkippedForWholeGPU(t *testing.T) {
+	shrinkServiceTimers(t)
+	installFakeModelApptainer(t)
+	task := sharedServiceTask("svc_wholegpu", 0, model.GPUAssignment{UUID: "GPU-a"})
+	fs := newFakeServer(t, regRespShare, task)
+	var reads atomic.Int32
+	w := shareServiceWorker(t, fs, true, &reads, func() (map[string]gpuMemSample, error) {
+		return nil, errors.New("nvidia-smi: not found")
+	})
+	run := startWorker(t, w)
+	readyReport(t, fs, "svc_wholegpu")
+	if reads.Load() != 0 {
+		t.Errorf("%d memory readings, want none", reads.Load())
+	}
+	_ = run.stop()
+}

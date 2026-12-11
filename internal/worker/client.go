@@ -119,6 +119,9 @@ type RegisterOptions struct {
 	// Resumable asks for an incarnation (--keep-services); false is not
 	// sent.
 	Resumable bool
+	// GPUShare asks that services may share a GPU by declared memory
+	// (--gpu-share); false is not sent.
+	GPUShare bool
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -185,6 +188,9 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		if opts[0].Resumable {
 			reg["resumable"] = true
 		}
+		if opts[0].GPUShare {
+			reg["gpu_share"] = true
+		}
 	}
 	body, err := json.Marshal(reg)
 	if err != nil {
@@ -242,13 +248,18 @@ type serviceHeartbeatRequest struct {
 	Host         *model.HostUsage      `json:"host,omitempty"`
 	GPUs         []model.GPUUsage      `json:"gpu_usage,omitempty"`
 	Services     []model.ServiceReport `json:"services"`
+	// GPUShare is the worker's actual GPU sharing state (--gpu-share given
+	// and confirmed by the server), always sent: false lets the server clear
+	// a stale workers.gpu_share.
+	GPUShare bool `json:"gpu_share"`
 }
 
 // ServiceHeartbeat is Heartbeat for a service-mode worker: running and
 // services are always sent as lists ([] when empty), with services carrying
-// the status of each service the worker runs.
-func (c *Client) ServiceHeartbeat(ctx context.Context, running []string, services []model.ServiceReport, usage *model.WorkerUsage) (*model.HeartbeatResponse, error) {
-	req := serviceHeartbeatRequest{RunningTasks: running, Services: services}
+// the status of each service the worker runs, and gpuShare, whether the
+// worker shares GPUs, always sent.
+func (c *Client) ServiceHeartbeat(ctx context.Context, running []string, services []model.ServiceReport, usage *model.WorkerUsage, gpuShare bool) (*model.HeartbeatResponse, error) {
+	req := serviceHeartbeatRequest{RunningTasks: running, Services: services, GPUShare: gpuShare}
 	if req.RunningTasks == nil {
 		req.RunningTasks = []string{}
 	}

@@ -134,6 +134,47 @@ func TestResolveGPUAndServiceSettings(t *testing.T) {
 	}
 }
 
+func TestGPUShare_RequiresServiceMode(t *testing.T) {
+	_, err := resolveServiceSettings(Config{Runtime: "apptainer", GPUShare: true, GPU: GPUWorkerConfig{Enabled: true}}, "gpu01", "h1", fakeGPUs(2), 2)
+	if err == nil || err.Error() != GPUShareNeedsServiceMode {
+		t.Errorf("err = %v, want %q", err, GPUShareNeedsServiceMode)
+	}
+}
+
+func TestGPUShare_RequiresGPU(t *testing.T) {
+	_, err := resolveServiceSettings(Config{ServiceMode: true, Runtime: "apptainer", WorkerKey: "k", GPUShare: true}, "gpu01", "h1", nil, 2)
+	if err == nil || err.Error() != GPUShareNeedsGPU {
+		t.Errorf("err = %v, want %q", err, GPUShareNeedsGPU)
+	}
+}
+
+func TestGPUShare_RefusesZeroMemoryDevice(t *testing.T) {
+	cfg := Config{ServiceMode: true, Runtime: "apptainer", WorkerKey: "k", GPUShare: true, GPU: GPUWorkerConfig{Enabled: true}}
+	tests := []struct {
+		name    string
+		inv     []model.GPUInfo
+		wantErr string // "" = accepted
+	}{
+		{"memory known", fakeGPUs(2), ""},
+		{"zero total memory", []model.GPUInfo{{Index: 0, UUID: "GPU-a", MemTotalMB: 1000}, {Index: 1, UUID: "GPU-b"}}, "--gpu-share: GPU 1 reports no total memory"},
+		{"repeated uuid", []model.GPUInfo{{Index: 0, UUID: "GPU-a", MemTotalMB: 1000}, {Index: 1, UUID: "GPU-a", MemTotalMB: 1000}}, "--gpu-share: GPU 1 repeats UUID GPU-a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ledger, err := resolveGPUAndServiceSettings(cfg, "gpu01", "h1", tt.inv, 2)
+			if tt.wantErr == "" {
+				if err != nil || ledger == nil || ledger.size() != len(tt.inv) {
+					t.Errorf("= (ledger %v, %v), want a ledger of %d devices", ledger, err, len(tt.inv))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestClientRegister_ServiceMode(t *testing.T) {
 	for _, mode := range []bool{false, true} {
 		fs := newFakeServer(t, regRespOld)

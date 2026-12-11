@@ -87,6 +87,7 @@ func main() {
 	flag.StringVar(&servicePortRange, "service-port-range", worker.DefaultServicePortRange, "Ports given to services, LO-HI within 1024-65535, at least --concurrency of them (with --service-mode only)")
 	flag.StringVar(&cfg.AdvertiseHost, "advertise-host", "", "Host name or address reported for this worker's services (default: the hostname; with --service-mode only)")
 	flag.BoolVar(&cfg.KeepServices, "keep-services", false, "Leave running services running when the worker shuts down, and take them up again at its next start on the same --workdir (with --service-mode only; needs a server of GoWe 0.35.0 or later and a work directory no other worker process uses; see docs/tools/worker.md)")
+	flag.BoolVar(&cfg.GPUShare, "gpu-share", false, "Let services that declare gowe:Execution.gpu_memory share a GPU (with --service-mode and --gpu only; the server places them by declared memory; see docs/tools/worker.md)")
 
 	// Image directory for local SIF files.
 	flag.StringVar(&cfg.ImageDir, "image-dir", "", "Base directory for resolving relative .sif image paths in DockerRequirement")
@@ -244,6 +245,8 @@ func main() {
 	portLo, portHi, err := checkServiceModeFlags(serviceModeFlags{
 		serviceMode:      cfg.ServiceMode,
 		keepServices:     cfg.KeepServices,
+		gpuShare:         cfg.GPUShare,
+		gpu:              cfg.GPU.Enabled,
 		portRangeSet:     portRangeSet,
 		advertiseHostSet: advertiseHostSet,
 		portRange:        servicePortRange,
@@ -511,6 +514,7 @@ func main() {
 		"kept_task_dir_ttl", cfg.KeptTaskDirTTL,
 		"service_mode", cfg.ServiceMode,
 		"keep_services", cfg.KeepServices,
+		"gpu_share", cfg.GPUShare,
 	)
 
 	// Non-zero also when a newer process of this worker took up its row
