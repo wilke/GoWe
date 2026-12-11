@@ -53,7 +53,7 @@ func registration(mod func(w *model.Worker)) *model.Worker {
 		ID: "wrk_s", Name: "wrk_s", Hostname: "new-host.example", Group: svcGroup, State: model.WorkerStateOnline,
 		Runtime: model.RuntimeApptainer, Version: "v2", Labels: map[string]string{"restarted": "yes"},
 		Datasets: map[string]string{"ds": "/data"}, LastSeen: now, RegisteredAt: now, KeyID: "key-2",
-		HostID: "host-1", ServiceMode: true, PeerAddr: "192.0.2.7",
+		HostID: "host-1", ServiceMode: true, PeerAddr: "192.0.2.7", GPUShare: true,
 		GPUEnabled: true, GPUs: []model.GPUInfo{
 			{Index: 0, UUID: "GPU-0", Name: "H200", MemTotalMB: 141000},
 			{Index: 1, UUID: "GPU-1", Name: "H200", MemTotalMB: 141000},
@@ -66,13 +66,17 @@ func registration(mod func(w *model.Worker)) *model.Worker {
 	return w
 }
 
-// checkUnchanged fails unless the worker row wrk_s equals before and its
-// service svc is still RUNNING, charged one GPU, lost and missing.
+// checkUnchanged fails unless the worker row wrk_s equals before (gpu_share
+// included: registration sets it, resumableWorker does not) and its service
+// svc is still RUNNING, charged one GPU, lost and missing.
 func checkUnchanged(t *testing.T, st *SQLStore, before *model.Worker) {
 	t.Helper()
 	after, err := st.GetWorker(context.Background(), "wrk_s")
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Errorf("worker changed:\nbefore %+v\nafter  %+v (%v)", before, after, err)
+	}
+	if after != nil && after.GPUShare != before.GPUShare {
+		t.Errorf("gpu_share changed from %v to %v", before.GPUShare, after.GPUShare)
 	}
 	if tk := checkServiceRunning(t, st, "svc", "wrk_s", 1); tk.ServiceLostAt == nil || tk.ServiceMissingAt == nil {
 		t.Errorf("service lost %v, missing %v; want both kept", tk.ServiceLostAt, tk.ServiceMissingAt)
@@ -296,6 +300,36 @@ func TestResumeServiceWorker_GPUInventory(t *testing.T) {
 			}
 			if w, err := st.GetWorker(ctx, "wrk_s"); err != nil || w == nil || w.GPUs != nil || w.GPUEnabled {
 				t.Errorf("worker = %+v, %v; want no GPU inventory", w, err)
+			}
+		})
+	}
+}
+
+// A resume writes the registration's gpu_share, both ways, and keeps the
+// running service's gpu_assignment.
+func TestResume_WritesGPUShare(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		stored, offer bool
+	}{
+		{"0 to 1", false, true},
+		{"1 to 0", true, false},
+		{"1 stays 1", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			mustCreateWorker(t, st, resumableWorker(func(w *model.Worker) { w.GPUShare = tt.stored }))
+			seedRunningService(t, st, "svc", "wrk_s", 1, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 4096}})
+			got, err := st.ResumeServiceWorker(ctx, registration(func(w *model.Worker) { w.GPUShare = tt.offer }), "key-1")
+			if err != nil || got == nil || got.Outcome != ResumeOutcomeResumed {
+				t.Fatalf("ResumeServiceWorker = (%+v, %v), want resumed", got, err)
+			}
+			if w, err := st.GetWorker(ctx, "wrk_s"); err != nil || w == nil || w.GPUShare != tt.offer {
+				t.Errorf("gpu_share after resume = %+v (%v), want %v", w, err, tt.offer)
+			}
+			if tk := mustGetTask(t, st, "svc"); !reflect.DeepEqual(tk.GPUAssignment, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 4096}}) {
+				t.Errorf("service assignment after resume = %+v, want kept", tk.GPUAssignment)
 			}
 		})
 	}

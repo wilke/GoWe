@@ -71,6 +71,11 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// carry in X-Worker-Incarnation; a resume requires it. Optional:
 		// released workers never send it and get none.
 		Resumable bool `json:"resumable"`
+		// The worker asks the server to place its GPU services on devices
+		// by declared memory (gowe:Execution.gpu_memory); optional. Stored
+		// only when gpuShareRefusal finds nothing wrong, else dropped with a
+		// WARN (never a registration error).
+		GPUShare bool `json:"gpu_share"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -232,6 +237,14 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		}
 		worker.GPUs = gpus
 	}
+	if req.GPUShare {
+		if reason := gpuShareRefusal(req.ServiceMode, req.GPUEnabled, worker.HostID, worker.GPUs); reason != "" {
+			s.logger.Warn("worker registration: gpu_share not accepted; its services get whole GPUs",
+				"name", req.Name, "group", group, "reason", reason)
+		} else {
+			worker.GPUShare = true
+		}
+	}
 	// Bind the worker to the registering key. "none" is the anonymous context
 	// used when worker auth is disabled; leave those rows unbound ('') so they
 	// are adopted if auth is enabled later.
@@ -305,13 +318,13 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 			"max_cpus", capLog(worker.MaxCPUs), "max_mem_mb", capLog(worker.MaxMemMB),
 			"default_task_cores", capLog(worker.DefaultTaskCores), "default_task_ram_mb", capLog(worker.DefaultTaskRamMB),
 			"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
-			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode)
+			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode, "gpu_share", worker.GPUShare)
 	} else {
 		// Key ids only, never key material or the incarnation.
 		s.logger.Info("service-mode worker resumed under its worker id",
 			"id", worker.ID, "name", worker.Name, "group", worker.Group, "running_services", resume.RunningServices,
 			"previous_key_id", old.KeyID, "key_id", worker.KeyID, "was_online", resume.WasOnline,
-			"peer_addr", worker.PeerAddr)
+			"peer_addr", worker.PeerAddr, "gpu_share", worker.GPUShare)
 	}
 	s.warnGPUOverlap(r.Context(), worker)
 	// The caller is a worker, never a server admin or group manager: the
@@ -496,6 +509,35 @@ const (
 	// a log line (it may quote the data).
 	maxLoggedErrorLen = 256
 )
+
+// gpuShareRefusal is why a registration's gpu_share is not accepted, "" when
+// it is: the worker must be a service-mode GPU worker with a host id and a
+// non-empty (sanitised) GPU inventory whose every entry reports its total
+// memory and has a UUID no other entry has. CheckoutTask's share-row test
+// repeats the parts it can see on the stored row.
+func gpuShareRefusal(serviceMode, gpuEnabled bool, hostID string, gpus []model.GPUInfo) string {
+	switch {
+	case !serviceMode:
+		return "gpu_share requires service_mode"
+	case !gpuEnabled:
+		return "gpu_share requires gpu_enabled"
+	case hostID == "":
+		return "gpu_share requires a host id"
+	case len(gpus) == 0:
+		return "gpu_share requires a GPU inventory"
+	}
+	seen := make(map[string]bool, len(gpus))
+	for _, g := range gpus {
+		if g.MemTotalMB <= 0 {
+			return fmt.Sprintf("GPU %d (%s) reports no total memory", g.Index, g.UUID)
+		}
+		if seen[g.UUID] {
+			return fmt.Sprintf("GPU uuid %s appears more than once in the inventory", g.UUID)
+		}
+		seen[g.UUID] = true
+	}
+	return ""
+}
 
 // sanitizeWorkerGPUs drops entries with a negative index or an empty uuid,
 // keeps at most maxWorkerGPUs of the rest and truncates their strings to

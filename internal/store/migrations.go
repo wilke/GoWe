@@ -678,6 +678,23 @@ var alterStatements = []struct {
 		column:   "storage_token_purged_at",
 		alterSQL: "ALTER TABLE submissions ADD COLUMN storage_token_purged_at TEXT",
 	},
+	// gpu_assignment: the JSON array (model.GPUAssignment) of the GPU devices
+	// CheckoutTask gave a service checked out by a gpu_share worker row;
+	// written at checkout, kept when the task ends, counted only while
+	// RUNNING (NULL = none). Read in Go only, never parsed by SQL.
+	{
+		table:    "tasks",
+		column:   "gpu_assignment",
+		alterSQL: "ALTER TABLE tasks ADD COLUMN gpu_assignment TEXT",
+	},
+	// gpu_share = 1 for a service-mode worker whose registration declared
+	// GPU sharing and passed the server's checks: the server assigns the
+	// devices of its GPU services, by declared memory.
+	{
+		table:    "workers",
+		column:   "gpu_share",
+		alterSQL: "ALTER TABLE workers ADD COLUMN gpu_share INTEGER NOT NULL DEFAULT 0",
+	},
 }
 
 // migrate executes all schema DDL statements, alter migrations, and post-migration indexes.

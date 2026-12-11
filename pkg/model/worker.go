@@ -72,6 +72,8 @@ type Worker struct {
 	// (gowe:Service). CheckoutTask offers it service tasks only, and service
 	// tasks only to such workers.
 	ServiceMode bool `json:"service_mode,omitempty"`
+	// GPUShare: the server assigns this service-mode worker's GPU devices to services by declared memory (gowe:Execution.gpu_memory).
+	GPUShare bool `json:"gpu_share,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,

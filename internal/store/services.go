@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -121,6 +122,316 @@ func (s *SQLStore) overlappingServiceGPUs(ctx context.Context, tx *sqlTx, worker
 		return 0, fmt.Errorf("sum overlapping service GPUs: %w", err)
 	}
 	return sum, nil
+}
+
+// GPU sharing (CheckoutTask, gpu_share worker rows only). On a share row
+// the server knows the device of every service it starts, so it accounts
+// per GPU UUID instead of by count: each device is either held whole by one
+// service (exclusive) or holds shares whose declared memory (plus
+// model.GPUShareReserveMB, once per device) fits its total memory.
+
+// gpuShareUsageMaxAge is how old a worker's reported GPU usage
+// (workers.host_usage_at) may be for CheckoutTask to use it: a share is not
+// placed on a device whose reported free memory (total - used) is below the
+// share's declared memory.
+const gpuShareUsageMaxAge = 2 * time.Minute
+
+// gpuDevice is one GPU of a share row's inventory as gpuDeviceUsage found it.
+type gpuDevice struct {
+	uuid      string
+	totalMB   int64
+	exclusive bool  // held whole by a RUNNING service, or its holder is unknown
+	sharedMB  int64 // declared memory of the RUNNING shares on it
+	shares    int   // number of RUNNING shares on it
+	usedMB    int64 // fresh reported memory use; -1 = none
+}
+
+// free is the memory still available to shares.
+func (d *gpuDevice) free() int64 { return d.totalMB - model.GPUShareReserveMB - d.sharedMB }
+
+// shareFree is free, bounded by the fresh reported free memory (total -
+// used) when there is one: memory held by a process GoWe did not start.
+func (d *gpuDevice) shareFree() int64 {
+	f := d.free()
+	if d.usedMB >= 0 {
+		if r := d.totalMB - d.usedMB; r < f {
+			f = r
+		}
+	}
+	return f
+}
+
+// shareable: the device may take a share. A device that reports no total
+// memory (or one not above the reserve) is never shared.
+func (d *gpuDevice) shareable() bool { return !d.exclusive && d.totalMB > model.GPUShareReserveMB }
+
+// whole: the device may be given whole.
+func (d *gpuDevice) whole() bool { return !d.exclusive && d.shares == 0 }
+
+// gpuDevicePlan is the per-device usage of a share row, in inventory order.
+type gpuDevicePlan struct {
+	devs []*gpuDevice
+}
+
+// assign returns the devices a task needing k GPUs, memMB MiB on each (0 =
+// whole devices), gets on this row: nil when k <= 0 (no GPUs) and when it
+// does not fit. Whole devices are the first k free ones in inventory order
+// (the worker's own order); shares go to the devices that already hold a
+// share first (packing, so empty devices stay free for whole-GPU services),
+// then to the tightest fit, then in inventory order.
+func (p *gpuDevicePlan) assign(k int, memMB int64) []model.GPUAssignment {
+	if k <= 0 {
+		return nil
+	}
+	var picked []*gpuDevice
+	if memMB <= 0 {
+		for _, d := range p.devs {
+			if d.whole() {
+				picked = append(picked, d)
+			}
+		}
+	} else {
+		for _, d := range p.devs {
+			if d.shareable() && d.shareFree() >= memMB {
+				picked = append(picked, d)
+			}
+		}
+		sort.SliceStable(picked, func(i, j int) bool {
+			a, b := picked[i], picked[j]
+			if (a.shares > 0) != (b.shares > 0) {
+				return a.shares > 0
+			}
+			return a.shareFree() < b.shareFree()
+		})
+	}
+	if len(picked) < k {
+		return nil
+	}
+	out := make([]model.GPUAssignment, k)
+	for i, d := range picked[:k] {
+		out[i] = model.GPUAssignment{UUID: d.uuid}
+		if memMB > 0 {
+			out[i].MemMB = memMB
+		}
+	}
+	return out
+}
+
+// sqlFreeGate is CheckoutTask's free-capacity gate of a share row in SQL,
+// for the task expressions gpuRequest (devices) and gpuMem (MiB per device):
+// a task needing no GPU passes; a whole-GPU task when its devices are at
+// most the number of whole devices; a shared task of k devices when the
+// k-th largest shareFree among the shareable devices is at least its
+// memory, which is exactly when assign finds k devices. The figures are
+// server-computed integers inlined as literals (no binds).
+func (p *gpuDevicePlan) sqlFreeGate(gpuRequest, gpuMem string) string {
+	whole := 0
+	var frees []int64
+	for _, d := range p.devs {
+		if d.whole() {
+			whole++
+		}
+		if d.shareable() {
+			frees = append(frees, d.shareFree())
+		}
+	}
+	sort.Slice(frees, func(i, j int) bool { return frees[i] > frees[j] })
+	kth := "-1"
+	if len(frees) > 0 {
+		var b strings.Builder
+		b.WriteString("CASE " + gpuRequest)
+		for i, f := range frees {
+			fmt.Fprintf(&b, " WHEN %d THEN %d", i+1, f)
+		}
+		b.WriteString(" ELSE -1 END")
+		kth = b.String()
+	}
+	return fmt.Sprintf(`
+		   AND (%[1]s = 0
+		        OR (%[2]s = 0 AND %[1]s <= %[3]d)
+		        OR (%[2]s > 0 AND %[2]s <= %[4]s))`, gpuRequest, gpuMem, whole, kth)
+}
+
+// uniqueNonEmptyUUIDs reports whether every GPU of inventory (non-empty)
+// has a UUID and no UUID appears twice.
+func uniqueNonEmptyUUIDs(inventory []model.GPUInfo) bool {
+	if len(inventory) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(inventory))
+	for _, g := range inventory {
+		if g.UUID == "" || seen[g.UUID] {
+			return false
+		}
+		seen[g.UUID] = true
+	}
+	return true
+}
+
+// gpuDeviceUsage is the per-device usage of share row workerID on host
+// hostID (non-empty) with GPU inventory inventory (unique non-empty UUIDs),
+// read on tx, CheckoutTask's transaction. It looks at the RUNNING service
+// tasks of this row and of every other row of the same host, online or
+// offline (as overlappingServiceGPUs), that hold GPUs:
+//   - a task with a gpu_assignment holds exactly its devices: whole (mem_mb
+//     0, exclusive) or a share of mem_mb;
+//   - any other (checked out before the upgrade, or by a row without
+//     gpu_share) holds whole the devices its worker last reported for it
+//     (service_status gpus) when that list names charged_gpus distinct
+//     devices of its row's inventory; else every device of its row's
+//     inventory, as nothing tells which of them it has.
+//
+// A row whose inventory cannot be decoded shares nothing, with a WARN.
+// The row's reported GPU usage, when younger than gpuShareUsageMaxAge, bounds
+// what shares may still take (gpuDevice.shareFree).
+func (s *SQLStore) gpuDeviceUsage(ctx context.Context, tx *sqlTx, workerID, hostID string, inventory []model.GPUInfo) (*gpuDevicePlan, error) {
+	plan := &gpuDevicePlan{}
+	byUUID := make(map[string]*gpuDevice, len(inventory))
+	for _, g := range inventory {
+		d := &gpuDevice{uuid: g.UUID, totalMB: g.MemTotalMB, usedMB: -1}
+		plan.devs = append(plan.devs, d)
+		byUUID[g.UUID] = d
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT t.id, t.external_id, t.charged_gpus, t.gpu_assignment, t.service_status, w.gpus
+		 FROM tasks t JOIN workers w ON w.id = t.external_id
+		 WHERE t.state = 'RUNNING' AND t.executor_type = 'worker' AND t.is_service = 1
+		   AND (t.external_id = ? OR w.host_id = ?)
+		   AND (t.gpu_assignment IS NOT NULL OR t.charged_gpus > 0)`, workerID, hostID)
+	if err != nil {
+		return nil, fmt.Errorf("gpu device usage: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID, otherID string
+		var charged sql.NullInt64
+		var asgRaw, statusRaw, gpusRaw sql.NullString
+		if err := rows.Scan(&taskID, &otherID, &charged, &asgRaw, &statusRaw, &gpusRaw); err != nil {
+			return nil, fmt.Errorf("gpu device usage: scan: %w", err)
+		}
+		if asg := s.decodeGPUAssignment(taskID, asgRaw); len(asg) > 0 {
+			for _, a := range asg {
+				d := byUUID[a.UUID]
+				if d == nil {
+					continue
+				}
+				if a.MemMB <= 0 {
+					d.exclusive = true
+				} else {
+					d.sharedMB += a.MemMB
+					d.shares++
+				}
+			}
+			continue
+		}
+		// Legacy: the server did not record the devices.
+		if !gpusRaw.Valid || gpusRaw.String == "" {
+			continue
+		}
+		var theirs []model.GPUInfo
+		if err := json.Unmarshal([]byte(gpusRaw.String), &theirs); err != nil {
+			s.logger.Warn("sql", "op", "checkout_task_parse_other_worker_gpus", "worker_id", otherID, "error", err)
+			continue
+		}
+		theirSet := make(map[string]bool, len(theirs))
+		for _, g := range theirs {
+			if g.UUID != "" {
+				theirSet[g.UUID] = true
+			}
+		}
+		var reported []string
+		if statusRaw.Valid && statusRaw.String != "" {
+			var st model.ServiceStatus
+			if json.Unmarshal([]byte(statusRaw.String), &st) == nil {
+				seen := make(map[string]bool, len(st.GPUs))
+				for _, g := range st.GPUs {
+					if g.UUID == "" || !theirSet[g.UUID] || seen[g.UUID] {
+						reported = nil
+						break
+					}
+					seen[g.UUID] = true
+					reported = append(reported, g.UUID)
+				}
+			}
+		}
+		if charged.Valid && charged.Int64 > 0 && int64(len(reported)) == charged.Int64 {
+			for _, u := range reported {
+				if d := byUUID[u]; d != nil {
+					d.exclusive = true
+				}
+			}
+			continue
+		}
+		for _, d := range plan.devs {
+			if theirSet[d.uuid] {
+				d.exclusive = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("gpu device usage: %w", err)
+	}
+	rows.Close()
+
+	// The row's own reported GPU usage, only when fresh.
+	var usageRaw, usageAtRaw sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT host_usage, host_usage_at FROM workers WHERE id = ?`, workerID).
+		Scan(&usageRaw, &usageAtRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("gpu device usage: read usage: %w", err)
+	}
+	if usageRaw.Valid && usageRaw.String != "" && usageAtRaw.Valid && usageAtRaw.String != "" {
+		at, terr := parseTimeOrZero(usageAtRaw.String)
+		var u model.WorkerUsage
+		if terr == nil && !at.IsZero() && time.Since(at) < gpuShareUsageMaxAge && json.Unmarshal([]byte(usageRaw.String), &u) == nil {
+			for _, g := range u.GPUs {
+				if d := byUUID[g.UUID]; d != nil && g.MemUsedMB != nil && *g.MemUsedMB >= 0 {
+					d.usedMB = *g.MemUsedMB
+				}
+			}
+		}
+	}
+	return plan, nil
+}
+
+// marshalGPUAssignment is the tasks.gpu_assignment value of asg: its JSON
+// array, or nil (NULL) for none.
+func marshalGPUAssignment(asg []model.GPUAssignment) (*string, error) {
+	if len(asg) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(asg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gpu_assignment: %w", err)
+	}
+	doc := string(b)
+	return &doc, nil
+}
+
+// decodeGPUAssignment decodes a tasks.gpu_assignment value. NULL, an empty
+// value and JSON null are none; an undecodable value is logged and none.
+func (s *SQLStore) decodeGPUAssignment(taskID string, raw sql.NullString) []model.GPUAssignment {
+	if !raw.Valid || raw.String == "" {
+		return nil
+	}
+	var asg []model.GPUAssignment
+	if err := json.Unmarshal([]byte(raw.String), &asg); err != nil {
+		s.logger.Warn("ignoring an undecodable gpu_assignment", "task_id", taskID, "error", err)
+		return nil
+	}
+	return asg
+}
+
+// scanGPUAssignment decodes the tasks.gpu_assignment value raw into
+// task.GPUAssignment (decodeGPUAssignment's rules: an undecodable value is
+// logged and left nil, it never hides the task).
+func (s *SQLStore) scanGPUAssignment(task *model.Task, raw *string) {
+	if raw == nil {
+		return
+	}
+	if asg := s.decodeGPUAssignment(task.ID, sql.NullString{String: *raw, Valid: true}); len(asg) > 0 {
+		task.GPUAssignment = asg
+	}
 }
 
 // ServiceMissingStderr is the stderr of a RUNNING service task marked FAILED

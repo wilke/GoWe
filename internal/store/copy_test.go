@@ -182,8 +182,14 @@ func fillCopySource(t *testing.T, src *SQLStore) copyFixture {
 		t.Fatalf("give the hints task an attempt: %v", err)
 	}
 	archiveTask(t, src, hintsTask.ID, model.AttemptReasonRetry)
+	// tasks.gpu_assignment is copied (only checkout writes it).
+	if _, err := src.db.ExecContext(ctx, `UPDATE tasks SET gpu_assignment = ? WHERE id = ?`,
+		`[{"uuid":"GPU-0","mem_mb":24576}]`, hintsTask.ID); err != nil {
+		t.Fatalf("give the hints task a gpu_assignment: %v", err)
+	}
 
 	w := sampleWorker()
+	w.GPUShare = true // workers.gpu_share is copied
 	if err := src.CreateWorker(ctx, w); err != nil {
 		t.Fatalf("create worker: %v", err)
 	}
@@ -412,6 +418,13 @@ func checkCopy(t *testing.T, src, dst *SQLStore, fx copyFixture, pg bool) {
 		t.Fatalf("destination worker: %v", err)
 	}
 	same("worker", wS, wD)
+	if wD == nil || !wD.GPUShare {
+		t.Error("workers.gpu_share not copied")
+	}
+	if tD, err := dst.GetTask(ctx, fx.hintsTaskID); err != nil || tD == nil ||
+		!reflect.DeepEqual(tD.GPUAssignment, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 24576}}) {
+		t.Errorf("tasks.gpu_assignment not copied: %+v (%v)", tD, err)
+	}
 
 	kS, err := src.GetWorkerKeyByID(ctx, fx.workerKeyID)
 	if err != nil {

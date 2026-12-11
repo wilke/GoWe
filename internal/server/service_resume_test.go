@@ -1100,3 +1100,42 @@ func TestRegisterWorker_ResumeKeepsTwoStrikeClock(t *testing.T) {
 		t.Errorf("service = %s after a heartbeat omitting it past the grace window, want FAILED", tk.State)
 	}
 }
+
+// A service checked out by a gpu_share row carries its gpu_assignment in the
+// checkout answer and in GET /workers/{id}/services.
+func TestWorkerServices_CarriesGPUAssignment(t *testing.T) {
+	srv, st, _ := newResumeServer(t, nil)
+	id, _ := mustRegister(t, srv, "secretG1", resumeBody(map[string]any{
+		"gpu_share": true,
+		"gpus":      []map[string]any{{"index": 0, "uuid": "GPU-0", "name": "H200", "mem_total_mb": 98304}},
+	}))
+	ensureLiveSubmission(t, st, "sub_share")
+	tk := serviceTask("sub_share", "svc_share")
+	tk.RuntimeHints.WorkerGroup = "g1"
+	tk.RuntimeHints.GPUMemoryMB = 24576
+	if err := st.CreateTask(context.Background(), tk); err != nil {
+		t.Fatal(err)
+	}
+	want := []model.GPUAssignment{{UUID: "GPU-0", MemMB: 24576}}
+
+	w, env := keyedDo(t, srv, "secretG1", "GET", "/api/v1/workers/"+id+"/work", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("checkout = %d %s", w.Code, w.Body.String())
+	}
+	var got model.Task
+	if err := json.Unmarshal(env.Data, &got); err != nil || got.ID != "svc_share" || !reflect.DeepEqual(got.GPUAssignment, want) {
+		t.Fatalf("checkout answer = %s (%v), want svc_share with assignment %+v", env.Data, err, want)
+	}
+
+	w, env = keyedDo(t, srv, "secretG1", "GET", "/api/v1/workers/"+id+"/services", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("services = %d %s", w.Code, w.Body.String())
+	}
+	var services []model.AssignedService
+	if err := json.Unmarshal(env.Data, &services); err != nil || len(services) != 1 {
+		t.Fatalf("services = %s (%v), want one entry", env.Data, err)
+	}
+	if !reflect.DeepEqual(services[0].Task.GPUAssignment, want) {
+		t.Errorf("services entry assignment = %+v, want %+v", services[0].Task.GPUAssignment, want)
+	}
+}

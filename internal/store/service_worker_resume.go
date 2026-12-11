@@ -55,7 +55,7 @@ type ServiceWorkerResume struct {
 // registration values (hostname, state, runtime, labels, last_seen, GPU
 // fields and inventory, datasets, version, key_id, capacities, slots, cgroup
 // flags, default task charges, peer_addr, incarnation: NULL when w's is
-// empty), repeating the row conditions in the UPDATE's WHERE clause; clears
+// empty, gpu_share), repeating the row conditions in the UPDATE's WHERE clause; clears
 // service_lost_at of the row's RUNNING service tasks (as TouchWorker does)
 // and counts them. service_missing_at is kept: only a heartbeat that lists
 // the service clears it, so restarts cannot keep a dead service RUNNING. It
@@ -84,6 +84,10 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 	gpuEnabled := 0
 	if w.GPUEnabled {
 		gpuEnabled = 1
+	}
+	gpuShare := 0
+	if w.GPUShare {
+		gpuShare = 1
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -140,7 +144,7 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 		`UPDATE workers SET hostname=?, state=?, runtime=?, labels=?, last_seen=?, gpu_enabled=?, gpu_device=?,
 		     datasets=?, version=?, key_id=?, max_cpus=?, max_mem_mb=?, host_cpus=?, host_mem_mb=?, slots=?,
 		     cgroup_cpu=?, cgroup_memory=?, gpus=?, default_task_cores=?, default_task_ram_mb=?, peer_addr=?,
-		     incarnation=?
+		     incarnation=?, gpu_share=?
 		 WHERE `+rowCond,
 		append([]any{
 			w.Hostname, string(w.State), string(w.Runtime), string(labelsJSON), formatTime(w.LastSeen),
@@ -149,7 +153,7 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 			nullableInt(w.HostCPUs), nullableInt(w.HostMemMB), nullableInt(w.Slots),
 			nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 			nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB), w.PeerAddr,
-			nullableText(w.Incarnation),
+			nullableText(w.Incarnation), gpuShare,
 		}, rowArgs...)...,
 	)
 	if err != nil {

@@ -79,7 +79,9 @@ type Task struct {
 	// not count GPUs: a worker then cannot rely on the server to keep its
 	// concurrent tasks within its GPUs.
 	ChargedGPUs *int `json:"charged_gpus,omitempty"`
-	// GPUAssignment names the devices the server gave the task. Not used yet.
+	// GPUAssignment names the devices the server gave the task at checkout
+	// (tasks.gpu_assignment): set only for a service checked out by a
+	// gpu_share worker row; nil otherwise. Same lifecycle as ChargedGPUs.
 	GPUAssignment []GPUAssignment `json:"gpu_assignment,omitempty"`
 
 	// IsService is tasks.is_service, set by the store on read: the task was
