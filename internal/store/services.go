@@ -647,6 +647,10 @@ const (
 // redaction its worker applied to the log tail before reporting it. A row
 // whose hints cannot be parsed or decrypted, or whose token cannot be
 // decrypted, is still listed, without a reason (logged).
+//
+// A QUEUED service without such a reason gets a wait reason, computed after
+// the page is read (serviceWaitReasons): why no worker takes it now, as far
+// as the workers of its group tell.
 func (s *SQLStore) ListServices(ctx context.Context, opts model.ServiceListOptions) ([]model.ServiceListEntry, error) {
 	opts.Clamp()
 	s.logger.Debug("sql", "op", "list_services", "include_ended", opts.IncludeEnded, "limit", opts.Limit)
@@ -707,6 +711,7 @@ func (s *SQLStore) ListServices(ctx context.Context, opts model.ServiceListOptio
 	defer rows.Close()
 
 	out := []model.ServiceListEntry{}
+	var waits []serviceWait
 	for rows.Next() {
 		var (
 			e                                   model.ServiceListEntry
@@ -833,11 +838,16 @@ func (s *SQLStore) ListServices(ctx context.Context, opts model.ServiceListOptio
 			}
 			e.Reason = model.ServiceReason(detail, stderr, exitCode, secrets)
 		}
+		if e.TaskState == model.TaskStateQueued && hints != nil {
+			waits = append(waits, serviceWait{idx: len(out), group: e.WorkerGroup, hints: hints})
+		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list services: %w", err)
 	}
+	rows.Close()
+	s.serviceWaitReasons(ctx, out, waits)
 	return out, nil
 }
 

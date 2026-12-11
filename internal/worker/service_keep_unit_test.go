@@ -474,20 +474,23 @@ func TestAdoptedHandle_Alive(t *testing.T) {
 }
 
 // A tracker that starts with the ready time of a service taken up after a
-// restart turns unhealthy after failure_threshold failed checks, without a
-// good one first.
+// restart is ready at once, and turns unhealthy after failure_threshold
+// failed checks, without a good one first.
 func TestHealthTracker_ReadyBeforeTurnsUnhealthy(t *testing.T) {
 	tr := newHealthTracker(2)
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	tr.readyAt = &at
+	tr.resumeReady(at)
+	if tr.state != model.ServiceStateReady || !tr.everReady() {
+		t.Errorf("resumed tracker: %s (ever ready %v), want ready", tr.state, tr.everReady())
+	}
 	now := at.Add(time.Hour)
-	if s, _ := tr.observe(false, now); s != model.ServiceStateStarting {
-		t.Errorf("after 1 failed check: %s, want starting", s)
+	if s, changed := tr.observe(false, now); s != model.ServiceStateReady || changed {
+		t.Errorf("after 1 failed check: %s (changed %v), want still ready", s, changed)
 	}
 	if s, changed := tr.observe(false, now); s != model.ServiceStateUnhealthy || !changed {
 		t.Errorf("after 2 failed checks: %s (changed %v), want unhealthy", s, changed)
 	}
-	if s, _ := tr.observe(true, now); s != model.ServiceStateReady || !tr.readyAt.Equal(at) {
+	if s, changed := tr.observe(true, now); s != model.ServiceStateReady || !changed || !tr.readyAt.Equal(at) {
 		t.Errorf("after a good check: %s ready_at %v, want ready and the earlier ready_at", s, tr.readyAt)
 	}
 	// Without a ready time the old rule: starting until the first good check.

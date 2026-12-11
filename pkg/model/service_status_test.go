@@ -244,7 +244,14 @@ func TestLine_MemBudget(t *testing.T) {
 			if got := st.Line(now); got != tt.want {
 				t.Errorf("Line = %q, want %q", got, tt.want)
 			}
+			// The lists' GPU column (gowe services, the /services page).
+			if got, want := ServiceGPUText(tt.gpus), strings.TrimPrefix(tt.want, "ready  GPUs "); got != want {
+				t.Errorf("ServiceGPUText = %q, want %q", got, want)
+			}
 		})
+	}
+	if got := ServiceGPUText(nil); got != "" {
+		t.Errorf("ServiceGPUText(nil) = %q, want empty", got)
 	}
 }
 

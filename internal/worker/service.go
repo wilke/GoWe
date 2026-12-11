@@ -576,23 +576,34 @@ func (w *Worker) serviceGPUs(gpu GPUConfig, hold *gpuHold) []model.ServiceGPU {
 // that was hashed (launched instead of re-resolving, so the reported digest
 // is the launched file's); both empty for a registry image or when the file
 // cannot be resolved or read (logged; Apptainer then reports the problem).
-func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest, resolved string) {
+// An absolute resolved path that does not exist or is not a regular file is
+// an error naming the path and --image-dir: the service is not launched.
+func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest, resolved string, err error) {
 	ref := cwltool.GetDockerImage(tool)
 	if !strings.HasSuffix(ref, ".sif") {
-		return "", ""
+		return "", "", nil
 	}
 	path := toolexec.ResolveApptainerImage(ref, w.imageDir)
+	if filepath.IsAbs(path) {
+		fi, serr := os.Stat(path)
+		switch {
+		case errors.Is(serr, os.ErrNotExist):
+			return "", "", fmt.Errorf("service image %s does not exist (image %q, worker --image-dir %q)", path, ref, w.imageDir)
+		case serr == nil && !fi.Mode().IsRegular():
+			return "", "", fmt.Errorf("service image %s is not a regular file (image %q, worker --image-dir %q)", path, ref, w.imageDir)
+		}
+	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		w.logger.Warn("service image not resolved; no image digest reported", "task_id", taskID, "image", path, "error", err)
-		return "", ""
+		return "", "", nil
 	}
 	d, err := w.imageDigests.digest(real)
 	if err != nil {
 		w.logger.Warn("service image not hashed; no image digest reported", "task_id", taskID, "image", real, "error", err)
-		return "", ""
+		return "", "", nil
 	}
-	return d, real
+	return d, real, nil
 }
 
 // serviceRefusal is the error a service task is refused with before
@@ -700,7 +711,11 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	}
 	prep = nil
 
-	imageSHA, resolvedImage := w.serviceImage(task.ID, tool)
+	imageSHA, resolvedImage, err := w.serviceImage(task.ID, tool)
+	if err != nil {
+		w.logger.Warn("service not started: image not found", "task_id", task.ID, "error", err)
+		return w.reportFailure(ctx, task, err)
+	}
 	if resolvedImage != "" {
 		cfg.ResolvedImage = resolvedImage
 	}
@@ -894,8 +909,8 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 	checker := newHealthChecker(spec.Scheme, port, spec.Health)
 	tracker := newHealthTracker(spec.Health.FailureThreshold)
 	if opts.readyAt != nil {
-		at := opts.readyAt.UTC()
-		tracker.readyAt = &at
+		// Ready before a worker restart: still ready until checks fail.
+		tracker.resumeReady(*opts.readyAt)
 	}
 	launched := time.Now()
 	if !opts.launchedAt.IsZero() {

@@ -1329,6 +1329,13 @@ Response (`data`):
   once a task has ended its hints are scrubbed, so for an ended service the reason relies on the redaction its worker
   applied to the log tail before reporting it. A task whose stored hints cannot be read shows no reason. Tokens, the
   storage credential, the environment, the tool document and full stderr are never part of the answer.
+- For a `QUEUED` service without such a reason, `reason` says why no worker takes it now, computed when the list is
+  read from the online service-mode workers of its group and the checkout's own GPU accounting, the first that
+  applies of: no online service-mode worker in the group; none with its `prestage` dataset(s); it declares
+  `gpu_memory` but no online worker of the group shares GPUs (`--gpu-share`); every such worker is full (no free
+  slot); no GPU with enough free memory for the share (naming the declared and the largest free amount), no GPU that
+  can take a share, or no free whole GPU. When none of these applies (the checkout has other gates: cores, memory,
+  container runtime) it is `no worker can take it now`.
 - A service task whose submission row is gone (the case force release handles for admins only) is listed to server
   admins only.
 

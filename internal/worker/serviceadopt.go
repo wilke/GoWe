@@ -670,8 +670,11 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		stillOurs:   h.verified,
 	}
 	if st.ReadyAt != nil {
+		// Ready before the restart: reported ready from the first heartbeat,
+		// with its recorded ready_at (superviseService's tracker agrees).
 		at := st.ReadyAt.UTC()
 		entry.readyAt = &at
+		entry.state = model.ServiceStateReady
 	}
 	if err := w.services.adopt(task.ID, entry); err != nil {
 		_ = h.Close()

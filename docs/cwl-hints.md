@@ -92,6 +92,10 @@ hints:
   step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
+- Include the CUDA context in `gpu_memory`: every process adds its own context on the device, about 0.6 GiB more
+  than it allocates (measured: a probe declaring 8192 MiB used 8756 MiB on a 143771 MiB card, the fraction being taken
+  over the device's total). Declare about 0.6 GiB more than the model needs, more for frameworks with larger contexts.
+  The server's 1 GiB reserve per device covers the overhead of only about two services.
 - Placing services on a GPU by declared memory needs a `--gpu-share` worker (see
   [Sharing a GPU between services](tools/worker.md#sharing-a-gpu-between-services)) and a server of the same release.
   `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`). The server hands a service with `gpu_memory` only to a

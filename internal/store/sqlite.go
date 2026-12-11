@@ -3571,8 +3571,7 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	// count gate is off (three shares of one device are three charged_gpus)
 	// and plan decides what fits and which devices a task gets. Every other
 	// row keeps the count rule above.
-	shareRow := workerGPUShare && workerServiceMode && workerGPUEnabled &&
-		workerGPUCap != nil && workerHostID != "" && uniqueNonEmptyUUIDs(workerGPUs)
+	shareRow := isGPUShareRow(workerGPUShare, workerServiceMode, workerGPUEnabled, workerGPUCap, workerHostID, workerGPUs)
 	var plan *gpuDevicePlan
 	var capGPUs, freeGPUs, drainGPUs *int64
 	switch {

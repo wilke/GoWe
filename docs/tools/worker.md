@@ -1118,6 +1118,12 @@ a service waits (at most 60 s, as for whole devices) while other services of the
 MiB, free 143157 MiB with nothing running). The server keeps 1 GiB per device back for it, and the start check below
 compares the declared amount with nvidia-smi's `memory.free`.
 
+**CUDA context.** Each service process also adds its own CUDA context on the device, about 0.6 GiB on top of what it
+allocates: a probe declaring 8192 MiB (fraction taken over the device's total) used 8756 MiB on a 143771 MiB card.
+`gpu_memory` should include it: declare about 0.6 GiB more than the model needs, more for frameworks with larger
+contexts. The 1 GiB per-device reserve covers the overhead of only about two services; with more shares on a device,
+undeclared contexts eat into the neighbours' memory.
+
 **What is enforced, and what is not.** GoWe enforces the *declared* amounts: placement, the worker's accounting and
 the start check below. It does **not** limit what a service actually allocates. Apptainer `--nv` exposes every device
 of the host and `CUDA_VISIBLE_DEVICES` is advisory (see *Isolation* above); nothing stops a service from using more

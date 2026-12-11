@@ -1792,6 +1792,65 @@ func TestStartCheck_FailureReportedBeforeLaunch(t *testing.T) {
 	_ = run.stop()
 }
 
+// A service whose local .sif image does not resolve to a regular file is
+// reported FAILED naming the path and --image-dir, never launched; its port
+// and devices are free again. An existing image launches as before.
+func TestService_MissingImageFailsBeforeLaunch(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(t *testing.T, w *Worker)
+		want   string // "" = launched and ready
+	}{
+		{"image dir one level too deep", func(t *testing.T, w *Worker) {
+			w.imageDir = filepath.Join(w.imageDir, "containers")
+		}, "fake-model.sif does not exist"},
+		{"image path is a directory", func(t *testing.T, w *Worker) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "fake-model.sif"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			w.imageDir = dir
+		}, "fake-model.sif is not a regular file"},
+		{"existing image", func(t *testing.T, w *Worker) {}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shrinkServiceTimers(t)
+			stub := installFakeModelApptainer(t)
+			task := sharedServiceTask("svc_img", 24576, model.GPUAssignment{UUID: "GPU-a", MemMB: 24576})
+			fs := newFakeServer(t, regRespShare, task)
+			var reads atomic.Int32
+			w := shareServiceWorker(t, fs, true, &reads, plentyFree)
+			tt.mutate(t, w)
+			run := startWorker(t, w)
+			defer func() { _ = run.stop() }()
+			if tt.want == "" {
+				readyReport(t, fs, "svc_img")
+				return
+			}
+			waitLong(t, "report", func() bool { _, ok := fs.result("svc_img"); return ok })
+			res, _ := fs.result("svc_img")
+			if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, tt.want) ||
+				!strings.Contains(res.Stderr, "--image-dir \""+w.imageDir+"\"") {
+				t.Errorf("result = %s %q, want FAILED with %q and the image dir", res.State, res.Stderr, tt.want)
+			}
+			if len(stubPIDs(stub)) != 0 {
+				t.Error("the service was launched without its image")
+			}
+			if reads.Load() != 0 {
+				t.Errorf("%d memory readings, want none before the image check", reads.Load())
+			}
+			waitFor(t, "task goroutine done", func() bool { return len(w.active.ids()) == 0 })
+			if s, _ := registryState(w, "svc_img"); s != "" {
+				t.Errorf("registry still holds the service (state %q)", s)
+			}
+			if err := w.gpuLedger.hold(whole("GPU-a")); err != nil {
+				t.Errorf("GPU-a after the refusal: %v", err)
+			}
+		})
+	}
+}
+
 // A whole-GPU service never reads the GPU memory, even when the reading
 // would fail.
 func TestStartCheck_SkippedForWholeGPU(t *testing.T) {

@@ -616,6 +616,53 @@ func TestKeepServices_Adoption(t *testing.T) {
 		_ = run.stop()
 	})
 
+	// A service that was ready before (ready_at in its state file) is
+	// reported ready from the first heartbeat, with that ready_at, and turns
+	// unhealthy once failure_threshold checks fail (nothing listens on its
+	// port); one never ready is starting.
+	t.Run("first reported state: ready with ready_at, starting without", func(t *testing.T) {
+		e := setup(t)
+		cmdR, _ := startGroupLeader(t)
+		cmdS, _ := startGroupLeader(t)
+		st := keptState(t, e.w, "svc_wasready", cmdR.Process.Pid, e.lo)
+		readyAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		st.LaunchedAt = readyAt.Add(-time.Minute)
+		st.ReadyAt = &readyAt
+		if err := writeServiceState(serviceStateDir(e.w.workDir), st); err != nil {
+			t.Fatal(err)
+		}
+		keptState(t, e.w, "svc_neverready", cmdS.Process.Pid, e.lo+1)
+		e.fs.assigned = []model.AssignedService{assignedService("svc_wasready"), assignedService("svc_neverready")}
+		var first atomic.Value // []byte
+		var once sync.Once
+		e.fs.setOnHeartbeat(func(body []byte) { once.Do(func() { first.Store(append([]byte(nil), body...)) }) })
+		run := startWorker(t, e.w)
+		defer func() { _ = run.stop() }()
+		waitLong(t, "the first heartbeat", func() bool { return first.Load() != nil })
+		_, services := heartbeatBody(first.Load().([]byte))
+		got := map[string]model.ServiceReport{}
+		for _, s := range services {
+			got[s.TaskID] = s
+		}
+		if r := got["svc_wasready"]; r.State != model.ServiceStateReady || r.ReadyAt == nil || !r.ReadyAt.Equal(readyAt) {
+			t.Errorf("first report of the service ready before = %s ready_at %v, want ready with %v", r.State, r.ReadyAt, readyAt)
+		}
+		if r := got["svc_neverready"]; r.State != model.ServiceStateStarting || r.ReadyAt != nil {
+			t.Errorf("first report of the service never ready = %s ready_at %v, want starting", r.State, r.ReadyAt)
+		}
+		waitLong(t, "the service ready before reported unhealthy", func() bool {
+			for _, s := range e.fs.lastServices() {
+				if s.TaskID == "svc_wasready" && s.State == model.ServiceStateUnhealthy {
+					return s.ReadyAt != nil && s.ReadyAt.Equal(readyAt)
+				}
+			}
+			return false
+		})
+		if strings.Contains(e.logs.String(), "service ready") && strings.Contains(e.logs.String(), "from=starting") {
+			t.Errorf("the service ready before went through starting:\n%s", e.logs.String())
+		}
+	})
+
 	t.Run("no free slot: stopped, FAILED", func(t *testing.T) {
 		shrinkServiceTimers(t)
 		setHook(t, &adoptedPollInterval, 20*time.Millisecond)
