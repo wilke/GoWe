@@ -176,6 +176,101 @@ func TestCheckServicePortInput(t *testing.T) {
 	}
 }
 
+func TestCheckServiceFractionInput(t *testing.T) {
+	tool := &Tool{ID: "srv", Inputs: []ToolInput{
+		{ID: "port", Type: "int"}, {ID: "frac", Type: "float"}, {ID: "dbl", Type: "double"},
+		{ID: "opt", Type: "float?"}, {ID: "name", Type: "string"},
+	}}
+	tests := []struct {
+		name    string
+		tool    *Tool
+		input   string
+		wantErr string
+	}{
+		{"float", tool, "frac", ""},
+		{"double", tool, "dbl", ""},
+		{"not set", tool, "", ""},
+		{"optional float", tool, "opt", `must name an input of type float or double, it is "float?"`},
+		{"string", tool, "name", `it is "string"`},
+		{"missing input", tool, "nope", `"nope" is not an input of tool "srv"`},
+		{"no tool", nil, "frac", "must be a CommandLineTool"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckServiceFractionInput(tt.tool, &ServiceSpec{PortInput: "port", GPUMemoryFractionInput: tt.input})
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+	if err := CheckServiceFractionInput(tool, nil); err != nil {
+		t.Errorf("nil spec: %v", err)
+	}
+	// The fraction input must also differ from the port input.
+	s := &ServiceSpec{PortInput: "port", GPUMemoryFractionInput: "port"}
+	s.ApplyDefaults()
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "must differ from port_input") {
+		t.Errorf("Validate with fraction == port: %v", err)
+	}
+	for _, v := range []string{"a b", "fraktionä"} {
+		s := &ServiceSpec{PortInput: "port", GPUMemoryFractionInput: v}
+		s.ApplyDefaults()
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "printable ASCII") {
+			t.Errorf("Validate with fraction %q: %v", v, err)
+		}
+	}
+	ok := &ServiceSpec{PortInput: "port", GPUMemoryFractionInput: "frac"}
+	ok.ApplyDefaults()
+	if err := ok.Validate(); err != nil {
+		t.Errorf("Validate with a valid fraction input: %v", err)
+	}
+}
+
+func TestValidateServiceWorkflow_FractionNeedsGPUMemory(t *testing.T) {
+	addFrac := func(w *Workflow, typ string, mem int64) {
+		w.Steps[0].ToolInline.Inputs = append(w.Steps[0].ToolInline.Inputs, ToolInput{ID: "frac", Type: typ})
+		w.Steps[0].Hints.Service.GPUMemoryFractionInput = "frac"
+		w.Steps[0].Hints.GPUMemoryMB = mem
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Workflow)
+		wantErr string
+	}{
+		{"fraction with gpu_memory", func(w *Workflow) { addFrac(w, "float", 24576) }, ""},
+		{"fraction without gpu_memory", func(w *Workflow) { addFrac(w, "float", 0) },
+			"gpu_memory_fraction_input requires gowe:Execution.gpu_memory"},
+		{"fraction input of the wrong type", func(w *Workflow) { addFrac(w, "int", 1024) },
+			"must name an input of type float or double"},
+		{"gpu_memory without fraction", func(w *Workflow) { w.Steps[0].Hints.GPUMemoryMB = 1024 }, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := serviceWorkflow()
+			tt.mutate(wf)
+			_, isService, err := ValidateServiceWorkflow(wf)
+			if !isService {
+				t.Fatal("not recognised as a service workflow")
+			}
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // serviceWorkflow returns a valid one-step service workflow.
 func serviceWorkflow() *Workflow {
 	return &Workflow{

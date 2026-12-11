@@ -1715,6 +1715,9 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 	if err := checkServicePlacement(graph); err != nil {
 		return nil, err
 	}
+	if err := checkGPUMemoryPlacement(graph); err != nil {
+		return nil, err
+	}
 
 	// Convert inputs.
 	for id, inp := range wf.Inputs {
@@ -1843,6 +1846,12 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 			if err := model.CheckServicePortInput(ms.ToolInline, ms.Hints.Service); err != nil {
 				return nil, fmt.Errorf("step %s: %w: %w", stepID, ErrInvalidServiceHint, err)
 			}
+			if err := model.CheckServiceFractionInput(ms.ToolInline, ms.Hints.Service); err != nil {
+				return nil, fmt.Errorf("step %s: %w: %w", stepID, ErrInvalidServiceHint, err)
+			}
+		}
+		if ms.Hints != nil && ms.Hints.GPUMemoryMB > 0 && ms.Hints.Service == nil {
+			return nil, fmt.Errorf("step %s: %w: gowe:Execution.gpu_memory is only valid on a gowe:Service tool", stepID, ErrInvalidExecutionHint)
 		}
 
 		// Compute DependsOn from source references.
@@ -1927,6 +1936,9 @@ func convertTool(ct *cwl.CommandLineTool, namespaces map[string]string) (*model.
 	}
 	if hints != nil && hints.Service != nil {
 		if err := model.CheckServicePortInput(t, hints.Service); err != nil {
+			return nil, fmt.Errorf("tool %s: %w: %w", ct.ID, ErrInvalidServiceHint, err)
+		}
+		if err := model.CheckServiceFractionInput(t, hints.Service); err != nil {
 			return nil, fmt.Errorf("tool %s: %w: %w", ct.ID, ErrInvalidServiceHint, err)
 		}
 	}
@@ -2314,6 +2326,8 @@ func rejectExecutionUnderRequirements(where string, requirements map[string]any)
 //     sets them, otherwise the tool's value stands.
 //   - GPUs: the larger count (a step's plain gpu: true must not lower a
 //     tool's gpu_count).
+//   - GPUMemoryMB (gowe:Execution.gpu_memory): the step's value wins when
+//     it sets one, even a lower one (unlike GPUs).
 //   - Service (gowe:Service): like the routing fields, the step's spec,
 //     as a whole, wins when it sets one; otherwise the tool's stands.
 //
@@ -2346,6 +2360,9 @@ func mergeStepHints(tool, step *model.StepHints) *model.StepHints {
 	}
 	if step.GPUs > out.GPUs {
 		out.GPUs = step.GPUs
+	}
+	if step.GPUMemoryMB > 0 {
+		out.GPUMemoryMB = step.GPUMemoryMB
 	}
 	if out.GPUs > 0 {
 		out.RequiresGPU = true
@@ -2400,9 +2417,19 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		if raw, ok := goweMap["gpu_count"]; ok {
 			n, err := positiveIntValue(raw)
 			if err != nil {
-				return nil, fmt.Errorf("gowe:Execution.gpu_count must be an integer >= 1: %w", err)
+				return nil, fmt.Errorf("%w: gowe:Execution.gpu_count must be an integer >= 1: %w", ErrInvalidExecutionHint, err)
 			}
 			h.GPUs = n
+		}
+		if raw, ok := goweMap[gpuMemoryKey]; ok {
+			mb, err := model.ParseGPUMemory(raw)
+			if err != nil {
+				return nil, fmt.Errorf("%w: gowe:Execution.%w", ErrInvalidExecutionHint, err)
+			}
+			h.GPUMemoryMB = mb
+			if h.GPUs == 0 {
+				h.GPUs = 1
+			}
 		}
 		if inject, ok := goweMap["inject_bvbrc_token"].(bool); ok && inject {
 			h.InjectBVBRCToken = true
@@ -2487,10 +2514,96 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 
 	if h.BVBRCAppID == "" && h.ExecutorType == "" && h.DockerImage == "" && h.WorkerGroup == "" &&
 		len(h.RequiredDatasets) == 0 && len(h.SecretEnv) == 0 && !h.InjectSecrets && !h.InjectBVBRCToken &&
-		!h.RequiresGPU && h.GPUs == 0 && h.Service == nil {
+		!h.RequiresGPU && h.GPUs == 0 && h.GPUMemoryMB == 0 && h.Service == nil {
 		return nil, nil
 	}
 	return &h, nil
+}
+
+// gpuMemoryKey is the gowe:Execution key that declares a service's GPU
+// memory per GPU.
+const gpuMemoryKey = "gpu_memory"
+
+// ErrInvalidExecutionHint is wrapped by the registration errors of a wrongly
+// valued or misplaced gowe:Execution key (gpu_count, gpu_memory): the
+// author's mistake, answered with 400.
+var ErrInvalidExecutionHint = errors.New("invalid gowe:Execution hint")
+
+// hasGPUMemory reports whether a hints map declares gowe:Execution.gpu_memory.
+func hasGPUMemory(hints map[string]any) bool {
+	m, ok := executionHintMap(hints)
+	if !ok {
+		return false
+	}
+	_, ok = m[gpuMemoryKey]
+	return ok
+}
+
+func gpuMemoryPlacementErr(format string, args ...any) error {
+	return fmt.Errorf("%w: gowe:Execution.gpu_memory %s", ErrInvalidExecutionHint, fmt.Sprintf(format, args...))
+}
+
+// checkGPUMemoryPlacement refuses gowe:Execution.gpu_memory declared
+// anywhere but on a CommandLineTool run by a step of the top-level
+// workflow, or on such a step: on the workflow itself, on an ExpressionTool,
+// on a tool no top-level step runs, and anywhere inside a sub-workflow.
+// (That it needs a gowe:Service is checked after the hints are merged.)
+func checkGPUMemoryPlacement(graph *cwl.GraphDocument) error {
+	if graph == nil || graph.Workflow == nil {
+		return nil
+	}
+	if hasGPUMemory(graph.Workflow.Hints) {
+		return gpuMemoryPlacementErr("is declared on the workflow; declare it on the CommandLineTool or its step")
+	}
+	topLevel := make(map[string]bool, len(graph.Workflow.Steps))
+	for _, st := range graph.Workflow.Steps {
+		topLevel[strings.TrimPrefix(st.Run, "#")] = true
+	}
+	for id, t := range graph.Tools {
+		if t != nil && hasGPUMemory(t.Hints) && !topLevel[id] {
+			return gpuMemoryPlacementErr("is declared on tool %s, which no step of the top-level workflow runs", id)
+		}
+	}
+	for id, et := range graph.ExpressionTools {
+		if et != nil && hasGPUMemory(et.Hints) {
+			return gpuMemoryPlacementErr("is declared on ExpressionTool %s; it is only valid on a gowe:Service CommandLineTool", id)
+		}
+	}
+	return checkSubWorkflowGPUMemory(graph.SubWorkflows)
+}
+
+// checkSubWorkflowGPUMemory refuses gowe:Execution.gpu_memory anywhere
+// inside a sub-workflow, at any depth (as checkSubWorkflowServices).
+func checkSubWorkflowGPUMemory(subs map[string]*cwl.GraphDocument) error {
+	for id, sub := range subs {
+		if sub == nil {
+			continue
+		}
+		if sub.Workflow != nil {
+			if hasGPUMemory(sub.Workflow.Hints) {
+				return gpuMemoryPlacementErr("is declared on sub-workflow %s; a service cannot run inside a sub-workflow", id)
+			}
+			for stepID, st := range sub.Workflow.Steps {
+				if hasGPUMemory(st.Hints) {
+					return gpuMemoryPlacementErr("is declared on step %s of sub-workflow %s; a service cannot run inside a sub-workflow", stepID, id)
+				}
+			}
+		}
+		for toolID, t := range sub.Tools {
+			if t != nil && hasGPUMemory(t.Hints) {
+				return gpuMemoryPlacementErr("is declared on tool %s of sub-workflow %s; a service cannot run inside a sub-workflow", toolID, id)
+			}
+		}
+		for toolID, et := range sub.ExpressionTools {
+			if et != nil && hasGPUMemory(et.Hints) {
+				return gpuMemoryPlacementErr("is declared on ExpressionTool %s of sub-workflow %s", toolID, id)
+			}
+		}
+		if err := checkSubWorkflowGPUMemory(sub.SubWorkflows); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // serviceHintClass is the hints/requirements key of the gowe:Service
@@ -2548,6 +2661,8 @@ func parseServiceHint(hints, requirements map[string]any) (*model.ServiceSpec, e
 			spec.StopGraceSeconds, err = serviceInt(key, v)
 		case "weights_checksum":
 			spec.WeightsChecksum, err = serviceString(key, v)
+		case "gpu_memory_fraction_input":
+			spec.GPUMemoryFractionInput, err = serviceNonEmptyString(key, v)
 		case "health":
 			err = parseServiceHealth(v, &spec.Health)
 		default:

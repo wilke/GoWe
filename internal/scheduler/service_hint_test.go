@@ -280,6 +280,64 @@ func TestCreateTaskFromStep_ServicePropagation(t *testing.T) {
 	}
 }
 
+// A service task carries the step's gpu_memory; a task without a service
+// never does.
+func TestServiceTask_CarriesGPUMemory(t *testing.T) {
+	spec := func() *model.ServiceSpec {
+		s := &model.ServiceSpec{PortInput: "port"}
+		s.ApplyDefaults()
+		return s
+	}
+	tests := []struct {
+		name  string
+		hints *model.StepHints
+		want  int64
+	}{
+		{"service with gpu_memory", &model.StepHints{WorkerGroup: "gpu", GPUs: 2, GPUMemoryMB: 24576, Service: spec()}, 24576},
+		{"service without gpu_memory", &model.StepHints{WorkerGroup: "gpu", GPUs: 1, Service: spec()}, 0},
+		{"gpu_memory without a service", &model.StepHints{WorkerGroup: "gpu", GPUs: 1, GPUMemoryMB: 24576}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sched, _ := testSetup(t)
+			si := &model.StepInstance{ID: "si_1", SubmissionID: "sub_1", StepID: "s"}
+			step := &model.Step{ID: "s", Hints: tt.hints}
+			task := sched.createTaskFromStep(si, &model.Task{}, step, &model.Submission{ID: "sub_1"}, model.ExecutorTypeWorker, -1)
+			if task.RuntimeHints == nil || task.RuntimeHints.GPUMemoryMB != tt.want {
+				t.Fatalf("task hints = %+v, want GPUMemoryMB %d", task.RuntimeHints, tt.want)
+			}
+			if tt.hints.GPUs > 0 && task.RuntimeHints.GPUs != tt.hints.GPUs {
+				t.Errorf("GPUs = %d, want %d", task.RuntimeHints.GPUs, tt.hints.GPUs)
+			}
+		})
+	}
+}
+
+// A task of a child submission carries neither the service nor its gpu_memory.
+func TestChildSubmissionTask_NoGPUMemory(t *testing.T) {
+	spec := &model.ServiceSpec{PortInput: "port"}
+	spec.ApplyDefaults()
+	for _, c := range []struct {
+		name  string
+		hints *model.StepHints
+		tmp   *model.RuntimeHints
+	}{
+		{"from the step", &model.StepHints{WorkerGroup: "gpu", GPUs: 1, GPUMemoryMB: 24576, Service: spec}, nil},
+		{"from the template", &model.StepHints{WorkerGroup: "gpu"}, &model.RuntimeHints{GPUMemoryMB: 24576, Service: spec}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sched, _ := testSetup(t)
+			si := &model.StepInstance{ID: "si_1", SubmissionID: "sub_child", StepID: "s"}
+			step := &model.Step{ID: "s", Hints: c.hints}
+			sub := &model.Submission{ID: "sub_child", ParentTaskID: "task_parent"}
+			task := sched.createTaskFromStep(si, &model.Task{RuntimeHints: c.tmp}, step, sub, model.ExecutorTypeWorker, -1)
+			if task.RuntimeHints != nil && (task.RuntimeHints.Service != nil || task.RuntimeHints.GPUMemoryMB != 0) {
+				t.Fatalf("child task hints = %+v, want no service and no gpu_memory", task.RuntimeHints)
+			}
+		})
+	}
+}
+
 // cloneRuntimeHints copies the Service spec, so a clone can be changed
 // without touching the original.
 func TestCloneRuntimeHints_Service(t *testing.T) {

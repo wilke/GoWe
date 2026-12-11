@@ -151,6 +151,64 @@ func TestParser_ServiceHint(t *testing.T) {
 	}
 }
 
+// gpu_memory_fraction_input names a float or double input of the tool; the
+// key must have a value.
+func TestServiceHint_FractionInput(t *testing.T) {
+	withFrac := func(typ string) func(string) string {
+		return func(doc string) string {
+			return strings.Replace(doc, "    inputs:\n      port: int\n      name: string\n    outputs:\n      out:",
+				"    inputs:\n      port: int\n      name: string\n      frac: "+typ+"\n    outputs:\n      out:", 1)
+		}
+	}
+	ident := func(s string) string { return s }
+	body := func(v string) string {
+		return "      gowe:Execution:\n        gpu_memory: 24GiB\n" +
+			svcBody("port_input: port", "gpu_memory_fraction_input: "+v)
+	}
+	tests := []struct {
+		name    string
+		hint    string
+		doc     func(string) string
+		want    string
+		wantErr string
+	}{
+		{"float", body("frac"), withFrac("float"), "frac", ""},
+		{"double", body("frac"), withFrac("double"), "frac", ""},
+		{"empty value", body(`""`), withFrac("float"), "", "gpu_memory_fraction_input must not be empty"},
+		{"optional float", body("frac"), withFrac("float?"), "", `must name an input of type float or double, it is "float?"`},
+		{"string input", body("name"), ident, "", `must name an input of type float or double, it is "string"`},
+		{"not an input", body("nope"), ident, "", `"nope" is not an input of tool`},
+		{"same as port_input", body("port"), ident, "", "must differ from port_input"},
+		{"not a string", body("3"), ident, "", "must be a string"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := testParser()
+			graph, err := p.ParseGraph([]byte(tt.doc(serviceGraphDoc(tt.hint, "", "", ""))))
+			if err != nil {
+				t.Fatalf("ParseGraph: %v", err)
+			}
+			mw, err := p.ToModel(graph, "w")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+				}
+				if !errors.Is(err, ErrInvalidServiceHint) {
+					t.Errorf("err %v does not wrap ErrInvalidServiceHint", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := mw.Steps[0].Hints
+			if h == nil || h.Service == nil || h.Service.GPUMemoryFractionInput != tt.want || h.GPUMemoryMB != 24576 {
+				t.Fatalf("step hints = %+v, want fraction input %q and 24576 MiB", h, tt.want)
+			}
+		})
+	}
+}
+
 // A service-only hint keeps the hints (Service is part of the "any field
 // set" condition), at tool and step level.
 func TestParser_ServiceOnlyHintKept(t *testing.T) {

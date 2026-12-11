@@ -61,6 +61,32 @@ func modelStepHints(t *testing.T, doc string) (*model.StepHints, error) {
 	return mw.Steps[0].Hints, nil
 }
 
+// gpu_memory: the step's value wins when it sets one (even a lower one), the
+// tool's stands otherwise.
+func TestMergeStepHints_GPUMemory(t *testing.T) {
+	tests := []struct {
+		name string
+		tool *model.StepHints
+		step *model.StepHints
+		want int64
+	}{
+		{"tool only", &model.StepHints{GPUMemoryMB: 24576}, nil, 24576},
+		{"step only", nil, &model.StepHints{GPUMemoryMB: 8192}, 8192},
+		{"step wins, lower", &model.StepHints{GPUMemoryMB: 24576}, &model.StepHints{GPUMemoryMB: 8192}, 8192},
+		{"step wins, higher", &model.StepHints{GPUMemoryMB: 8192}, &model.StepHints{GPUMemoryMB: 24576}, 24576},
+		{"step without it keeps the tool's", &model.StepHints{GPUMemoryMB: 24576}, &model.StepHints{WorkerGroup: "g"}, 24576},
+		{"neither", &model.StepHints{WorkerGroup: "g"}, &model.StepHints{GPUs: 1}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mergeStepHints(tt.tool, tt.step)
+			if got == nil || got.GPUMemoryMB != tt.want {
+				t.Fatalf("merged = %+v, want GPUMemoryMB %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParser_StepLevelInjectIgnored(t *testing.T) {
 	doc := graphDoc("", "", `          "gowe:Execution":
             inject_bvbrc_token: true

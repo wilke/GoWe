@@ -125,6 +125,7 @@ alias is accepted for backward compatibility; new documents SHOULD use `gowe:Exe
 | `bvbrc_app_id` | string | BV-BRC application id; implies `executor: bvbrc`. |
 | `docker_image` | string | Container image override. Takes priority over `DockerRequirement.dockerPull`. Feeds both Docker and Apptainer (§8.3). |
 | `gpu` | boolean | Request GPU passthrough. |
+| `gpu_memory` | integer (MiB) or string (`24GiB`, `512MiB`) | GPU memory a `gowe:Service` tool declares per GPU; implies one GPU when no count is stated. Valid only on a service tool (400 otherwise). Placement by memory needs a `--gpu-share` worker and a server of the same release. |
 | `inject_bvbrc_token` | boolean | Request that the caller's BV-BRC token (`BVBRC_TOKEN`/`KB_AUTH_TOKEN`) be injected into the tool's environment. Honoured **only** when declared in the **tool document's `hints`** (a step cannot request it; under `requirements` it is a registration error), **and** an administrator has blessed that exact tool content (§13.5, `docs/security/tool-blessing.md`), **and** the task runs on the worker executor. |
 
 ### 5.2 `gowe:ResourceData`

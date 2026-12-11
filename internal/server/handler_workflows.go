@@ -67,10 +67,10 @@ func registrationWarnings(validatorWarns []model.FieldError, other []string) []s
 }
 
 // toModelErrorResponse maps a ToModel failure to an HTTP error: a
-// gowe:Execution under requirements or an invalid gowe:Service hint is the
+// gowe:Execution under requirements, an invalid gowe:Execution value or an invalid gowe:Service hint is the
 // author's mistake (400), anything else stays an internal error.
 func toModelErrorResponse(w http.ResponseWriter, reqID string, err error) {
-	if errors.Is(err, parser.ErrExecutionUnderRequirements) || errors.Is(err, parser.ErrInvalidServiceHint) {
+	if errors.Is(err, parser.ErrExecutionUnderRequirements) || errors.Is(err, parser.ErrInvalidServiceHint) || errors.Is(err, parser.ErrInvalidExecutionHint) {
 		respondError(w, reqID, http.StatusBadRequest, model.NewValidationError("CWL parse error: "+err.Error()))
 		return
 	}

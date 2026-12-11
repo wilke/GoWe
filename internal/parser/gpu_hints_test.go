@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -100,6 +101,175 @@ func TestParser_GPUCount(t *testing.T) {
 			}
 			if n != tt.want || req != (tt.want > 0) {
 				t.Errorf("RequiresGPU=%v GPUs=%d, want %v/%d", req, n, tt.want > 0, tt.want)
+			}
+		})
+	}
+}
+
+// gpuMemTool is tool hints holding gowe:Execution with the given body lines
+// and a gowe:Service on the port input.
+func gpuMemTool(execLines ...string) string {
+	var b strings.Builder
+	b.WriteString("      gowe:Execution:\n")
+	for _, l := range execLines {
+		b.WriteString("        " + l + "\n")
+	}
+	b.WriteString(svcBody("port_input: port"))
+	return b.String()
+}
+
+func TestGPUMemory_Parsed(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want int64
+	}{
+		{"GiB string", "gpu_memory: 24GiB", 24576},
+		{"quoted GiB with a space", `gpu_memory: "24 GiB"`, 24576},
+		{"MiB string", "gpu_memory: 512MiB", 512},
+		{"integer MiB", "gpu_memory: 24576", 24576},
+		{"quoted integer", `gpu_memory: "24576"`, 24576},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, err := modelStepHints(t, serviceGraphDoc(gpuMemTool(tt.line), "", "", ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// gpu_count defaults to 1 and the step needs a GPU.
+			if h == nil || h.GPUMemoryMB != tt.want || h.GPUs != 1 || !h.RequiresGPU || h.Service == nil {
+				t.Fatalf("hints = %+v, want GPUMemoryMB %d, GPUs 1, RequiresGPU, a service", h, tt.want)
+			}
+		})
+	}
+}
+
+func TestGPUMemory_WithGPUCount(t *testing.T) {
+	tests := []struct {
+		name      string
+		toolHints string
+		toolReqs  string
+		wantGPUs  int
+	}{
+		{"gpu_count 2", gpuMemTool("gpu_memory: 24GiB", "gpu_count: 2"), "", 2},
+		{"gpu true", gpuMemTool("gpu_memory: 24GiB", "gpu: true"), "", 1},
+		{"CUDARequirement larger", gpuMemTool("gpu_memory: 24GiB"),
+			"      \"cwltool:CUDARequirement\":\n        cudaDeviceCountMin: 3\n", 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, err := modelStepHints(t, serviceGraphDoc(tt.toolHints, tt.toolReqs, "", ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h == nil || h.GPUMemoryMB != 24576 || h.GPUs != tt.wantGPUs {
+				t.Fatalf("hints = %+v, want GPUMemoryMB 24576, GPUs %d", h, tt.wantGPUs)
+			}
+		})
+	}
+}
+
+// gpu_memory only on a gowe:Service CommandLineTool run by a top-level step.
+func TestGPUMemory_RefusedWithoutService(t *testing.T) {
+	const gm = "      gowe:Execution:\n        gpu_memory: 24GiB\n"
+	// A tool of a sub-workflow with gpu_memory and no service (the service
+	// rule would answer first otherwise).
+	subTool := strings.Replace(nestedSvcTool("x"), "              gowe:Service:\n                port_input: port\n",
+		"              gowe:Execution:\n                gpu_memory: 24GiB\n", 1)
+	tests := []struct {
+		name    string
+		doc     string
+		wantErr string
+	}{
+		{"plain tool", graphDoc(gm, "", "", ""), "gowe:Execution.gpu_memory is only valid on a gowe:Service tool"},
+		{"plain tool, step hint", graphDoc("", "", "          gowe:Execution:\n            gpu_memory: 24GiB\n", ""),
+			"gowe:Execution.gpu_memory is only valid on a gowe:Service tool"},
+		{"tool in a sub-workflow", nestedServiceDoc("other", subTool), "tool x of sub-workflow inner"},
+		{"workflow level", `cwlVersion: v1.2
+class: Workflow
+hints:
+  gowe:Execution:
+    gpu_memory: 24GiB
+inputs: []
+outputs: []
+steps: {}
+`, "is declared on the workflow"},
+		{"ExpressionTool", `cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    inputs: []
+    outputs: []
+    steps: {}
+  - id: et
+    class: ExpressionTool
+    inputs: []
+    outputs: []
+    expression: "$({})"
+    hints:
+      gowe:Execution:
+        gpu_memory: 24GiB
+`, "ExpressionTool et"},
+		{"tool no step runs", `cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    inputs: []
+    outputs: []
+    steps: {}
+  - id: srv
+    class: CommandLineTool
+    baseCommand: [serve]
+    inputs: []
+    outputs: []
+    hints:
+      gowe:Execution:
+        gpu_memory: 24GiB
+`, "tool srv, which no step of the top-level workflow runs"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := testParser()
+			graph, err := p.ParseGraph([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ParseGraph: %v", err)
+			}
+			_, err = p.ToModel(graph, "w")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+			}
+			if !errors.Is(err, ErrInvalidExecutionHint) {
+				t.Errorf("err %v does not wrap ErrInvalidExecutionHint", err)
+			}
+		})
+	}
+}
+
+func TestGPUMemory_BadValues(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+	}{
+		{"zero", "gpu_memory: 0"},
+		{"negative", "gpu_memory: -1"},
+		{"decimal", "gpu_memory: 1.5GiB"},
+		{"GB", "gpu_memory: 24GB"},
+		{"lower case unit", "gpu_memory: 24gib"},
+		{"empty", `gpu_memory: ""`},
+		{"above maximum", "gpu_memory: 2000GiB"},
+		{"bad gpu_count", "gpu_count: 0"},
+		{"string gpu_count", `gpu_count: "two"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := testParser()
+			graph, err := p.ParseGraph([]byte(serviceGraphDoc(gpuMemTool(tt.line), "", "", "")))
+			if err != nil {
+				t.Fatalf("ParseGraph: %v", err)
+			}
+			_, err = p.ToModel(graph, "w")
+			if err == nil || !errors.Is(err, ErrInvalidExecutionHint) {
+				t.Fatalf("err = %v, want one wrapping ErrInvalidExecutionHint", err)
 			}
 		})
 	}

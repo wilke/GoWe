@@ -79,6 +79,8 @@ type Task struct {
 	// not count GPUs: a worker then cannot rely on the server to keep its
 	// concurrent tasks within its GPUs.
 	ChargedGPUs *int `json:"charged_gpus,omitempty"`
+	// GPUAssignment names the devices the server gave the task. Not used yet.
+	GPUAssignment []GPUAssignment `json:"gpu_assignment,omitempty"`
 
 	// IsService is tasks.is_service, set by the store on read: the task was
 	// created with RuntimeHints.Service (the store derives it at insert,
@@ -158,6 +160,11 @@ type RuntimeHints struct {
 	// GPUs is the number of GPUs the task needs (gowe:Execution.gpu_count or
 	// CUDARequirement.cudaDeviceCountMin). 0 means not stated: see GPUCount.
 	GPUs int `json:"gpus,omitempty"`
+
+	// GPUMemoryMB is the GPU memory (MiB) a service declares for each of its
+	// GPUs (gowe:Execution.gpu_memory). Set only together with Service;
+	// 0 = the whole device.
+	GPUMemoryMB int64 `json:"gpu_memory_mb,omitempty"`
 
 	// InjectBVBRCToken indicates the worker should inject the user's BV-BRC
 	// token as BVBRC_TOKEN env var into the container execution.
@@ -342,4 +349,11 @@ func (h *RuntimeHints) SecretValues() []string {
 		add(so.StorageCredential)
 	}
 	return out
+}
+
+// GPUAssignment is one GPU device given to a task. MemMB 0 means the whole
+// device (exclusive); above 0 a share of that many MiB.
+type GPUAssignment struct {
+	UUID  string `json:"uuid"`
+	MemMB int64  `json:"mem_mb,omitempty"`
 }
