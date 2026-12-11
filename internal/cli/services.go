@@ -75,7 +75,7 @@ state while the service has not reported yet.`,
 					orDash(terminalSafe(e.TaskID)), orDash(terminalSafe(serviceStateText(e))),
 					orDash(terminalSafe(e.WorkflowName)), orDash(terminalSafe(e.Owner)),
 					orDash(terminalSafe(e.WorkerGroup)), orDash(terminalSafe(e.URL)),
-					orDash(serviceGPUText(e.GPUs)), serviceChargeText(e),
+					orDash(model.ServiceGPUText(e.GPUs)), serviceChargeText(e),
 					orDash(terminalSafe(e.WorkerName)), serviceSinceText(e), orDash(terminalSafe(e.Reason)))
 			}
 			return tw.Flush()
@@ -99,15 +99,6 @@ func serviceStateText(e model.ServiceListEntry) string {
 		s += " (stop requested)"
 	}
 	return s
-}
-
-// serviceGPUText is the GPU indexes, comma-separated.
-func serviceGPUText(gpus []model.ServiceGPU) string {
-	idx := make([]string, len(gpus))
-	for i, g := range gpus {
-		idx[i] = strconv.Itoa(g.Index)
-	}
-	return strings.Join(idx, ",")
 }
 
 // serviceChargeText is "<cores>/<ram> MiB" as charged, "-" for an unknown part.

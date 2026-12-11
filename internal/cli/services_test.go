@@ -42,7 +42,10 @@ const servicesData = `{"services":[
   "charged_cores":8,"charged_ram_mb":32768,"charged_gpus":2,"queued_since":"2026-01-02T03:00:00Z",
   "ready_at":"2026-01-02T03:04:05Z","stop_requested":false},
  {"submission_id":"sub_2","task_id":"task_q","workflow_id":"wf_2","workflow_name":"evil\u001b[31m","owner":"bob","worker_group":"gpu",
-  "task_state":"QUEUED","service_state":"","queued_since":"2026-01-02T04:00:00Z","stop_requested":false,"reason":"line\u0085x"}]}`
+  "task_state":"QUEUED","service_state":"","queued_since":"2026-01-02T04:00:00Z","stop_requested":false,"reason":"line\u0085x"},
+ {"submission_id":"sub_3","task_id":"task_share","workflow_id":"wf_3","workflow_name":"emb","owner":"alice","worker_group":"gpu",
+  "task_state":"RUNNING","service_state":"ready","gpus":[{"uuid":"GPU-c","index":7,"mem_budget_mb":8192}],
+  "queued_since":"2026-01-02T05:00:00Z","stop_requested":false}]}`
 
 func TestServicesCmd_Table(t *testing.T) {
 	srv, uris := servicesServer(t, servicesData)
@@ -55,8 +58,8 @@ func TestServicesCmd_Table(t *testing.T) {
 		t.Errorf("requests = %v", got)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("want a header and 2 rows:\n%s", out)
+	if len(lines) != 4 {
+		t.Fatalf("want a header and 3 rows:\n%s", out)
 	}
 	for _, want := range []string{"TASK", "STATE", "WORKFLOW", "OWNER", "GROUP", "ENDPOINT", "GPUS", "CORES/RAM", "WORKER", "SINCE", "REASON"} {
 		if !strings.Contains(lines[0], want) {
@@ -72,6 +75,9 @@ func TestServicesCmd_Table(t *testing.T) {
 		if !strings.Contains(lines[2], want) {
 			t.Errorf("row 2 lacks %q: %s", want, lines[2])
 		}
+	}
+	if !strings.Contains(lines[3], "7 (8192 MiB each)") {
+		t.Errorf("row 3 lacks the GPU share: %s", lines[3])
 	}
 	if strings.ContainsAny(out, "\x1b\u0085") {
 		t.Errorf("control characters reached the terminal: %q", out)
@@ -93,7 +99,7 @@ func TestServicesCmd_JSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &body); err != nil {
 		t.Fatalf("output is not JSON: %v\n%s", err, out)
 	}
-	if len(body.Services) != 2 || body.Services[0]["task_id"] != "task_ready" || body.Services[0]["charged_gpus"] != float64(2) {
+	if len(body.Services) != 3 || body.Services[0]["task_id"] != "task_ready" || body.Services[0]["charged_gpus"] != float64(2) {
 		t.Errorf("JSON = %+v", body.Services)
 	}
 }

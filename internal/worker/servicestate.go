@@ -97,6 +97,10 @@ type serviceState struct {
 	Scheme           string             `json:"scheme,omitempty"`
 	StopGraceSeconds int                `json:"stop_grace_seconds,omitempty"`
 	ReadyAt          *time.Time         `json:"ready_at,omitempty"` // first ready; written again when it becomes ready
+	// HealthState is the service's last health state once it has been ready
+	// (ready or unhealthy), written when it changes; absent in a file of an
+	// older worker (taken as ready when ReadyAt is set).
+	HealthState string `json:"health_state,omitempty"`
 }
 
 // serviceStateInfo is what a state file records about a service besides its
@@ -359,15 +363,21 @@ func (w *Worker) setStateWriter(st *serviceState) {
 	st.WorkerStartTime = w.svcIdent.startTime
 }
 
-// persistServiceReadyAt writes the state file st again with ready_at set to
-// at (the service's first ready), so a worker that takes it up after a
-// restart does not give it a new start timeout. A failure is logged (WARN).
-func (w *Worker) persistServiceReadyAt(st serviceState, at time.Time) {
-	t := at.UTC()
+// persistServiceHealth writes the state file st again with ready_at set to
+// readyAt (the service's first ready) and health_state to state (ready or
+// unhealthy), so a worker that takes it up after a restart gives it no new
+// start timeout and starts it in its last health state. st is updated in
+// place (the caller's copy for later writes). A failure is logged (WARN) and
+// changes nothing else.
+func (w *Worker) persistServiceHealth(st *serviceState, state string, readyAt time.Time) {
+	t := readyAt.UTC()
 	st.ReadyAt = &t
-	if err := writeServiceState(w.svcStateDir, st); err != nil {
-		w.logger.Warn("service state file not updated with the service's ready time", "task_id", st.TaskID, "error", err)
+	st.HealthState = state
+	if err := writeServiceState(w.svcStateDir, *st); err != nil {
+		w.logger.Warn("service state file not updated with the service's health state", "task_id", st.TaskID, "state", state, "error", err)
+		return
 	}
+	w.logger.Debug("service state file updated", "task_id", st.TaskID, "health_state", state)
 }
 
 // lockServiceSweep takes the sweep lock (<state dir>/.sweep.lock, flock

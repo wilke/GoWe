@@ -59,8 +59,9 @@ func ParseServiceQuery(v url.Values) (ServiceQuery, error) {
 // serviceRow is one service on the page.
 type serviceRow struct {
 	model.ServiceListEntry
-	// GPUIndexes is the GPUs' indexes, comma-separated ("" for none).
-	GPUIndexes string
+	// GPUText is the GPUs' indexes, comma-separated, with the share of each
+	// device when they have one (model.ServiceGPUText; "" for none).
+	GPUText string
 }
 
 // HandleServices renders the services list. ?all=true shows ended services
@@ -82,11 +83,7 @@ func (ui *UI) HandleServices(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]serviceRow, len(entries))
 	for i, e := range entries {
-		idx := make([]string, len(e.GPUs))
-		for j, g := range e.GPUs {
-			idx[j] = strconv.Itoa(g.Index)
-		}
-		rows[i] = serviceRow{ServiceListEntry: e, GPUIndexes: strings.Join(idx, ",")}
+		rows[i] = serviceRow{ServiceListEntry: e, GPUText: model.ServiceGPUText(e.GPUs)}
 	}
 	ui.render(w, "services", map[string]any{
 		"Title":        "Services - GoWe",

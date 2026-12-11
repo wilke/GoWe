@@ -616,6 +616,79 @@ func TestKeepServices_Adoption(t *testing.T) {
 		_ = run.stop()
 	})
 
+	// A service with ready_at in its state file is reported from the first
+	// heartbeat in its recorded health state, with that ready_at: ready
+	// (also a file of an older worker, without health_state), or unhealthy;
+	// failure_threshold failed checks (nothing listens on its port) turn a
+	// ready one unhealthy. One never ready is starting.
+	t.Run("first reported state: the recorded health state, starting without ready_at", func(t *testing.T) {
+		shrinkServiceTimers(t)
+		setHook(t, &adoptedPollInterval, 20*time.Millisecond)
+		fs := newFakeServer(t, regRespResumed)
+		logs := &syncBuffer{}
+		w := keepTestWorker(t, fs, 4, logs)
+		lo, _ := freePortRange(t, 4)
+		readyAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		cases := []struct {
+			id, health string // health "-": no ready_at
+			want       string
+		}{
+			{"svc_ready", model.ServiceStateReady, model.ServiceStateReady},
+			{"svc_unhealthy", model.ServiceStateUnhealthy, model.ServiceStateUnhealthy},
+			{"svc_oldfile", "", model.ServiceStateReady},
+			{"svc_neverready", "-", model.ServiceStateStarting},
+		}
+		var assigned []model.AssignedService
+		for i, c := range cases {
+			cmd, _ := startGroupLeader(t)
+			st := keptState(t, w, c.id, cmd.Process.Pid, lo+i)
+			if c.health != "-" {
+				st.LaunchedAt = readyAt.Add(-time.Minute)
+				st.ReadyAt = &readyAt
+				st.HealthState = c.health
+				if err := writeServiceState(serviceStateDir(w.workDir), st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assigned = append(assigned, assignedService(c.id))
+		}
+		fs.assigned = assigned
+		var first atomic.Value // []byte
+		var once sync.Once
+		fs.setOnHeartbeat(func(body []byte) { once.Do(func() { first.Store(append([]byte(nil), body...)) }) })
+		run := startWorker(t, w)
+		defer func() { _ = run.stop() }()
+		waitLong(t, "the first heartbeat", func() bool { return first.Load() != nil })
+		_, services := heartbeatBody(first.Load().([]byte))
+		got := map[string]model.ServiceReport{}
+		for _, s := range services {
+			got[s.TaskID] = s
+		}
+		for _, c := range cases {
+			r := got[c.id]
+			wantReadyAt := c.health != "-"
+			if r.State != c.want || (r.ReadyAt != nil) != wantReadyAt || (wantReadyAt && !r.ReadyAt.Equal(readyAt)) {
+				t.Errorf("first report of %s = %s ready_at %v, want %s (ready_at recorded: %v)", c.id, r.State, r.ReadyAt, c.want, wantReadyAt)
+			}
+		}
+		waitLong(t, "the ready service reported unhealthy", func() bool {
+			for _, s := range fs.lastServices() {
+				if s.TaskID == "svc_ready" && s.State == model.ServiceStateUnhealthy {
+					return s.ReadyAt != nil && s.ReadyAt.Equal(readyAt)
+				}
+			}
+			return false
+		})
+		if strings.Contains(logs.String(), "from=starting") {
+			t.Errorf("a service with ready_at went through starting:\n%s", logs.String())
+		}
+		// The change to unhealthy was recorded in its state file.
+		waitFor(t, "health_state unhealthy in the state file", func() bool {
+			st, err := readServiceState(serviceStatePath(serviceStateDir(w.workDir), "svc_ready"))
+			return err == nil && st.HealthState == model.ServiceStateUnhealthy && st.ReadyAt != nil && st.ReadyAt.Equal(readyAt)
+		})
+	})
+
 	t.Run("no free slot: stopped, FAILED", func(t *testing.T) {
 		shrinkServiceTimers(t)
 		setHook(t, &adoptedPollInterval, 20*time.Millisecond)

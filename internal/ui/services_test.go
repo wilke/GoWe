@@ -47,7 +47,7 @@ func TestServicesPage(t *testing.T) {
 		{"admin", "boss", string(model.RoleAdmin), "/services",
 			[]string{"llm-service", "boss", "g-admin"}, []string{"old-service"}},
 		{"show ended", "alice", string(model.RoleUser), "/services?all=true&label=project:x",
-			[]string{"old-service", "stopped", "exit code 1: &lt;boom&gt;", `href="/services?label=project%3Ax"`},
+			[]string{"old-service", "stopped", "exit code 1: &lt;boom&gt;", "7 (8192 MiB each)", `href="/services?label=project%3Ax"`},
 			[]string{"<boom>"}},
 	}
 	for _, tt := range tests {

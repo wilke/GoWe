@@ -2995,7 +2995,7 @@ var templates = map[string]string{
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .Owner}}{{.Owner}}{{else}}-{{end}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{.WorkerGroup}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500 font-mono">{{if .URL}}{{.URL}}{{else}}-{{end}}</td>
-                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .GPUIndexes}}{{.GPUIndexes}}{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .GPUText}}{{.GPUText}}{{else}}-{{end}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .ChargedCores}}{{.ChargedCores}}{{else}}-{{end}} / {{if .ChargedRamMB}}{{.ChargedRamMB}} MiB{{else}}-{{end}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500" title="{{.WorkerID}}">{{if .WorkerName}}{{.WorkerName}}{{else if .WorkerID}}{{truncate .WorkerID 12}}{{else}}-{{end}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">

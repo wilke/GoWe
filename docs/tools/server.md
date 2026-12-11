@@ -1329,6 +1329,16 @@ Response (`data`):
   once a task has ended its hints are scrubbed, so for an ended service the reason relies on the redaction its worker
   applied to the log tail before reporting it. A task whose stored hints cannot be read shows no reason. Tokens, the
   storage credential, the environment, the tool document and full stderr are never part of the answer.
+- For a `QUEUED` service without such a reason, `reason` is a wait reason computed when the list is read, from the
+  online service-mode workers of its group and the checkout's own GPU accounting. The workers are narrowed step by
+  step, and the first step that leaves none is named, describing exactly the workers it looked at: none in the
+  group; none with its `prestage` dataset(s); it declares `gpu_memory` but none of those shares GPUs
+  (`--gpu-share`); none of those has the number of GPUs it needs (with `gpu_memory`, only a GPU-sharing worker's
+  GPUs count); none of those has a free slot. Then, on the workers that could take it: no free whole GPU(s), no GPU
+  with enough free memory for the share (naming the declared and the largest free amount), or every GPU held whole.
+  When nothing blocks it the text is `waiting for a worker`, which claims nothing (a service just queued shows it
+  until a worker polls; the checkout's other gates, such as cores, memory or the container runtime, are not
+  repeated).
 - A service task whose submission row is gone (the case force release handles for admins only) is listed to server
   admins only.
 

@@ -502,6 +502,29 @@ func (s *ServiceStatus) Line(now time.Time) string {
 	return line
 }
 
+// ServiceGPUText is the GPUs' indexes, comma-separated, followed by
+// " (<n> MiB each)" when every device has the same positive MemBudgetMB (a
+// share of each device, gowe:Execution.gpu_memory); "" for none.
+func ServiceGPUText(gpus []ServiceGPU) string {
+	if len(gpus) == 0 {
+		return ""
+	}
+	idx := make([]string, len(gpus))
+	for i, g := range gpus {
+		idx[i] = strconv.Itoa(g.Index)
+	}
+	text := strings.Join(idx, ",")
+	if b := gpus[0].MemBudgetMB; b > 0 {
+		for _, g := range gpus[1:] {
+			if g.MemBudgetMB != b {
+				return text
+			}
+		}
+		text += " (" + strconv.FormatInt(b, 10) + " MiB each)"
+	}
+	return text
+}
+
 // line is Line without the staleness suffix.
 func (s *ServiceStatus) line() string {
 	parts := []string{s.State}
@@ -520,25 +543,7 @@ func (s *ServiceStatus) line() string {
 		parts = append(parts, scheme+"://"+hostport)
 	}
 	if len(s.GPUs) > 0 {
-		idx := make([]string, len(s.GPUs))
-		for i, g := range s.GPUs {
-			idx[i] = strconv.Itoa(g.Index)
-		}
-		gpus := "GPUs " + strings.Join(idx, ",")
-		if b := s.GPUs[0].MemBudgetMB; b > 0 {
-			equal := true
-			for _, g := range s.GPUs[1:] {
-				if g.MemBudgetMB != b {
-					equal = false
-					break
-				}
-			}
-			if equal {
-				// A share of each device (gowe:Execution.gpu_memory).
-				gpus += " (" + strconv.FormatInt(b, 10) + " MiB each)"
-			}
-		}
-		parts = append(parts, gpus)
+		parts = append(parts, "GPUs "+ServiceGPUText(s.GPUs))
 	}
 	if s.ReadyAt != nil {
 		parts = append(parts, "ready since "+s.ReadyAt.UTC().Format(time.RFC3339))

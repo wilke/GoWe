@@ -570,7 +570,11 @@ gowe services [--all] [--json] [--label key=value ...] [--limit N]
 Without `--all` only services whose task has not ended are shown. `--label key=value` (repeatable) keeps services of
 submissions carrying all those labels; `--limit` is 1-500 (default 200). The table shows task id, state (the service
 state the server shows, or the task state before the first report; `(stop requested)` after a cancel), workflow,
-owner, group, endpoint, GPU indexes, charged cores/RAM, worker, since (`queued`, `ready` or `ended` time) and reason.
+owner, group, endpoint, GPU indexes (with the share of each device for a `gpu_memory` service, e.g.
+`7 (8192 MiB each)`), charged cores/RAM, worker, since (`queued`, `ready` or `ended` time) and reason (for a queued
+service: the first blocking cause found, e.g. no online worker in its group, none with its prestage dataset, too few
+GPUs, no free slot, or no GPU with enough free memory for its share; `waiting for a worker` when none is found; see
+[server.md, Services](server.md#services)).
 Non-printable characters are shown as `?`. `--json` prints the full answer unchanged.
 
 ```bash

@@ -71,7 +71,7 @@ func (fakeGroupAdmin) CreateGroupKey(context.Context, GroupActor, string, GroupK
 func (fakeGroupAdmin) RevokeGroupKey(context.Context, GroupActor, string, string) error { return nil }
 
 // ListServices answers two services (a ready one with an endpoint and GPUs,
-// an ended one with a reason) to every signed-in actor, and refuses no user.
+// an ended one with a reason and a GPU share) to every signed-in actor, and refuses no user.
 // The ready one's group is "g-admin" for a server admin, to show that the
 // page passes the live role.
 func (fakeGroupAdmin) ListServices(_ context.Context, actor GroupActor, q ServiceQuery) ([]model.ServiceListEntry, error) {
@@ -96,6 +96,7 @@ func (fakeGroupAdmin) ListServices(_ context.Context, actor GroupActor, q Servic
 			SubmissionID: "sub_old", TaskID: "task_old", WorkflowName: "old-service", Owner: actor.Username,
 			WorkerGroup: "g", TaskState: model.TaskStateFailed, ServiceState: model.ServiceStateStopped,
 			QueuedSince: fakeGroupTime, EndedAt: &ready, Reason: "exit code 1: <boom>",
+			GPUs: []model.ServiceGPU{{UUID: "GPU-c", Index: 7, MemBudgetMB: 8192}},
 		})
 	}
 	return out, nil
