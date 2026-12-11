@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.0](https://github.com/wilke/GoWe/compare/v0.38.0...v0.39.0) (2026-12-11)
+
+
+### Features
+
+* service follow-ups (wait reason, share in lists, image check, adopted state) ([#416](https://github.com/wilke/GoWe/issues/416)) ([3f78dfb](https://github.com/wilke/GoWe/commit/3f78dfb9743a94f9c297408eddd787934fecf522))
+
 ## [0.38.0](https://github.com/wilke/GoWe/compare/v0.37.0...v0.38.0) (2026-12-11)
 
 
