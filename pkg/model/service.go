@@ -37,6 +37,11 @@ type ServiceSpec struct {
 	Health           ServiceHealth `json:"health"`                     // readiness and liveness checks
 	StopGraceSeconds int           `json:"stop_grace_seconds"`         // default 30, 1..600
 	WeightsChecksum  string        `json:"weights_checksum,omitempty"` // recorded only
+
+	// GPUMemoryFractionInput is the id of the tool's float or double input
+	// the worker sets to the fraction of each GPU's memory the service
+	// declared (gowe:Execution.gpu_memory); requires gpu_memory.
+	GPUMemoryFractionInput string `json:"gpu_memory_fraction_input,omitempty"`
 }
 
 // ServiceHealth describes how a service's health is checked.
@@ -95,6 +100,14 @@ func (s *ServiceSpec) Validate() error {
 	}
 	if err := checkPrintableASCII("weights_checksum", s.WeightsChecksum); err != nil {
 		return err
+	}
+	if s.GPUMemoryFractionInput != "" {
+		if err := checkPrintableASCII("gpu_memory_fraction_input", s.GPUMemoryFractionInput); err != nil {
+			return err
+		}
+		if s.GPUMemoryFractionInput == s.PortInput {
+			return errors.New("gpu_memory_fraction_input must differ from port_input")
+		}
 	}
 	h := s.Health
 	if h.Path == "" {
@@ -191,6 +204,27 @@ func CheckServicePortInput(tool *Tool, spec *ServiceSpec) error {
 		return nil
 	}
 	return fmt.Errorf("port_input %q is not an input of tool %q", spec.PortInput, tool.ID)
+}
+
+// CheckServiceFractionInput reports whether spec.GPUMemoryFractionInput, when
+// set, names an input of tool whose type is exactly float or double.
+func CheckServiceFractionInput(tool *Tool, spec *ServiceSpec) error {
+	if spec == nil || spec.GPUMemoryFractionInput == "" {
+		return nil
+	}
+	if tool == nil {
+		return errors.New("a service must be a CommandLineTool of this document (not an ExpressionTool or a sub-workflow)")
+	}
+	for _, in := range tool.Inputs {
+		if in.ID != spec.GPUMemoryFractionInput {
+			continue
+		}
+		if in.Type != "float" && in.Type != "double" {
+			return fmt.Errorf("gpu_memory_fraction_input %q must name an input of type float or double, it is %q", spec.GPUMemoryFractionInput, in.Type)
+		}
+		return nil
+	}
+	return fmt.Errorf("gpu_memory_fraction_input %q is not an input of tool %q", spec.GPUMemoryFractionInput, tool.ID)
 }
 
 // States of a running service as its worker reports them
@@ -572,7 +606,16 @@ func ValidateServiceWorkflow(wf *Workflow) (group string, isService bool, err er
 	if group == "" || group == defaultWorkerGroupName {
 		return group, true, fmt.Errorf("the service step %q must name a worker group other than %q (gowe:Execution.worker_group)", st.ID, defaultWorkerGroupName)
 	}
-	return group, true, CheckServicePortInput(st.ToolInline, st.Hints.Service)
+	if err := CheckServicePortInput(st.ToolInline, st.Hints.Service); err != nil {
+		return group, true, err
+	}
+	if err := CheckServiceFractionInput(st.ToolInline, st.Hints.Service); err != nil {
+		return group, true, err
+	}
+	if st.Hints.Service.GPUMemoryFractionInput != "" && st.Hints.GPUMemoryMB == 0 {
+		return group, true, errors.New("gpu_memory_fraction_input requires gowe:Execution.gpu_memory")
+	}
+	return group, true, nil
 }
 
 // Bounds of a services list (ServiceListOptions.Limit) and of

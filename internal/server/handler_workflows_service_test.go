@@ -206,6 +206,192 @@ func TestServiceWorkflow_RegisterInvalid(t *testing.T) {
 	}
 }
 
+// withGPUMemory adds gowe:Execution.gpu_memory (and any further lines of the
+// same block) to the service tool's hints of an svcWorkflowDoc.
+func withGPUMemory(doc string, lines ...string) string {
+	exec := "      gowe:Execution:\n"
+	if strings.Contains(doc, exec) {
+		return strings.Replace(doc, exec, exec+"        "+strings.Join(lines, "\n        ")+"\n", 1)
+	}
+	return strings.Replace(doc, "    hints:\n", "    hints:\n"+exec+"        "+strings.Join(lines, "\n        ")+"\n", 1)
+}
+
+func TestRegisterService_GPUMemoryBadUnit400(t *testing.T) {
+	srv, _, _ := newManagedGroupServer(t)
+	for _, v := range []string{"24GB", "24gib", "0", "1.5GiB", "2000GiB"} {
+		t.Run(v, func(t *testing.T) {
+			doc := withGPUMemory(svcDoc(), `gpu_memory: "`+v+`"`)
+			w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("svc", doc), adminAuthToken)
+			if w.Code != http.StatusBadRequest || env.Error == nil || env.Error.Code != model.ErrValidation ||
+				!strings.Contains(env.Error.Message, "gpu_memory") {
+				t.Fatalf("register: %d %s, want 400 naming gpu_memory", w.Code, w.Body.String())
+			}
+		})
+	}
+	// A bad gpu_count is the same author's mistake: 400, not 500.
+	doc := withGPUMemory(svcDoc(), "gpu_count: 0")
+	if w, _ := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("svc", doc), adminAuthToken); w.Code != http.StatusBadRequest {
+		t.Errorf("bad gpu_count: %d %s, want 400", w.Code, w.Body.String())
+	}
+	// A valid value registers and is stored.
+	w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("svc", withGPUMemory(svcDoc(), "gpu_memory: 24GiB")), adminAuthToken)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("register valid: %d %s", w.Code, w.Body.String())
+	}
+	var wf model.Workflow
+	if err := json.Unmarshal(env.Data, &wf); err != nil {
+		t.Fatal(err)
+	}
+	if h := wf.Steps[0].Hints; h == nil || h.GPUMemoryMB != 24576 || h.GPUs != 1 {
+		t.Errorf("stored hints = %+v, want 24576 MiB and 1 GPU", h)
+	}
+}
+
+// A row stored by a server that ignored gpu_memory (no GPU memory, no GPU)
+// is not handed out for the same text: the new parse differs.
+func TestRegisterService_DedupSkipsRowWithoutGPUMemory(t *testing.T) {
+	srv, st, _ := newManagedGroupServer(t)
+	doc := withGPUMemory(svcDoc(), "gpu_memory: 24GiB")
+	w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("svc", doc), adminAuthToken)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+	var first model.Workflow
+	if err := json.Unmarshal(env.Data, &first); err != nil {
+		t.Fatal(err)
+	}
+	// Same text again: a plain dedup hit.
+	w, env = mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterNoForce("svc", doc), adminAuthToken)
+	if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+		t.Fatalf("re-register: %d %s", w.Code, w.Body.String())
+	}
+	if got, dedup := createdWorkflow(t, env); !dedup || got.ID != first.ID {
+		t.Fatalf("same row expected: dedup=%v id=%s want %s", dedup, got.ID, first.ID)
+	}
+	// Rewrite the stored row as an older server would have stored it.
+	stored, err := st.GetWorkflow(context.Background(), first.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("GetWorkflow: %v", err)
+	}
+	stored.Steps[0].Hints.GPUMemoryMB = 0
+	stored.Steps[0].Hints.GPUs = 0
+	stored.Steps[0].Hints.RequiresGPU = false
+	if err := st.UpdateWorkflow(context.Background(), stored); err != nil {
+		t.Fatalf("UpdateWorkflow: %v", err)
+	}
+	w, env = mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterNoForce("svc", doc), adminAuthToken)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("re-register: %d %s, want 201 (a fresh row)", w.Code, w.Body.String())
+	}
+	got, dedup := createdWorkflow(t, env)
+	if dedup || got.ID == first.ID {
+		t.Fatalf("stale row handed out: dedup=%v id=%s", dedup, got.ID)
+	}
+	if h := got.Steps[0].Hints; h == nil || h.GPUMemoryMB != 24576 || h.GPUs != 1 {
+		t.Errorf("answer hints = %+v, want 24576 MiB and 1 GPU", h)
+	}
+}
+
+// Misplaced or badly valued gowe:Execution keys are the author's mistake: 400.
+func TestRegister_ExecutionHintErrors400(t *testing.T) {
+	srv, _, _ := newManagedGroupServer(t)
+	etDoc := `cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    inputs: []
+    outputs: []
+    steps: {}
+  - id: et
+    class: ExpressionTool
+    inputs: []
+    outputs: []
+    expression: "$({})"
+    hints:
+      gowe:Execution:
+        gpu_memory: 24GiB
+`
+	subDoc := `cwlVersion: v1.2
+class: Workflow
+inputs: []
+outputs: []
+steps:
+  b:
+    run:
+      class: Workflow
+      id: inner
+      requirements:
+        gowe:Execution:
+          gpu_memory: 24GiB
+      inputs: []
+      outputs: []
+      steps: {}
+    in: {}
+    out: []
+`
+	badCUDA := strings.Replace(svcDoc(), "    hints:\n", "    hints:\n      cwltool:CUDARequirement:\n        cudaDeviceCountMin: 0\n", 1)
+	badSecret := withGPUMemory(svcDoc(), "secret_env: {A: b}")
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"ExpressionTool", etDoc, "ExpressionTool et"},
+		{"sub-workflow requirements", subDoc, "sub-workflow inner"},
+		{"bad cudaDeviceCountMin", badCUDA, "cudaDeviceCountMin"},
+		{"secret_env mapping", badSecret, "secret_env must be a list"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("x", tt.doc), adminAuthToken)
+			if w.Code != http.StatusBadRequest || env.Error == nil || !strings.Contains(env.Error.Message, tt.want) {
+				t.Fatalf("register: %d %s, want 400 containing %q", w.Code, w.Body.String(), tt.want)
+			}
+		})
+	}
+}
+
+func TestRegisterNonService_GPUMemory400(t *testing.T) {
+	srv, _, _ := newManagedGroupServer(t)
+	plain := svcWorkflowDoc(`    hints:
+      DockerRequirement:
+        dockerPull: vllm.sif
+      gowe:Execution:
+        worker_group: g
+        gpu_memory: 24GiB
+`, "", "")
+	w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("plain", plain), adminAuthToken)
+	if w.Code != http.StatusBadRequest || env.Error == nil ||
+		!strings.Contains(env.Error.Message, "gowe:Execution.gpu_memory is only valid on a gowe:Service tool") {
+		t.Fatalf("register: %d %s, want 400 naming the rule", w.Code, w.Body.String())
+	}
+}
+
+func TestRegisterService_FractionWithoutGPUMemory400(t *testing.T) {
+	srv, _, _ := newManagedGroupServer(t)
+	frac := withToolInput(strings.Replace(svcDoc(), "port_input: port", "port_input: port\n        gpu_memory_fraction_input: frac", 1), "frac", "float")
+	tests := []struct {
+		name    string
+		doc     string
+		want    int
+		wantErr string
+	}{
+		{"without gpu_memory", frac, http.StatusBadRequest, "gpu_memory_fraction_input requires gowe:Execution.gpu_memory"},
+		{"with gpu_memory", withGPUMemory(frac, "gpu_memory: 24GiB"), http.StatusCreated, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, env := mgDo(t, srv, "POST", "/api/v1/workflows", wfRegisterBody("svc", tt.doc), adminAuthToken)
+			if w.Code != tt.want {
+				t.Fatalf("register: %d %s, want %d", w.Code, w.Body.String(), tt.want)
+			}
+			if tt.wantErr != "" && (env.Error == nil || !strings.Contains(env.Error.Message, tt.wantErr)) {
+				t.Errorf("error = %+v, want one containing %q", env.Error, tt.wantErr)
+			}
+		})
+	}
+}
+
 // A workflow without the hint registers and updates as before, for every
 // caller.
 func TestServiceWorkflow_OrdinaryWorkflowUnaffected(t *testing.T) {

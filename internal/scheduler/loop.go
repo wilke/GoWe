@@ -1997,6 +1997,10 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 			}
 			svc := *step.Hints.Service
 			task.RuntimeHints.Service = &svc
+			// Only a service carries a GPU memory declaration.
+			if step.Hints.GPUMemoryMB > 0 {
+				task.RuntimeHints.GPUMemoryMB = step.Hints.GPUMemoryMB
+			}
 		}
 	}
 	// Never a service inside a sub-workflow (a child submission): the
@@ -2007,6 +2011,12 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 		l.logger.Warn("gowe:Service dropped: a service cannot run inside a sub-workflow",
 			"submission_id", sub.ID, "parent_task_id", sub.ParentTaskID, "step_id", si.StepID)
 		task.RuntimeHints.Service = nil
+		task.RuntimeHints.GPUMemoryMB = 0
+	}
+	// Only a service task carries a GPU memory declaration, whatever the
+	// template held.
+	if task.RuntimeHints != nil && task.RuntimeHints.Service == nil {
+		task.RuntimeHints.GPUMemoryMB = 0
 	}
 
 	// Worker group: tool hints, then step hints, then the submission label

@@ -39,7 +39,8 @@ hints:
 | `bvbrc_app_id` | string | BV-BRC application ID (implies `executor: bvbrc`) |
 | `docker_image` | string | Container image override (takes priority over `DockerRequirement.dockerPull`) |
 | `gpu` | boolean | `true`: the tool needs one GPU (a `--gpu` worker) |
-| `gpu_count` | integer >= 1 | Number of GPUs the tool needs; wins over `gpu`. Anything else (0, a string, an expression) fails registration |
+| `gpu_count` | integer >= 1 | Number of GPUs the tool needs; wins over `gpu`. Anything else (0, a string, an expression) fails registration (400) |
+| `gpu_memory` | integer (MiB) or string | GPU memory a **service** declares for each of its GPUs: `24576`, `"24576"`, `"512MiB"`, `"24GiB"` (a space before the unit is allowed; units are case-sensitive; no `GB`, no decimals, 0, negatives or more than 1 TiB: 400). Sets `gpu_count` to 1 when no GPU count is stated. Only valid on a `gowe:Service` tool (see [GPU memory for services](#gpu-memory-for-services)) |
 
 ### GPUs
 
@@ -71,6 +72,33 @@ requirements:
   devices; at `--concurrency 1` it gets the worker's whole GPU configuration.
 - `runtime.cudaDeviceCount` is not provided to expressions.
 - `cwl-runner` accepts these declarations but does not act on them (no GPU passthrough there).
+
+#### GPU memory for services
+
+A `gowe:Service` tool may declare how much memory it needs on each of its GPUs with `gowe:Execution.gpu_memory`
+(see the field table above), so that several services can share one GPU:
+
+```yaml
+hints:
+  gowe:Execution:
+    worker_group: llm
+    gpu_memory: 24GiB          # per GPU; gpu_count defaults to 1
+  gowe:Service:
+    port_input: port
+    gpu_memory_fraction_input: gpu_fraction   # optional, see the gowe:Service table
+```
+
+- `gpu_memory` is accepted only where `gowe:Service` is: on a `CommandLineTool` run by a top-level step, or on that
+  step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
+  anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
+- A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
+- Placing services on a GPU by declared memory needs a `--gpu-share` worker and a server of the same release. Until
+  both exist the value is recorded only: `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`), so the service
+  needs a `--gpu` service-mode worker of its group and gets whole GPUs; on a worker without GPUs it waits QUEUED.
+- Until the worker side ships, the worker does not set `gpu_memory_fraction_input`: the tool gets what the job or the
+  input's default supplies, and a `float` input without a default must be given by the submitter.
+- Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`) creates a
+  new row instead of returning the old one, because the old row has no GPU memory.
 
 ### Executor Selection
 
@@ -402,6 +430,7 @@ hints:
 | `health.failure_threshold` | integer | 3 | 1..100 |
 | `stop_grace` | integer (seconds) | 30 | 1..600 |
 | `weights_checksum` | string | none | Recorded only; printable ASCII only (0x21-0x7e); at most 256 bytes |
+| `gpu_memory_fraction_input` | string | none | Id of an input of the tool whose type is exactly `float` or `double`; different from `port_input`; printable ASCII only; requires `gowe:Execution.gpu_memory` (the worker will set it to the declared memory divided by the device's total; set by a `--gpu-share` worker, see above) |
 
 Lengths are counted in bytes (UTF-8), not characters.
 
@@ -441,9 +470,11 @@ A workflow that contains a service tool may be registered (`POST /api/v1/workflo
    executor; `local`, `bvbrc` or any other value is refused);
 4. the step names a worker group other than `default` (`gowe:Execution.worker_group`);
 5. `port_input` names an `int` input of the tool;
-6. the caller is a server admin or a manager of that worker group.
+6. `gpu_memory_fraction_input`, when given, names a `float` or `double` input of the tool and the step also states
+   `gowe:Execution.gpu_memory`;
+7. the caller is a server admin or a manager of that worker group.
 
-1-5 are refused with 400, 6 with 403; an anonymous caller and a service identity (service token) are always refused.
+1-6 are refused with 400, 7 with 403; an anonymous caller and a service identity (service token) are always refused.
 The worker group must also be a valid group name (letters, digits, `.`, `_`, `-`, starting with a letter or digit;
 else 400); names are case-sensitive, so `Default` is a group of its own, not `default`.
 

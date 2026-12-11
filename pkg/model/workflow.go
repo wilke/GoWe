@@ -97,6 +97,11 @@ type StepHints struct {
 	// RequiresGPU is true whenever GPUs > 0.
 	GPUs int `json:"gpus,omitempty"`
 
+	// GPUMemoryMB is the GPU memory (MiB) the service declares for each of
+	// its GPUs, from gowe:Execution.gpu_memory. Valid only with Service;
+	// 0 = not stated (the whole device).
+	GPUMemoryMB int64 `json:"gpu_memory_mb,omitempty"`
+
 	// SecretEnv names submission secrets (by name) this step's tool may see,
 	// parsed from gowe:Execution.secret_env.
 	SecretEnv []string `json:"secret_env,omitempty"`
