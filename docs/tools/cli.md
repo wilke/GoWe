@@ -557,6 +557,27 @@ gowe --token-file /etc/model-router/gowe.token submit pipeline.cwl -i job.yaml -
 gowe admin service-tokens revoke svt_6d1c...
 ```
 
+### services
+
+Lists the long-running services (`gowe:Service` tasks) you may see, newest first: those of your own submissions and
+of the worker groups you manage (server admins: all; see
+[server.md, Services](server.md#services)).
+
+```bash
+gowe services [--all] [--json] [--label key=value ...] [--limit N]
+```
+
+Without `--all` only services whose task has not ended are shown. `--label key=value` (repeatable) keeps services of
+submissions carrying all those labels; `--limit` is 1-500 (default 200). The table shows task id, state (the service
+state the server shows, or the task state before the first report; `(stop requested)` after a cancel), workflow,
+owner, group, endpoint, GPU indexes, charged cores/RAM, worker, since (`queued`, `ready` or `ended` time) and reason.
+Non-printable characters are shown as `?`. `--json` prints the full answer unchanged.
+
+```bash
+gowe services
+gowe services --all --label project=llm
+```
+
 ### worker-groups
 
 For the **managers** of a worker group (appointed by a server admin with

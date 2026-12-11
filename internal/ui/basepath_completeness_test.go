@@ -209,6 +209,7 @@ func TestBasePathCompleteness(t *testing.T) {
 		"timing_panel fragment":  "/submissions/" + root.ID + "/timing-panel",
 		"subworkflow_children":   "/submissions/" + root.ID + "/tasks/" + proxyTask.ID + "/children",
 		"workers":                "/workers",
+		"services":               "/services?all=true&label=project:x",
 		"admin/stats":            "/admin",
 		"admin/health":           "/admin/health",
 		"admin/tasks":            "/admin/tasks",

@@ -62,6 +62,23 @@ type GroupAdmin interface {
 	// server admin or a manager of its worker group (else forbidden); any
 	// other workflow passes. It does not check ownership.
 	MayChangeWorkflow(ctx context.Context, actor GroupActor, wf *model.Workflow) error
+	// ListServices returns the service tasks (gowe:Service) actor may see,
+	// newest first: every one for a server admin; for anyone else signed in
+	// (a service identity included), those of the actor's own submissions
+	// and those of the worker groups the actor manages. No user or the
+	// anonymous user is refused (unauthorized).
+	ListServices(ctx context.Context, actor GroupActor, q ServiceQuery) ([]model.ServiceListEntry, error)
+}
+
+// ServiceQuery is what a caller of ListServices may choose; who sees which
+// services is decided by ListServices.
+type ServiceQuery struct {
+	// IncludeEnded lists ended services too.
+	IncludeEnded bool
+	// Labels are submission label filters ("key:value" or "value").
+	Labels []string
+	// Limit is the maximum number of entries (0: the default).
+	Limit int
 }
 
 // GroupActor is the user a GroupAdmin operation acts for. An empty Username

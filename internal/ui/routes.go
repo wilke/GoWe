@@ -33,6 +33,10 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 		r.Get("/workers", ui.HandleWorkerList)
 		r.Get("/logout", ui.HandleLogout)
 
+		// Services the user may see (GroupAdmin.ListServices decides which;
+		// LiveRoleMiddleware gives it the user's current role).
+		r.With(ui.LiveRoleMiddleware).Get("/services", ui.HandleServices)
+
 		// Workflows
 		r.Route("/workflows", func(r chi.Router) {
 			r.Get("/", ui.HandleWorkflowList)

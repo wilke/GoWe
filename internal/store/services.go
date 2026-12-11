@@ -273,6 +273,192 @@ func hasRunningService(ctx context.Context, q queryer, id string) (bool, error) 
 	return false, nil
 }
 
+// ListServices implements Store: one query over the service tasks
+// (is_service = 1) with their submission (owner, labels, workflow), the
+// workflow's name and the worker's name; LEFT JOINs, so a service whose
+// submission, workflow or worker row is gone is still listed (with those
+// fields empty; such a service matches no Owner filter). Non-terminal tasks
+// only unless opts.IncludeEnded; Owner OR Groups when set; every label filter
+// must match the submission's labels (labelConditions, the workflows list's
+// rule); newest task first, at most opts.Limit (clamped) rows.
+//
+// The service state is the shown one (model.Task.ApplyShownServiceState).
+// The reason (model.ServiceReason) is the status detail or the first line of
+// stderr with the task's secret values (RuntimeHints.SecretValues: what
+// ScrubSecrets removes) and the submission's token masked; the hints and the
+// token are read only for that and never returned. A row whose hints or token
+// cannot be decrypted is still listed, without a reason (logged).
+func (s *SQLStore) ListServices(ctx context.Context, opts model.ServiceListOptions) ([]model.ServiceListEntry, error) {
+	opts.Clamp()
+	s.logger.Debug("sql", "op", "list_services", "include_ended", opts.IncludeEnded, "limit", opts.Limit)
+
+	group := `COALESCE(NULLIF(` + s.dialect.jsonText("t.runtime_hints", "worker_group") + `, ''), 'default')`
+	where := []string{`t.is_service = 1`}
+	var args []any
+	if !opts.IncludeEnded {
+		where = append(where, `t.state NOT IN (?, ?, ?)`)
+		args = append(args, string(model.TaskStateSuccess), string(model.TaskStateFailed), string(model.TaskStateSkipped))
+	}
+	var who []string
+	if opts.Owner != "" {
+		who = append(who, `sub.submitted_by = ?`)
+		args = append(args, opts.Owner)
+	}
+	if len(opts.Groups) > 0 {
+		marks := make([]string, len(opts.Groups))
+		for i, g := range opts.Groups {
+			marks[i] = "?"
+			args = append(args, g)
+		}
+		who = append(who, group+` IN (`+strings.Join(marks, ", ")+`)`)
+	}
+	if len(who) > 0 {
+		where = append(where, `(`+strings.Join(who, " OR ")+`)`)
+	}
+	lblWhere, lblArgs := s.labelConditions("sub.labels", opts.Labels)
+	where = append(where, lblWhere...)
+	args = append(args, lblArgs...)
+	args = append(args, opts.Limit)
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT t.id, t.submission_id, t.state, t.external_id, t.created_at, t.started_at, t.completed_at,
+		        t.stderr, t.runtime_hints, t.charged_cores, t.charged_ram_mb, t.charged_gpus,
+		        t.service_lost_at, t.service_stop_requested_at, t.service_status, `+group+`,
+		        COALESCE(sub.workflow_id, ''), COALESCE(sub.workflow_name, ''), COALESCE(wf.name, ''),
+		        COALESCE(sub.submitted_by, ''), COALESCE(sub.labels, ''), sub.created_at, COALESCE(sub.user_token, ''),
+		        COALESCE(w.name, '')
+		 FROM tasks t
+		 LEFT JOIN submissions sub ON sub.id = t.submission_id
+		 LEFT JOIN workflows wf ON wf.id = sub.workflow_id
+		 LEFT JOIN workers w ON w.id = t.external_id AND t.external_id != ''
+		 WHERE `+strings.Join(where, " AND ")+`
+		 ORDER BY t.created_at DESC, t.id DESC
+		 LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list services: %w", err)
+	}
+	defer rows.Close()
+
+	out := []model.ServiceListEntry{}
+	for rows.Next() {
+		var (
+			e                                   model.ServiceListEntry
+			task                                model.Task
+			state, createdAt, stderr, hintsJSON string
+			labelsJSON, userToken               string
+			wfName, subWorkflowName             string
+			startedAt, completedAt, lostAt      *string
+			stop, statusRaw, subCreatedAt       *string
+		)
+		if err := rows.Scan(&e.TaskID, &e.SubmissionID, &state, &e.WorkerID, &createdAt, &startedAt, &completedAt,
+			&stderr, &hintsJSON, &e.ChargedCores, &e.ChargedRamMB, &e.ChargedGPUs,
+			&lostAt, &stop, &statusRaw, &e.WorkerGroup,
+			&e.WorkflowID, &subWorkflowName, &wfName,
+			&e.Owner, &labelsJSON, &subCreatedAt, &userToken,
+			&e.WorkerName); err != nil {
+			return nil, fmt.Errorf("list services: scan: %w", err)
+		}
+		e.TaskState = model.TaskState(state)
+		e.WorkflowName = wfName
+		if e.WorkflowName == "" {
+			e.WorkflowName = subWorkflowName
+		}
+		e.StopRequested = stop != nil
+		bad := func(field string, err error) {
+			s.logger.Warn("list services: ignoring an unreadable field", "task_id", e.TaskID, "field", field, "error", err)
+		}
+		var err error
+		if e.QueuedSince, err = parseTimeOrZero(createdAt); err != nil {
+			bad("created_at", err)
+		}
+		if e.StartedAt, err = scanTimePtr(startedAt); err != nil {
+			bad("started_at", err)
+		}
+		if e.TaskState.IsTerminal() {
+			if e.EndedAt, err = scanTimePtr(completedAt); err != nil {
+				bad("completed_at", err)
+			}
+		}
+		if e.SubmittedAt, err = scanTimePtr(subCreatedAt); err != nil {
+			bad("submission created_at", err)
+		}
+		if labelsJSON != "" {
+			if err := unmarshalJSON(labelsJSON, &e.Labels, "labels"); err != nil {
+				bad("labels", err)
+			}
+		}
+
+		// The shown state, by the rule every task reader applies.
+		task.ID, task.State = e.TaskID, e.TaskState
+		if task.ServiceLostAt, err = scanTimePtr(lostAt); err != nil {
+			bad("service_lost_at", err)
+		}
+		if task.ServiceStopRequestedAt, err = scanTimePtr(stop); err != nil {
+			bad("service_stop_requested_at", err)
+		}
+		s.scanServiceStatus(&task, statusRaw)
+		var hints *model.RuntimeHints
+		if err := unmarshalJSON(hintsJSON, &hints, "runtime_hints"); err != nil {
+			bad("runtime_hints", err)
+			hints = nil
+		}
+		detail := ""
+		if st := task.ServiceStatus; st != nil {
+			e.ServiceState = st.State
+			e.Host, e.Port, e.Scheme = st.Host, st.Port, st.Scheme
+			e.GPUs = st.GPUs
+			e.ImageSHA256 = st.ImageSHA256
+			e.ReadyAt = st.ReadyAt
+			if !st.UpdatedAt.IsZero() {
+				updated := st.UpdatedAt
+				e.UpdatedAt = &updated
+			}
+			detail = st.Detail
+		} else if e.TaskState.IsTerminal() {
+			e.ServiceState = model.ServiceStateStopped
+		} else if e.TaskState == model.TaskStateRunning {
+			// No report yet: only the server-side states can be shown.
+			probe := model.Task{State: task.State, ServiceLostAt: task.ServiceLostAt,
+				ServiceStopRequestedAt: task.ServiceStopRequestedAt, ServiceStatus: &model.ServiceStatus{}}
+			probe.ApplyShownServiceState()
+			e.ServiceState = probe.ServiceStatus.State
+		}
+		if e.Scheme == "" && hints != nil && hints.Service != nil {
+			e.Scheme = hints.Service.Scheme
+		}
+		e.URL = model.ServiceURL(e.Scheme, e.Host, e.Port)
+
+		// The reason, with every secret this row knows masked. Without the
+		// masks (undecryptable hints or token) no reason is shown at all.
+		masksOK := true
+		var secrets []string
+		if hints != nil {
+			if err := s.revealRuntimeHints(hints, e.TaskID); err != nil {
+				bad("runtime_hints secrets", err)
+				masksOK = false
+			}
+			secrets = hints.SecretValues()
+		}
+		if userToken != "" {
+			tok, err := s.decryptToken(userToken, submissionTokenAAD(e.SubmissionID))
+			if err != nil {
+				bad("submission token", err)
+				masksOK = false
+			} else if tok != "" {
+				secrets = append(secrets, tok)
+			}
+		}
+		if masksOK {
+			e.Reason = model.ServiceReason(detail, stderr, secrets)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list services: %w", err)
+	}
+	return out, nil
+}
+
 // marshalServiceStatus is the tasks.service_status value of st: its JSON
 // document, or nil (NULL) for no status.
 func marshalServiceStatus(st *model.ServiceStatus) (*string, error) {

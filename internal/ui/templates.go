@@ -677,6 +677,9 @@ var templates = map[string]string{
                         <a href="{{base}}/workers" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
                             Workers
                         </a>
+                        <a href="{{base}}/services" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                            Services
+                        </a>
                         {{if .ShowWorkerGroups}}
                         <a href="{{base}}/worker-groups" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
                             Worker groups
@@ -2929,6 +2932,86 @@ var templates = map[string]string{
         <h3 class="mt-2 text-sm font-medium text-gray-900">No workers registered</h3>
         <p class="mt-1 text-sm text-gray-500">Start a worker to see it appear here.</p>
         {{end}}
+    </div>
+    {{end}}
+</div>
+{{end}}`,
+
+	"services": `{{define "content"}}
+<div class="px-4 py-6 sm:px-0">
+    <div class="mb-8 flex items-center justify-between">
+        <div>
+            <h1 class="text-2xl font-semibold text-gray-900">Services</h1>
+            <p class="mt-1 text-sm text-gray-500">{{len .Services}} {{if .IncludeEnded}}service{{if ne (len .Services) 1}}s{{end}}, ended ones included{{else}}active service{{if ne (len .Services) 1}}s{{end}}{{end}}{{range .Labels}} &middot; label {{.}}{{end}}</p>
+        </div>
+        <div class="flex space-x-1">
+            <a href="{{base}}/services{{if .Labels}}?{{range $i, $l := .Labels}}{{if $i}}&amp;{{end}}label={{urlquery $l}}{{end}}{{end}}"
+               class="px-3 py-1 text-sm rounded-full {{if not .IncludeEnded}}bg-indigo-100 text-indigo-800{{else}}bg-gray-100 text-gray-800 hover:bg-gray-200{{end}}">
+                Active
+            </a>
+            <a href="{{base}}/services?all=true{{range .Labels}}&amp;label={{urlquery .}}{{end}}"
+               class="px-3 py-1 text-sm rounded-full {{if .IncludeEnded}}bg-indigo-100 text-indigo-800{{else}}bg-gray-100 text-gray-800 hover:bg-gray-200{{end}}">
+                Show ended
+            </a>
+        </div>
+    </div>
+
+    {{if .Services}}
+    <div class="bg-white shadow rounded-lg table-responsive">
+        <table class="min-w-full divide-y divide-gray-200">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">State</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Workflow</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Owner</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Group</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Endpoint</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">GPUs</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Cores / RAM</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Worker</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Queued since / Ready since</th>
+                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Reason</th>
+                </tr>
+            </thead>
+            <tbody class="bg-white divide-y divide-gray-200">
+                {{range .Services}}
+                <tr class="hover:bg-gray-50">
+                    <td class="px-3 py-4 whitespace-nowrap">
+                        {{$s := .ServiceState}}
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium
+                            {{if eq $s "ready"}}bg-green-100 text-green-800
+                            {{else if eq $s "starting"}}bg-blue-100 text-blue-800
+                            {{else if or (eq $s "unhealthy") (eq $s "lost")}}bg-red-100 text-red-800
+                            {{else if eq $s "stopping"}}bg-yellow-100 text-yellow-800
+                            {{else}}bg-gray-100 text-gray-800{{end}}"
+                            title="task {{.TaskState}}">
+                            {{if $s}}{{$s}}{{else}}{{.TaskState}}{{end}}
+                        </span>
+                        {{if .StopRequested}}<span class="ml-1 text-xs text-gray-500">stop requested</span>{{end}}
+                    </td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm">
+                        {{if .SubmissionID}}<a href="{{base}}/submissions/{{.SubmissionID}}" class="text-indigo-600 hover:text-indigo-800 hover:underline" title="{{.SubmissionID}} / {{.TaskID}}">{{if .WorkflowName}}{{.WorkflowName}}{{else}}{{.SubmissionID}}{{end}}</a>{{else}}{{.WorkflowName}}{{end}}
+                    </td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .Owner}}{{.Owner}}{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{.WorkerGroup}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500 font-mono">{{if .URL}}{{.URL}}{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .GPUIndexes}}{{.GPUIndexes}}{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{if .ChargedCores}}{{.ChargedCores}}{{else}}-{{end}} / {{if .ChargedRamMB}}{{.ChargedRamMB}} MiB{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500" title="{{.WorkerID}}">{{if .WorkerName}}{{.WorkerName}}{{else if .WorkerID}}{{truncate .WorkerID 12}}{{else}}-{{end}}</td>
+                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {{formatTime .QueuedSince}}<br>
+                        <span class="text-xs">{{if .ReadyAt}}ready {{formatTimePtr .ReadyAt}}{{else if .EndedAt}}ended {{formatTimePtr .EndedAt}}{{else}}not ready{{end}}</span>
+                    </td>
+                    <td class="px-3 py-4 text-sm text-gray-500 max-w-xs break-words">{{if .Reason}}{{.Reason}}{{else}}-{{end}}</td>
+                </tr>
+                {{end}}
+            </tbody>
+        </table>
+    </div>
+    {{else}}
+    <div class="bg-white shadow rounded-lg p-12 text-center">
+        <h3 class="mt-2 text-sm font-medium text-gray-900">No services to show</h3>
+        <p class="mt-1 text-sm text-gray-500">{{if .IncludeEnded}}You see the services of your own submissions and of the worker groups you manage.{{else}}No active service. <a href="{{base}}/services?all=true" class="text-indigo-600 hover:text-indigo-500">Show ended services</a>{{end}}</p>
     </div>
     {{end}}
 </div>

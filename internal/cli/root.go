@@ -85,6 +85,7 @@ func NewRootCmd() *cobra.Command {
 		newBundleCmd(),
 		newAdminCmd(),
 		newWorkerGroupsCmd(),
+		newServicesCmd(),
 	)
 
 	return root

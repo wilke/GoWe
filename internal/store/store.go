@@ -163,6 +163,10 @@ type Store interface {
 	// of its descendant child submissions, is a RUNNING service.
 	// DeleteSubmission refuses such a submission (ErrSubmissionHasRunningService).
 	HasRunningService(ctx context.Context, submissionID string) (bool, error)
+	// ListServices lists service tasks (is_service) with their submission,
+	// workflow name and worker name, newest first, filtered by opts (see
+	// model.ServiceListOptions). Who may see which is the caller's check.
+	ListServices(ctx context.Context, opts model.ServiceListOptions) ([]model.ServiceListEntry, error)
 	// ForceReleaseService ends the RUNNING service task taskID of submission
 	// submissionID whose worker cannot confirm a stop (service_lost_at set,
 	// no worker row, a stop request older than model.ServiceStopReleaseAfter,

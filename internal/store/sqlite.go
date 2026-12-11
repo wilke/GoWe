@@ -419,15 +419,9 @@ func (s *SQLStore) ListWorkflows(ctx context.Context, opts model.ListOptions) ([
 		pat := "%" + opts.Search + "%"
 		args = append(args, pat, pat, pat)
 	}
-	for _, lbl := range opts.Labels {
-		if k, v, ok := strings.Cut(lbl, ":"); ok {
-			where = append(where, s.dialect.jsonTextParam("labels")+` = ?`)
-			args = append(args, k, v)
-		} else {
-			where = append(where, s.dialect.jsonAnyValueEquals("labels"))
-			args = append(args, lbl)
-		}
-	}
+	lblWhere, lblArgs := s.labelConditions("labels", opts.Labels)
+	where = append(where, lblWhere...)
+	args = append(args, lblArgs...)
 
 	whereSQL := ""
 	if len(where) > 0 {
@@ -499,6 +493,24 @@ func (s *SQLStore) ListWorkflows(ctx context.Context, opts model.ListOptions) ([
 		workflows = append(workflows, &wf)
 	}
 	return workflows, total, rows.Err()
+}
+
+// labelConditions returns one WHERE condition (and its arguments) per label
+// filter on the JSON labels column col: "key:value" matches that key's value
+// exactly, a filter without ":" matches any key's value.
+func (s *SQLStore) labelConditions(col string, labels []string) ([]string, []any) {
+	var where []string
+	var args []any
+	for _, lbl := range labels {
+		if k, v, ok := strings.Cut(lbl, ":"); ok {
+			where = append(where, s.dialect.jsonTextParam(col)+` = ?`)
+			args = append(args, k, v)
+		} else {
+			where = append(where, s.dialect.jsonAnyValueEquals(col))
+			args = append(args, lbl)
+		}
+	}
+	return where, args
 }
 
 func (s *SQLStore) UpdateWorkflow(ctx context.Context, wf *model.Workflow) error {
