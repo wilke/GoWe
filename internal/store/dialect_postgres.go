@@ -253,6 +253,10 @@ func (postgresDialect) jsonTextParam(col string) string {
 	return pgIfObject(col, col+`::json ->> CAST(? AS TEXT)`)
 }
 
+func (postgresDialect) textTail(col string, n int) string {
+	return `right(` + col + `, ` + strconv.Itoa(n) + `)`
+}
+
 func (postgresDialect) jsonAnyValueEquals(col string) string {
 	return `EXISTS (SELECT 1 FROM json_each_text(CASE WHEN ` + col + ` IS JSON OBJECT THEN ` + col +
 		`::json ELSE '{}'::json END) AS kv WHERE kv.value = ?)`

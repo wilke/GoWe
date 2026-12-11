@@ -676,7 +676,7 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.ID, sub.WorkflowID, sub.WorkflowName, string(sub.State),
-		string(inputsJSON), string(outputsJSON), string(labelsJSON),
+		string(inputsJSON), string(outputsJSON), s.dialect.jsonDoc(string(labelsJSON)),
 		sub.SubmittedBy, formatTime(sub.CreatedAt), completedAt,
 		storedToken, tokenExpiry, sub.AuthProvider, sub.ParentTaskID,
 		sub.OutputDestination, sub.OutputState,
@@ -1165,7 +1165,7 @@ func (s *SQLStore) execSubmissionUpdate(ctx context.Context, sub *model.Submissi
 	}
 
 	args := append([]any{
-		string(sub.State), string(outputsJSON), string(labelsJSON), errorJSON,
+		string(sub.State), string(outputsJSON), s.dialect.jsonDoc(string(labelsJSON)), errorJSON,
 		completedAt, sub.OutputDestination, sub.OutputState,
 		formatTimePtr(sub.PrestageStartedAt), formatTimePtr(sub.PrestageCompletedAt),
 		formatTimePtr(sub.PoststageStartedAt), formatTimePtr(sub.PoststageCompletedAt),

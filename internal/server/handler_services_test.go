@@ -71,6 +71,7 @@ func TestListServices_Visibility(t *testing.T) {
 	seedListedService(t, st, "sub_g", "svc_g", "alice", "g", "", nil)
 	seedListedService(t, st, "sub_robot", "svc_robot", robot, "g", "", nil)
 	seedListedService(t, st, "sub_other", "svc_other", "bob", "h", "", nil)
+	seedListedService(t, st, "sub_mgr", "svc_mgr", "mgr", "h", "", nil) // the manager's own, in a group mgr does not manage
 
 	tests := []struct {
 		name  string
@@ -78,9 +79,9 @@ func TestListServices_Visibility(t *testing.T) {
 		code  int
 		want  string
 	}{
-		{"admin", adminAuthToken, http.StatusOK, "svc_g,svc_other,svc_own,svc_robot"},
+		{"admin", adminAuthToken, http.StatusOK, "svc_g,svc_mgr,svc_other,svc_own,svc_robot"},
 		{"owner", plainToken, http.StatusOK, "svc_own"},
-		{"group manager", mgrToken, http.StatusOK, "svc_g,svc_robot"},
+		{"group manager who also owns one elsewhere", mgrToken, http.StatusOK, "svc_g,svc_mgr,svc_robot"},
 		{"other user", "un=carol|tokenid=t-carol|expiry=4102444800|sig=c", http.StatusOK, ""},
 		{"service identity", robotToken, http.StatusOK, "svc_robot"},
 		{"anonymous", "", http.StatusUnauthorized, ""},
@@ -114,7 +115,7 @@ func TestListServices_ReasonScrubbed(t *testing.T) {
 		StagerOverrides: &model.StagerOverrides{HTTPCredential: &model.HTTPCredential{Type: "bearer", Token: token}},
 		Secrets:         map[string]string{"HF_TOKEN": secret},
 	}
-	stderr := "\nlogin failed for " + token + " / " + secret + " " + strings.Repeat("y", 500) + "\nmore"
+	stderr := "INFO starting\nlogin failed for " + token + " / " + secret + " " + strings.Repeat("y", 500) + "\n\n"
 	seedListedService(t, st, "sub_own", "svc_own", "plain", "h", stderr, hints)
 
 	w, env := mgDo(t, srv, "GET", servicesPath, "", plainToken)
@@ -122,7 +123,7 @@ func TestListServices_ReasonScrubbed(t *testing.T) {
 		t.Fatalf("GET = %d %s", w.Code, w.Body.String())
 	}
 	raw := string(env.Data)
-	for _, s := range []string{token, secret, "secrets", "http_credential", "runtime_hints", "more"} {
+	for _, s := range []string{token, secret, "secrets", "http_credential", "runtime_hints", "INFO starting"} {
 		if strings.Contains(raw, s) {
 			t.Errorf("answer contains %q: %s", s, raw)
 		}
@@ -140,10 +141,47 @@ func TestListServices_ReasonScrubbed(t *testing.T) {
 	}
 }
 
+// A service whose submission row is gone is seen by a server admin only:
+// not by its former owner, not by a manager of its group.
+func TestListServices_SubmissionRowGone(t *testing.T) {
+	srv, st, raw := newFileManagedGroupServer(t) // g: manager mgr
+	seedListedService(t, st, "sub_gone", "svc_gone", "plain", "g", "", nil)
+	if _, err := raw.ExecContext(context.Background(), `DELETE FROM submissions WHERE id = ?`, "sub_gone"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, token, want string
+	}{
+		{"admin", adminAuthToken, "svc_gone"},
+		{"former owner", plainToken, ""},
+		{"manager of its group", mgrToken, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, env := mgDo(t, srv, "GET", servicesPath, "", c.token)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET = %d %s", w.Code, w.Body.String())
+			}
+			if got := serviceIDs(t, env); got != c.want {
+				t.Errorf("services = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestListServices_Query(t *testing.T) {
 	srv, st, _ := newManagedGroupServer(t)
 	seedListedService(t, st, "sub_a", "svc_a", "plain", "h", "", nil)
 	seedListedService(t, st, "sub_b", "svc_b", "plain", "h", "", nil)
+	seedListedService(t, st, "sub_e", "svc_ended", "plain", "h", "exited", nil)
+	ended, err := st.GetTask(context.Background(), "svc_ended")
+	if err != nil || ended == nil {
+		t.Fatalf("GetTask: %v %v", ended, err)
+	}
+	done := time.Now().UTC()
+	ended.State, ended.CompletedAt = model.TaskStateFailed, &done
+	if err := st.UpdateTask(context.Background(), ended); err != nil {
+		t.Fatal(err)
+	}
 
 	tests := []struct {
 		name  string
@@ -151,7 +189,9 @@ func TestListServices_Query(t *testing.T) {
 		code  int
 		want  string
 	}{
-		{"all", "?all=true", http.StatusOK, "svc_a,svc_b"},
+		{"default: active only", "", http.StatusOK, "svc_a,svc_b"},
+		{"all", "?all=true", http.StatusOK, "svc_a,svc_b,svc_ended"},
+		{"all=false", "?all=false", http.StatusOK, "svc_a,svc_b"},
 		{"label", "?label=project:sub_a", http.StatusOK, "svc_a"},
 		{"label value", "?label=sub_b", http.StatusOK, "svc_b"},
 		{"limit", "?limit=1", http.StatusOK, "svc_b"},

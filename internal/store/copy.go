@@ -80,6 +80,7 @@ var copyTables = []copyTable{
 // copyJSONDocColumns are the columns holding a JSON document that SQL parses
 // (see dialect.jsonDoc), as "table.column".
 var copyJSONDocColumns = map[string]bool{
+	"submissions.labels":  true,
 	"tasks.runtime_hints": true,
 	"workflows.labels":    true,
 }

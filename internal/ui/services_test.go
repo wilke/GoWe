@@ -71,6 +71,23 @@ func TestServicesPage(t *testing.T) {
 		})
 	}
 
+	t.Run("toggle without a label filter", func(t *testing.T) {
+		_, cookie := newTestSession(t, u, "alice", string(model.RoleUser))
+		for _, path := range []string{"/services", "/services?all=true"} {
+			body := get(t, path, cookie).Body.String()
+			if !strings.Contains(body, `href="/services?all=true"`) {
+				t.Errorf("%s: no Show ended link without labels", path)
+			}
+			// The nav tab and the Active toggle.
+			if n := strings.Count(body, `href="/services"`); n != 2 {
+				t.Errorf("%s: %d links to /services, want the nav tab and the Active toggle", path, n)
+			}
+			if strings.Contains(body, "?label=") || strings.Contains(body, "&amp;label=") {
+				t.Errorf("%s: a label parameter appears without a label filter", path)
+			}
+		}
+	})
+
 	t.Run("bad query", func(t *testing.T) {
 		_, cookie := newTestSession(t, u, "alice", string(model.RoleUser))
 		if rec := get(t, "/services?limit=0", cookie); rec.Code != http.StatusBadRequest {

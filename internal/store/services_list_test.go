@@ -78,7 +78,8 @@ func seedServiceList(t *testing.T, st *SQLStore) {
 	mustCreateTask(t, st, listSvc(t, "svc_new", "sub_a", "llm", model.TaskStateRunning, "wrk_s", time.Minute))
 	mustCreateTask(t, st, listSvc(t, "svc_q", "sub_b", "gpu", model.TaskStateQueued, "", 2*time.Minute))
 	old := listSvc(t, "svc_old", "sub_a", "llm", model.TaskStateFailed, "wrk_s", 3*time.Minute)
-	old.Stderr = "\n  model server exited with code 1\nsecond line"
+	old.Stderr = "INFO model server up\n  RuntimeError: CUDA out of memory\n"
+	old.ExitCode = intP(1)
 	mustCreateTask(t, st, old)
 	plain := listSvc(t, "plain", "sub_a", "llm", model.TaskStateRunning, "wrk_s", 30*time.Second)
 	plain.RuntimeHints.Service = nil
@@ -169,7 +170,7 @@ func TestListServices_Fields(t *testing.T) {
 
 	old := by["svc_old"]
 	if old.ServiceState != model.ServiceStateStopped || old.EndedAt == nil ||
-		old.Reason != "model server exited with code 1" {
+		old.Reason != "exit code 1: RuntimeError: CUDA out of memory" {
 		t.Errorf("ended service = %+v", old)
 	}
 }
@@ -243,5 +244,189 @@ func TestListServices_ReasonScrubbedAndCut(t *testing.T) {
 	}
 	if n := len([]rune(r)); n != model.MaxServiceReasonRunes || !strings.HasSuffix(r, "...") {
 		t.Errorf("reason length %d (suffix %q), want %d ending in ...", n, r[len(r)-3:], model.MaxServiceReasonRunes)
+	}
+}
+
+// execSQL runs one statement on the store's database.
+func execSQL(t *testing.T, st *SQLStore, query string, args ...any) {
+	t.Helper()
+	if _, err := st.db.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
+
+// Rows the services list must cope with: a cancelled submission whose
+// service is stopping, a worker row or a submission row that is gone, equal
+// creation times.
+func TestListServices_EdgeRows(t *testing.T) {
+	ctx := context.Background()
+	list := func(t *testing.T, st *SQLStore, opts model.ServiceListOptions) map[string]model.ServiceListEntry {
+		t.Helper()
+		got, err := st.ListServices(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		by := map[string]model.ServiceListEntry{}
+		for _, e := range got {
+			by[e.TaskID] = e
+		}
+		return by
+	}
+
+	t.Run("cancelled submission, stop requested", func(t *testing.T) {
+		st := testStore(t)
+		seedServiceList(t, st)
+		execSQL(t, st, `UPDATE submissions SET state = ? WHERE id = ?`, string(model.SubmissionStateCancelled), "sub_a")
+		execSQL(t, st, `UPDATE tasks SET service_stop_requested_at = ? WHERE id = ?`, formatTime(time.Now().UTC()), "svc_new")
+		e, ok := list(t, st, model.ServiceListOptions{})["svc_new"]
+		if !ok || e.ServiceState != model.ServiceStateStopping || !e.StopRequested || e.TaskState != model.TaskStateRunning {
+			t.Errorf("stopping service listed = %v, entry %+v", ok, e)
+		}
+	})
+
+	t.Run("worker row gone", func(t *testing.T) {
+		st := testStore(t)
+		seedServiceList(t, st)
+		execSQL(t, st, `DELETE FROM workers WHERE id = ?`, "wrk_s")
+		e := list(t, st, model.ServiceListOptions{})["svc_new"]
+		if e.WorkerID != "wrk_s" || e.WorkerName != "" {
+			t.Errorf("worker id %q name %q, want wrk_s and empty", e.WorkerID, e.WorkerName)
+		}
+	})
+
+	t.Run("submission row gone", func(t *testing.T) {
+		st := testStore(t)
+		seedServiceList(t, st)
+		execSQL(t, st, `DELETE FROM submissions WHERE id = ?`, "sub_b")
+		e, ok := list(t, st, model.ServiceListOptions{})["svc_q"]
+		if !ok || e.Owner != "" || e.WorkflowID != "" || e.SubmittedAt != nil || e.Labels != nil {
+			t.Errorf("unfiltered list: listed %v, entry %+v", ok, e)
+		}
+		if _, ok := list(t, st, model.ServiceListOptions{Owner: "bob"})["svc_q"]; ok {
+			t.Error("the former owner still sees the service of a deleted submission")
+		}
+		if _, ok := list(t, st, model.ServiceListOptions{Groups: []string{"gpu"}})["svc_q"]; ok {
+			t.Error("a group filter must not match a service whose submission is gone")
+		}
+	})
+
+	t.Run("equal created_at ordered by task id", func(t *testing.T) {
+		st := testStore(t)
+		listSub(t, st, "sub_t", "wf_t", "alice", nil)
+		at := time.Now().UTC().Truncate(time.Second)
+		for _, id := range []string{"svc_b", "svc_c", "svc_a"} {
+			tk := listSvc(t, id, "sub_t", "llm", model.TaskStateQueued, "", time.Minute)
+			tk.CreatedAt = at
+			mustCreateTask(t, st, tk)
+		}
+		for i := 0; i < 3; i++ {
+			got, err := st.ListServices(ctx, model.ServiceListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ids := listIDs(got); ids != "svc_c,svc_b,svc_a" {
+				t.Fatalf("order = %q, want svc_c,svc_b,svc_a", ids)
+			}
+		}
+	})
+}
+
+// A long stderr is read only at its start and end: the worker's message line
+// and the last log line still make the reason, a line cut at either edge
+// never does, and hints that cannot be parsed give no reason at all.
+func TestListServices_ReasonFromLongStderr(t *testing.T) {
+	ctx := context.Background()
+	reasonOf := func(t *testing.T, st *SQLStore, id string) string {
+		t.Helper()
+		got, err := st.ListServices(ctx, model.ServiceListOptions{IncludeEnded: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range got {
+			if e.TaskID == id {
+				return e.Reason
+			}
+		}
+		t.Fatalf("%s not listed", id)
+		return ""
+	}
+	filler := strings.Repeat("INFO loading shard\n", 2000) // ~38 KB
+
+	tests := []struct {
+		name, stderr, want string
+	}{
+		{"start timeout, long tail",
+			"service did not become ready within 600 s\nservice stderr (tail):\n... [truncated] ...\nx\n" + filler + "INFO last words\n",
+			"exit code 143: service did not become ready within 600 s: INFO last words"},
+		{"exited, long tail", "... [truncated] ...\nfrag\n" + filler + "FATAL: no GPU\n", "exit code 143: FATAL: no GPU"},
+		{"one huge line", strings.Repeat("z", 20000), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			listSub(t, st, "sub_l", "wf_l", "alice", nil)
+			tk := listSvc(t, "svc_l", "sub_l", "llm", model.TaskStateFailed, "wrk_s", time.Minute)
+			tk.Stderr, tk.ExitCode = tt.stderr, intP(143)
+			mustCreateTask(t, st, tk)
+			if got := reasonOf(t, st, "svc_l"); got != tt.want {
+				t.Errorf("reason = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("unparsable hints: no reason", func(t *testing.T) {
+		st := testStore(t)
+		listSub(t, st, "sub_l", "wf_l", "alice", nil)
+		tk := listSvc(t, "svc_l", "sub_l", "llm", model.TaskStateFailed, "wrk_s", time.Minute)
+		tk.Stderr = "boom"
+		mustCreateTask(t, st, tk)
+		execSQL(t, st, `UPDATE tasks SET runtime_hints = ? WHERE id = ?`, `{"worker_group":"llm",`, "svc_l")
+		if got := reasonOf(t, st, "svc_l"); got != "" {
+			t.Errorf("reason = %q, want none", got)
+		}
+	})
+}
+
+// A NUL character in a submission label value must not break a
+// label-filtered list (PostgreSQL cannot hold NUL in text, SQLSTATE 22P05).
+func TestListServices_NULInLabel(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	listSub(t, st, "sub_n", "wf_n", "alice", map[string]string{"project": "a\x00b", "team": "x"})
+	mustCreateTask(t, st, listSvc(t, "svc_n", "sub_n", "llm", model.TaskStateQueued, "", time.Minute))
+	// Also through UpdateSubmission, the other writer of the column.
+	sub, err := st.GetSubmission(ctx, "sub_n")
+	if err != nil || sub == nil {
+		t.Fatalf("GetSubmission: %v %v", sub, err)
+	}
+	sub.Labels["other"] = "c\x00d"
+	if err := st.UpdateSubmission(ctx, sub); err != nil {
+		t.Fatalf("UpdateSubmission: %v", err)
+	}
+	for _, labels := range [][]string{{"team:x"}, {"x"}, {"project:nope"}} {
+		got, err := st.ListServices(ctx, model.ServiceListOptions{Labels: labels})
+		if err != nil {
+			t.Fatalf("ListServices(labels %v): %v", labels, err)
+		}
+		want := "svc_n"
+		if labels[0] == "project:nope" {
+			want = ""
+		}
+		if ids := listIDs(got); ids != want {
+			t.Errorf("labels %v: %q, want %q", labels, ids, want)
+		}
+	}
+}
+
+func TestMigrate_ServicesIndexIdempotent(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := st.Migrate(ctx); err != nil {
+			t.Fatalf("migrate #%d: %v", i+2, err)
+		}
+	}
+	if !hasIndex(t, st, "idx_tasks_services") {
+		t.Error("index idx_tasks_services missing")
 	}
 }

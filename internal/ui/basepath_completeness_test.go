@@ -235,6 +235,15 @@ func TestBasePathCompleteness(t *testing.T) {
 		})
 	}
 
+	// The nav tab "Services" on another page carries the base path.
+	t.Run("nav services link", func(t *testing.T) {
+		for _, path := range []string{"/", "/workers"} {
+			if body := get(path).Body.String(); !strings.Contains(body, `href="`+basePathUnderTest+`/services"`) {
+				t.Errorf("GET %s: no nav link to %s/services", path, basePathUnderTest)
+			}
+		}
+	})
+
 	// The worker group forms whose answer is a page (the kept keys after a
 	// rule change, the raw key after issuing one, an operation's error) and
 	// the redirects of the others.

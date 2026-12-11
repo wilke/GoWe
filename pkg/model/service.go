@@ -592,6 +592,7 @@ type ServiceListOptions struct {
 	// Owner, when set, keeps services of submissions submitted by exactly
 	// this user. Groups, when set, keeps services of these worker groups.
 	// With both set a service matches either; with neither, every service.
+	// A service whose submission row is gone matches neither filter.
 	Owner  string
 	Groups []string
 	// Labels are submission label filters: "key:value" (exact) or "value"
@@ -664,20 +665,41 @@ func ServiceURL(scheme, host string, port int) string {
 	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// ServiceReason is the reason of a services list entry: detail (the status
-// detail) when not blank, else the first non-blank line of stderr; with every
-// value of secrets of at least MinSecretValueBytes bytes replaced by
+// The lines a worker writes into a service task's stderr around the log tail
+// (internal/worker/service.go, internal/toolexec).
+const (
+	// ServiceLogTruncatedMarker is the first line of a log tail whose start
+	// was dropped (the line after it may be a fragment).
+	ServiceLogTruncatedMarker = "... [truncated] ..."
+	// serviceLogTailHeader introduces the log tail after the worker's own
+	// one-line message (start timeout, foreign listener).
+	serviceLogTailHeader = "service stderr (tail):"
+	// serviceLogPathPrefix replaces the tail of a service taken up after a
+	// worker restart.
+	serviceLogPathPrefix = "service stderr log on the worker host:"
+)
+
+// ServiceReason is the reason of a services list entry. It is detail (the
+// status detail) when not blank. Otherwise it comes from stderr, which for an
+// ended service is what its worker wrote: either the tail of the service's
+// log (the service exited on its own; possibly starting with
+// ServiceLogTruncatedMarker and a line fragment) or a one-line message of the
+// worker or the server, possibly followed by a "service stderr (tail):"
+// section or the log's path. With such a section the reason is the message
+// line, then ": " and the last non-blank line of the tail, if any; without
+// one, the last non-blank line of stderr. The truncation marker is never
+// taken. When exitCode is set and positive (a negative code means unknown)
+// and the text does not already name it, "exit code N: " is put in front.
+// Every value of secrets of at least MinSecretValueBytes bytes is replaced by
 // "[REDACTED]" (before cutting, so no part of one survives), control and
-// format characters made spaces, and cut to MaxServiceReasonRunes runes
-// (ending in "..." when cut).
-func ServiceReason(detail, stderr string, secrets []string) string {
+// format characters become spaces, and the text is cut to
+// MaxServiceReasonRunes runes (ending in "..." when cut).
+func ServiceReason(detail, stderr string, exitCode *int, secrets []string) string {
 	text := strings.TrimSpace(detail)
 	if text == "" {
-		for _, line := range strings.Split(stderr, "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				text = line
-				break
-			}
+		text = stderrReason(stderr)
+		if text != "" && exitCode != nil && *exitCode > 0 && !strings.Contains(text, fmt.Sprintf("code %d", *exitCode)) {
+			text = fmt.Sprintf("exit code %d: %s", *exitCode, text)
 		}
 	}
 	if text == "" {
@@ -699,4 +721,37 @@ func ServiceReason(detail, stderr string, secrets []string) string {
 		text = string(r[:MaxServiceReasonRunes-3]) + "..."
 	}
 	return text
+}
+
+// stderrReason is ServiceReason's text from stderr (see there).
+func stderrReason(stderr string) string {
+	lines := strings.Split(stderr, "\n")
+	lastLine := func(ls []string) string {
+		for i := len(ls) - 1; i >= 0; i-- {
+			if l := strings.TrimSpace(ls[i]); l != "" && l != ServiceLogTruncatedMarker {
+				return l
+			}
+		}
+		return ""
+	}
+	for i, l := range lines {
+		l = strings.TrimSpace(l)
+		if l != serviceLogTailHeader && !strings.HasPrefix(l, serviceLogPathPrefix) {
+			continue
+		}
+		msg := lastLine(lines[:i])
+		var tail string
+		if l == serviceLogTailHeader {
+			tail = lastLine(lines[i+1:])
+		}
+		switch {
+		case msg == "":
+			return tail
+		case tail == "":
+			return msg
+		default:
+			return msg + ": " + tail
+		}
+	}
+	return lastLine(lines)
 }

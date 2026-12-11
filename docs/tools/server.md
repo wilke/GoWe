@@ -1309,10 +1309,17 @@ Response (`data`):
   request; empty while a task not yet RUNNING has no status. `queued_since` is when the task was created, so a reader
   sees how long a service has waited for a worker.
 - `url` is `scheme://host:port` when the worker reported host and port. `ended_at` is set for an ended task.
-- `reason` (when present) says why a service ended or is not healthy: the status detail, else the first non-empty line
-  of the task's stderr, with the task's credential and secrets and the submission's token masked (`[REDACTED]`), cut to
-  300 characters. Tokens, the storage credential, the environment, the tool document and full stderr are never part
-  of the answer.
+- `reason` (when present) says why a service ended or is not healthy: the status detail; otherwise taken from the
+  task's stderr (of which the server reads only the first 1 KiB and the last 4 KiB): the last non-empty line of the
+  service's log tail, or the worker's own message (start timeout, foreign listener, shutdown, ...) followed by the
+  last line of the log tail it attached; prefixed with `exit code N: ` for a positive exit code the text does not
+  already name; cut to 300 characters. The secrets the server still holds for the task (its delegated credential and
+  submission secrets while it has not ended, the submission's token until it is purged) are masked as `[REDACTED]`;
+  once a task has ended its hints are scrubbed, so for an ended service the reason relies on the redaction its worker
+  applied to the log tail before reporting it. A task whose stored hints cannot be read shows no reason. Tokens, the
+  storage credential, the environment, the tool document and full stderr are never part of the answer.
+- A service task whose submission row is gone (the case force release handles for admins only) is listed to server
+  admins only.
 
 ---
 

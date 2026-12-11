@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	sqlite "modernc.org/sqlite"
@@ -78,6 +79,9 @@ type dialect interface {
 	// jsonAnyValueEquals is a condition, binding one ? parameter, that is
 	// true when some top-level value of col equals that parameter.
 	jsonAnyValueEquals(col string) string
+	// textTail is the last n characters of the text column col (all of it
+	// when shorter).
+	textTail(col string, n int) string
 
 	// isUniqueViolation reports whether err is a unique-constraint
 	// violation, on a primary key or on a unique index.
@@ -253,6 +257,11 @@ func (sqliteDialect) jsonRemove(col string, paths ...string) string {
 }
 
 func (sqliteDialect) jsonTextParam(col string) string { return `json_extract(` + col + `, '$.'||?)` }
+
+// textTail uses substr with a negative start: the last n characters.
+func (sqliteDialect) textTail(col string, n int) string {
+	return `substr(` + col + `, -` + strconv.Itoa(n) + `)`
+}
 
 func (sqliteDialect) jsonAnyValueEquals(col string) string {
 	return `EXISTS (SELECT 1 FROM json_each(` + col + `) WHERE json_each.value = ?)`
