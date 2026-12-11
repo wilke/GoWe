@@ -176,6 +176,7 @@ func TestServiceHint_FractionInput(t *testing.T) {
 		{"double", body("frac"), withFrac("double"), "frac", ""},
 		{"empty value", body(`""`), withFrac("float"), "", "gpu_memory_fraction_input must not be empty"},
 		{"optional float", body("frac"), withFrac("float?"), "", `must name an input of type float or double, it is "float?"`},
+		{"union with null", body("frac"), withFrac("\n        type: [null, float]"), "", "must name an input of type float or double"},
 		{"string input", body("name"), ident, "", `must name an input of type float or double, it is "string"`},
 		{"not an input", body("nope"), ident, "", `"nope" is not an input of tool`},
 		{"same as port_input", body("port"), ident, "", "must differ from port_input"},

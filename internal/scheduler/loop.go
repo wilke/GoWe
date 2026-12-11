@@ -2013,6 +2013,11 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 		task.RuntimeHints.Service = nil
 		task.RuntimeHints.GPUMemoryMB = 0
 	}
+	// Only a service task carries a GPU memory declaration, whatever the
+	// template held.
+	if task.RuntimeHints != nil && task.RuntimeHints.Service == nil {
+		task.RuntimeHints.GPUMemoryMB = 0
+	}
 
 	// Worker group: tool hints, then step hints, then the submission label
 	// (same resolution the dispatch preflight uses, see resolveWorkerGroup).

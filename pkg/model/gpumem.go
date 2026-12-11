@@ -41,8 +41,11 @@ func ParseGPUMemory(v any) (int64, error) {
 		if x != math.Trunc(x) || math.IsInf(x, 0) || math.IsNaN(x) {
 			return 0, fmt.Errorf("gpu_memory %v is not an integer; use %s", x, gpuMemoryForms)
 		}
-		if x > float64(MaxGPUMemoryMB) || x < -float64(MaxGPUMemoryMB) {
+		if x > float64(MaxGPUMemoryMB) {
 			return 0, tooLargeGPUMemory(fmt.Sprint(x))
+		}
+		if x < -float64(MaxGPUMemoryMB) {
+			return 0, checkErrNonPositive(fmt.Sprint(x))
 		}
 		n = int64(x)
 	case string:
@@ -78,7 +81,7 @@ func parseGPUMemoryString(s string) (int64, error) {
 
 func checkGPUMemoryMiB(n int64, shown string) (int64, error) {
 	if n <= 0 {
-		return 0, fmt.Errorf("gpu_memory %s must be greater than zero; use %s", shown, gpuMemoryForms)
+		return 0, checkErrNonPositive(shown)
 	}
 	if n > MaxGPUMemoryMB {
 		return 0, tooLargeGPUMemory(shown)
@@ -88,4 +91,8 @@ func checkGPUMemoryMiB(n int64, shown string) (int64, error) {
 
 func tooLargeGPUMemory(shown string) error {
 	return fmt.Errorf("gpu_memory %s is above the maximum of %d MiB (1 TiB); use %s", shown, MaxGPUMemoryMB, gpuMemoryForms)
+}
+
+func checkErrNonPositive(shown string) error {
+	return fmt.Errorf("gpu_memory %s must be greater than zero; use %s", shown, gpuMemoryForms)
 }

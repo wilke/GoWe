@@ -93,7 +93,12 @@ hints:
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
 - Placing services on a GPU by declared memory needs a `--gpu-share` worker and a server of the same release. Until
-  both exist the value is recorded, and the service runs with whole GPUs on any service-mode worker.
+  both exist the value is recorded only: `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`), so the service
+  needs a `--gpu` service-mode worker of its group and gets whole GPUs; on a worker without GPUs it waits QUEUED.
+- Until the worker side ships, the worker does not set `gpu_memory_fraction_input`: the tool gets what the job or the
+  input's default supplies, and a `float` input without a default must be given by the submitter.
+- Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`) creates a
+  new row instead of returning the old one, because the old row has no GPU memory.
 
 ### Executor Selection
 

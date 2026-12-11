@@ -245,6 +245,142 @@ $graph:
 	}
 }
 
+// subWFDoc is a bare workflow whose top-level step b runs the inline
+// sub-workflow inner; innerExtra is YAML (indented 6) added to the
+// sub-workflow itself and innerSteps (indented 8) are its steps.
+func subWFDoc(innerExtra, innerSteps string) string {
+	if innerSteps == "" {
+		innerSteps = " {}\n"
+	} else {
+		innerSteps = "\n" + innerSteps
+	}
+	return `cwlVersion: v1.2
+class: Workflow
+inputs: []
+outputs: []
+steps:
+  b:
+    run:
+      class: Workflow
+      id: inner
+` + innerExtra + `      inputs: []
+      outputs: []
+      steps:` + innerSteps + `    in: {}
+    out: []
+`
+}
+
+// gm returns gowe:Execution with gpu_memory under the key (hints or
+// requirements), indented by n spaces.
+func gm(key string, n int) string {
+	pad := strings.Repeat(" ", n)
+	return pad + key + ":\n" + pad + "  gowe:Execution:\n" + pad + "    gpu_memory: 24GiB\n"
+}
+
+func TestGPUMemory_PlacementEveryBranch(t *testing.T) {
+	cltStep := func(id, stepExtra, toolExtra string) string {
+		return "        " + id + ":\n" + stepExtra + `          run:
+            class: CommandLineTool
+            baseCommand: [serve]
+            inputs: []
+            outputs: []
+` + toolExtra + `          in: {}
+          out: []
+`
+	}
+	etStep := func(toolExtra string) string {
+		return `        e:
+          run:
+            class: ExpressionTool
+            inputs: []
+            outputs: []
+            expression: "$({})"
+` + toolExtra + `          in: {}
+          out: []
+`
+	}
+	depth2 := func(leafTool string) string {
+		return `        mid:
+          run:
+            class: Workflow
+            id: leaf
+            inputs: []
+            outputs: []
+            steps:
+              t:
+                run:
+                  class: CommandLineTool
+                  baseCommand: [serve]
+                  inputs: []
+                  outputs: []
+` + leafTool + `                in: {}
+                out: []
+          in: {}
+          out: []
+`
+	}
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"sub-workflow hints", subWFDoc(gm("hints", 6), ""), "sub-workflow inner"},
+		{"sub-workflow requirements", subWFDoc(gm("requirements", 6), ""), "sub-workflow inner"},
+		{"sub-workflow step hints", subWFDoc("", cltStep("s", gm("hints", 10), "")), "step s of sub-workflow inner"},
+		{"sub-workflow step requirements", subWFDoc("", cltStep("s", gm("requirements", 10), "")), "step s of sub-workflow inner"},
+		{"sub-workflow tool hints", subWFDoc("", cltStep("s", "", gm("hints", 12))), "of sub-workflow inner"},
+		{"sub-workflow tool requirements", subWFDoc("", cltStep("s", "", gm("requirements", 12))), "of sub-workflow inner"},
+		{"sub-workflow ExpressionTool hints", subWFDoc("", etStep(gm("hints", 12))), "ExpressionTool"},
+		{"sub-workflow ExpressionTool requirements", subWFDoc("", etStep(gm("requirements", 12))), "ExpressionTool"},
+		{"depth 2 hints", subWFDoc("", depth2(gm("hints", 18))), "of sub-workflow leaf"},
+		{"depth 2 requirements", subWFDoc("", depth2(gm("requirements", 18))), "of sub-workflow leaf"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := testParser()
+			graph, err := p.ParseGraph([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("ParseGraph: %v", err)
+			}
+			_, err = p.ToModel(graph, "w")
+			if err == nil || !strings.Contains(err.Error(), tt.want) || !errors.Is(err, ErrInvalidExecutionHint) {
+				t.Fatalf("err = %v, want one containing %q wrapping ErrInvalidExecutionHint", err, tt.want)
+			}
+		})
+	}
+}
+
+// Fraction input on the tool with gpu_memory on the step, and the reverse.
+func TestGPUMemory_FractionAcrossToolAndStep(t *testing.T) {
+	addFrac := func(doc string) string {
+		return strings.Replace(doc, "    inputs:\n      port: int\n      name: string\n    outputs:\n      out:",
+			"    inputs:\n      port: int\n      name: string\n      frac: float\n    outputs:\n      out:", 1)
+	}
+	stepExec := "          gowe:Execution:\n            gpu_memory: 24GiB\n"
+	stepSvc := "          gowe:Service:\n            port_input: port\n            gpu_memory_fraction_input: frac\n"
+	toolSvc := svcBody("port_input: port", "gpu_memory_fraction_input: frac")
+	toolExec := "      gowe:Execution:\n        gpu_memory: 24GiB\n"
+	tests := []struct {
+		name string
+		doc  string
+	}{
+		{"fraction on the tool, gpu_memory on the step", serviceGraphDoc(toolSvc, "", stepExec, "")},
+		{"gpu_memory on the tool, service with fraction on the step", serviceGraphDoc(toolExec+svcBody("port_input: port"), "", stepSvc, "")},
+		{"gpu_memory on the tool, service only on the step", serviceGraphDoc(toolExec, "", stepSvc, "")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, err := modelStepHints(t, addFrac(tt.doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h == nil || h.GPUMemoryMB != 24576 || h.Service == nil || h.Service.GPUMemoryFractionInput != "frac" {
+				t.Fatalf("hints = %+v, want 24576 MiB and the fraction input", h)
+			}
+		})
+	}
+}
+
 func TestGPUMemory_BadValues(t *testing.T) {
 	tests := []struct {
 		name string

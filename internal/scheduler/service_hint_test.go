@@ -313,6 +313,22 @@ func TestServiceTask_CarriesGPUMemory(t *testing.T) {
 	}
 }
 
+// A template that carries gpu_memory without a service (and a step that
+// has none) never yields a task with it.
+func TestServiceTask_GPUMemoryClearedWithoutService(t *testing.T) {
+	sched, _ := testSetup(t)
+	si := &model.StepInstance{ID: "si_1", SubmissionID: "sub_1", StepID: "s"}
+	step := &model.Step{ID: "s", Hints: &model.StepHints{WorkerGroup: "gpu", GPUs: 1}}
+	tmp := &model.Task{RuntimeHints: &model.RuntimeHints{GPUs: 1, GPUMemoryMB: 24576}}
+	task := sched.createTaskFromStep(si, tmp, step, &model.Submission{ID: "sub_1"}, model.ExecutorTypeWorker, -1)
+	if task.RuntimeHints == nil || task.RuntimeHints.GPUMemoryMB != 0 {
+		t.Fatalf("task hints = %+v, want no gpu_memory without a service", task.RuntimeHints)
+	}
+	if tmp.RuntimeHints.GPUMemoryMB != 24576 {
+		t.Error("the template's hints were mutated")
+	}
+}
+
 // A task of a child submission carries neither the service nor its gpu_memory.
 func TestChildSubmissionTask_NoGPUMemory(t *testing.T) {
 	spec := &model.ServiceSpec{PortInput: "port"}

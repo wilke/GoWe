@@ -66,6 +66,29 @@ func registrationWarnings(validatorWarns []model.FieldError, other []string) []s
 	return append(out, other...)
 }
 
+// sameGPUHints reports whether the steps of a and b carry the same GPU count
+// and GPU memory hints (steps compared by position; a service workflow has
+// exactly one).
+func sameGPUHints(a, b *model.Workflow) bool {
+	if len(a.Steps) != len(b.Steps) {
+		return false
+	}
+	for i := range a.Steps {
+		var ga, gb int
+		var ma, mb int64
+		if h := a.Steps[i].Hints; h != nil {
+			ga, ma = h.GPUs, h.GPUMemoryMB
+		}
+		if h := b.Steps[i].Hints; h != nil {
+			gb, mb = h.GPUs, h.GPUMemoryMB
+		}
+		if ga != gb || ma != mb {
+			return false
+		}
+	}
+	return true
+}
+
 // toModelErrorResponse maps a ToModel failure to an HTTP error: a
 // gowe:Execution under requirements, an invalid gowe:Execution value or an invalid gowe:Service hint is the
 // author's mistake (400), anything else stays an internal error.
@@ -238,6 +261,12 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		if existing != nil && newIsService {
 			if _, ok, verr := model.ValidateServiceWorkflow(existing); !ok || verr != nil {
 				s.logger.Info("workflow dedup skipped: the stored row is not a valid service workflow",
+					"id", existing.ID, "hash", mw.ContentHash[:12])
+				existing = nil
+			} else if !sameGPUHints(existing, mw) {
+				// A row stored by a server that ignored gowe:Execution.gpu_memory
+				// carries no GPU memory (and perhaps no GPU): same text, other parse.
+				s.logger.Info("workflow dedup skipped: the stored row has other GPU hints than the new parse",
 					"id", existing.ID, "hash", mw.ContentHash[:12])
 				existing = nil
 			}

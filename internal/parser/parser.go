@@ -2196,11 +2196,11 @@ func cudaDeviceCount(hints, requirements map[string]any, namespaces map[string]s
 				if v, ok := body["cudaDeviceCountMin"]; ok {
 					var err error
 					if n, err = positiveIntValue(v); err != nil {
-						return 0, fmt.Errorf("%s.cudaDeviceCountMin must be an integer >= 1: %w", key, err)
+						return 0, fmt.Errorf("%w: %s.cudaDeviceCountMin must be an integer >= 1: %w", ErrInvalidExecutionHint, key, err)
 					}
 				}
 			default:
-				return 0, fmt.Errorf("%s must be a mapping, got %T", key, raw)
+				return 0, fmt.Errorf("%w: %s must be a mapping, got %T", ErrInvalidExecutionHint, key, raw)
 			}
 			if count == 0 {
 				count = n
@@ -2441,7 +2441,7 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		// the author, so reject it explicitly instead.
 		if raw, ok := goweMap["secret_env"]; ok {
 			if _, isMap := raw.(map[string]any); isMap {
-				return nil, fmt.Errorf("gowe:Execution.secret_env must be a list of secret names, not a mapping")
+				return nil, fmt.Errorf("%w: gowe:Execution.secret_env must be a list of secret names, not a mapping", ErrInvalidExecutionHint)
 			}
 		}
 		h.SecretEnv = stringSlice(goweMap, "secret_env")
@@ -2529,14 +2529,18 @@ const gpuMemoryKey = "gpu_memory"
 // author's mistake, answered with 400.
 var ErrInvalidExecutionHint = errors.New("invalid gowe:Execution hint")
 
-// hasGPUMemory reports whether a hints map declares gowe:Execution.gpu_memory.
-func hasGPUMemory(hints map[string]any) bool {
-	m, ok := executionHintMap(hints)
-	if !ok {
-		return false
+// hasGPUMemory reports whether a hints or requirements map declares
+// gowe:Execution.gpu_memory (requirements too, as hasServiceHint: a misplaced
+// declaration must not escape the placement rule).
+func hasGPUMemory(hints, requirements map[string]any) bool {
+	for _, m := range []map[string]any{hints, requirements} {
+		if body, ok := executionHintMap(m); ok {
+			if _, ok := body[gpuMemoryKey]; ok {
+				return true
+			}
+		}
 	}
-	_, ok = m[gpuMemoryKey]
-	return ok
+	return false
 }
 
 func gpuMemoryPlacementErr(format string, args ...any) error {
@@ -2552,7 +2556,7 @@ func checkGPUMemoryPlacement(graph *cwl.GraphDocument) error {
 	if graph == nil || graph.Workflow == nil {
 		return nil
 	}
-	if hasGPUMemory(graph.Workflow.Hints) {
+	if hasGPUMemory(graph.Workflow.Hints, graph.Workflow.Requirements) {
 		return gpuMemoryPlacementErr("is declared on the workflow; declare it on the CommandLineTool or its step")
 	}
 	topLevel := make(map[string]bool, len(graph.Workflow.Steps))
@@ -2560,12 +2564,12 @@ func checkGPUMemoryPlacement(graph *cwl.GraphDocument) error {
 		topLevel[strings.TrimPrefix(st.Run, "#")] = true
 	}
 	for id, t := range graph.Tools {
-		if t != nil && hasGPUMemory(t.Hints) && !topLevel[id] {
+		if t != nil && hasGPUMemory(t.Hints, t.Requirements) && !topLevel[id] {
 			return gpuMemoryPlacementErr("is declared on tool %s, which no step of the top-level workflow runs", id)
 		}
 	}
 	for id, et := range graph.ExpressionTools {
-		if et != nil && hasGPUMemory(et.Hints) {
+		if et != nil && hasGPUMemory(et.Hints, et.Requirements) {
 			return gpuMemoryPlacementErr("is declared on ExpressionTool %s; it is only valid on a gowe:Service CommandLineTool", id)
 		}
 	}
@@ -2580,22 +2584,22 @@ func checkSubWorkflowGPUMemory(subs map[string]*cwl.GraphDocument) error {
 			continue
 		}
 		if sub.Workflow != nil {
-			if hasGPUMemory(sub.Workflow.Hints) {
+			if hasGPUMemory(sub.Workflow.Hints, sub.Workflow.Requirements) {
 				return gpuMemoryPlacementErr("is declared on sub-workflow %s; a service cannot run inside a sub-workflow", id)
 			}
 			for stepID, st := range sub.Workflow.Steps {
-				if hasGPUMemory(st.Hints) {
+				if hasGPUMemory(st.Hints, st.Requirements) {
 					return gpuMemoryPlacementErr("is declared on step %s of sub-workflow %s; a service cannot run inside a sub-workflow", stepID, id)
 				}
 			}
 		}
 		for toolID, t := range sub.Tools {
-			if t != nil && hasGPUMemory(t.Hints) {
+			if t != nil && hasGPUMemory(t.Hints, t.Requirements) {
 				return gpuMemoryPlacementErr("is declared on tool %s of sub-workflow %s; a service cannot run inside a sub-workflow", toolID, id)
 			}
 		}
 		for toolID, et := range sub.ExpressionTools {
-			if et != nil && hasGPUMemory(et.Hints) {
+			if et != nil && hasGPUMemory(et.Hints, et.Requirements) {
 				return gpuMemoryPlacementErr("is declared on ExpressionTool %s of sub-workflow %s", toolID, id)
 			}
 		}

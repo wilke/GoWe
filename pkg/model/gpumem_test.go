@@ -30,28 +30,39 @@ func TestParseGPUMemory(t *testing.T) {
 			}
 		})
 	}
+	const (
+		notValid = "is not valid"
+		zero     = "must be greater than zero"
+		tooBig   = "above the maximum"
+		notInt   = "is not an integer"
+	)
 	bad := []struct {
 		name string
 		in   any
+		want string
 	}{
-		{"zero", 0},
-		{"negative", -1},
-		{"negative string", "-1"},
-		{"decimal GiB", "1.5GiB"},
-		{"decimal float", 1.5},
-		{"GB", "24GB"},
-		{"G", "24G"},
-		{"lower case gib", "24gib"},
-		{"empty", ""},
-		{"unit only", "GiB"},
-		{"zero GiB", "0GiB"},
-		{"leading space", " 24GiB"},
-		{"above maximum int", MaxGPUMemoryMB + 1},
-		{"above maximum GiB", "1025GiB"},
-		{"huge digits", "99999999999999999999999MiB"},
-		{"bool", true},
-		{"nil", nil},
-		{"list", []any{1}},
+		{"zero", 0, zero},
+		{"negative", -1, zero},
+		{"negative string", "-1", notValid},
+		{"very negative float", -2e6, zero},
+		{"decimal GiB", "1.5GiB", notValid},
+		{"decimal float", 1.5, notInt},
+		{"GB", "24GB", notValid},
+		{"G", "24G", notValid},
+		{"lower case gib", "24gib", notValid},
+		{"empty", "", notValid},
+		{"unit only", "GiB", notValid},
+		{"zero GiB", "0GiB", zero},
+		{"leading space", " 24GiB", notValid},
+		{"above maximum int", int(MaxGPUMemoryMB + 1), tooBig},
+		{"above maximum int64", MaxGPUMemoryMB + 1, tooBig},
+		{"above maximum uint64", uint64(MaxGPUMemoryMB) + 1, tooBig},
+		{"above maximum float", float64(MaxGPUMemoryMB) + 1, tooBig},
+		{"above maximum GiB", "1025GiB", tooBig},
+		{"huge digits", "99999999999999999999999MiB", tooBig},
+		{"bool", true, notValid},
+		{"nil", nil, notValid},
+		{"list", []any{1}, notValid},
 	}
 	for _, tt := range bad {
 		t.Run("refuse "+tt.name, func(t *testing.T) {
@@ -59,9 +70,12 @@ func TestParseGPUMemory(t *testing.T) {
 			if err == nil {
 				t.Fatalf("ParseGPUMemory(%v) = %d, want an error", tt.in, got)
 			}
-			if !strings.Contains(err.Error(), "GiB") {
-				t.Errorf("error %q does not name the accepted forms", err)
+			if !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "GiB") {
+				t.Errorf("error %q does not contain %q and the accepted forms", err, tt.want)
 			}
 		})
+	}
+	if got, err := ParseGPUMemory(uint64(24576)); err != nil || got != 24576 {
+		t.Errorf("uint64: %d, %v", got, err)
 	}
 }
