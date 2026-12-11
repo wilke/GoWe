@@ -33,6 +33,7 @@ func TestSQLiteDialect_Fragments(t *testing.T) {
 		{"jsonRemove one path", d.jsonRemove("runtime_hints", "inject_bvbrc_token"), `json_remove(runtime_hints, '$.inject_bvbrc_token')`},
 		{"jsonTextParam", d.jsonTextParam("labels"), `json_extract(labels, '$.'||?)`},
 		{"jsonAnyValueEquals", d.jsonAnyValueEquals("labels"), `EXISTS (SELECT 1 FROM json_each(labels) WHERE json_each.value = ?)`},
+		{"textTail", d.textTail("t.stderr", 4096), `substr(t.stderr, -4096)`},
 		// The CheckoutTask hint guard, as built from the helpers.
 		{"checkout hint guard",
 			`CASE WHEN ` + d.jsonValid("runtime_hints") + ` THEN ` + d.jsonNumber("runtime_hints", "ram_mb") + ` END`,

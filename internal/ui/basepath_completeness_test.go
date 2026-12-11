@@ -209,6 +209,7 @@ func TestBasePathCompleteness(t *testing.T) {
 		"timing_panel fragment":  "/submissions/" + root.ID + "/timing-panel",
 		"subworkflow_children":   "/submissions/" + root.ID + "/tasks/" + proxyTask.ID + "/children",
 		"workers":                "/workers",
+		"services":               "/services?all=true&label=project:x",
 		"admin/stats":            "/admin",
 		"admin/health":           "/admin/health",
 		"admin/tasks":            "/admin/tasks",
@@ -233,6 +234,15 @@ func TestBasePathCompleteness(t *testing.T) {
 			scanForUnprefixedURLs(t, name+" ("+path+")", rec.Body.String(), basePathUnderTest)
 		})
 	}
+
+	// The nav tab "Services" on another page carries the base path.
+	t.Run("nav services link", func(t *testing.T) {
+		for _, path := range []string{"/", "/workers"} {
+			if body := get(path).Body.String(); !strings.Contains(body, `href="`+basePathUnderTest+`/services"`) {
+				t.Errorf("GET %s: no nav link to %s/services", path, basePathUnderTest)
+			}
+		}
+	})
 
 	// The worker group forms whose answer is a page (the kept keys after a
 	// rule change, the raw key after issuing one, an operation's error) and

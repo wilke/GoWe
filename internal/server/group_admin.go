@@ -156,6 +156,31 @@ func (s *Server) MayChangeWorkflow(_ context.Context, actor ui.GroupActor, wf *m
 		wf.ID, group))
 }
 
+// ListServices implements ui.GroupAdmin: the one rule of who sees which
+// services, used by GET /api/v1/services and the /services page. No user or
+// the anonymous user: unauthorized. A server admin: every service. Anyone
+// else (a service identity included): the services of their own submissions
+// (submitted_by) and of the worker groups they manage by the live policy
+// (groupacl.Policy.ManagedGroups, nil for a service identity). Labels and
+// the limit are checked by the front ends; the store clamps the limit.
+func (s *Server) ListServices(ctx context.Context, actor ui.GroupActor, q ui.ServiceQuery) ([]model.ServiceListEntry, error) {
+	if e := errUnauthenticated(actor); e != nil {
+		return nil, e
+	}
+	opts := model.ServiceListOptions{IncludeEnded: q.IncludeEnded, Labels: q.Labels, Limit: q.Limit}
+	if !actor.IsAdmin {
+		opts.Owner = actor.Username
+		if !model.IsServiceUsername(actor.Username) {
+			opts.Groups = s.groupPolicy.ManagedGroups(actor.Username)
+		}
+	}
+	out, err := s.store.ListServices(ctx, opts)
+	if err != nil {
+		return nil, s.internalErrFor(actor, "", err)
+	}
+	return out, nil
+}
+
 // errRuleNotFound is the 404 of a group without a rule.
 func errRuleNotFound(group string) *ui.GroupError {
 	return groupErr(ui.GroupErrNotFound, model.NewNotFoundError("worker group policy", group).Message)

@@ -70,6 +70,37 @@ func (fakeGroupAdmin) CreateGroupKey(context.Context, GroupActor, string, GroupK
 
 func (fakeGroupAdmin) RevokeGroupKey(context.Context, GroupActor, string, string) error { return nil }
 
+// ListServices answers two services (a ready one with an endpoint and GPUs,
+// an ended one with a reason) to every signed-in actor, and refuses no user.
+// The ready one's group is "g-admin" for a server admin, to show that the
+// page passes the live role.
+func (fakeGroupAdmin) ListServices(_ context.Context, actor GroupActor, q ServiceQuery) ([]model.ServiceListEntry, error) {
+	if actor.Username == "" {
+		return nil, &GroupError{Kind: GroupErrUnauthorized, Message: "authentication required"}
+	}
+	cores, ram, gpus := 8, int64(32768), 2
+	ready := fakeGroupTime.Add(time.Minute)
+	group := "g"
+	if actor.IsAdmin {
+		group = "g-admin"
+	}
+	out := []model.ServiceListEntry{{
+		SubmissionID: "sub_svc", TaskID: "task_svc", WorkflowID: "wf_svc", WorkflowName: "llm-service",
+		Owner: actor.Username, WorkerGroup: group, TaskState: model.TaskStateRunning, ServiceState: model.ServiceStateReady,
+		Host: "node1.example", Port: 20000, Scheme: "http", URL: "http://node1.example:20000",
+		GPUs: []model.ServiceGPU{{UUID: "GPU-a", Index: 3}, {UUID: "GPU-b", Index: 5}}, WorkerID: "wrk_on", WorkerName: "on-node",
+		ChargedCores: &cores, ChargedRamMB: &ram, ChargedGPUs: &gpus, QueuedSince: fakeGroupTime, ReadyAt: &ready,
+	}}
+	if q.IncludeEnded {
+		out = append(out, model.ServiceListEntry{
+			SubmissionID: "sub_old", TaskID: "task_old", WorkflowName: "old-service", Owner: actor.Username,
+			WorkerGroup: "g", TaskState: model.TaskStateFailed, ServiceState: model.ServiceStateStopped,
+			QueuedSince: fakeGroupTime, EndedAt: &ready, Reason: "exit code 1: <boom>",
+		})
+	}
+	return out, nil
+}
+
 func (fakeGroupAdmin) ListGroupWorkers(context.Context, GroupActor, string) ([]GroupWorker, error) {
 	return []GroupWorker{
 		{ID: "wrk_off", Name: "off-node", Hostname: "off.example", PeerAddr: "192.0.2.7", State: model.WorkerStateOffline,

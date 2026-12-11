@@ -524,6 +524,9 @@ func (s *Server) routes() {
 			r.Get("/fleet", s.handleFleetRoster)
 			// Per-host view (#323): same auth and hostname policy as /fleet.
 			r.Get("/hosts", s.handleListHosts)
+			// Services (gowe:Service tasks) the caller may see: own
+			// submissions, managed groups, all for admins (ListServices).
+			r.Get("/services", s.handleListServices)
 
 			// Apps (BV-BRC proxy)
 			r.Route("/apps", func(r chi.Router) {

@@ -574,3 +574,184 @@ func ValidateServiceWorkflow(wf *Workflow) (group string, isService bool, err er
 	}
 	return group, true, CheckServicePortInput(st.ToolInline, st.Hints.Service)
 }
+
+// Bounds of a services list (ServiceListOptions.Limit) and of
+// ServiceListEntry.Reason.
+const (
+	DefaultServiceListLimit = 200
+	MaxServiceListLimit     = 500
+	MaxServiceReasonRunes   = 300
+)
+
+// ServiceListOptions selects the service tasks (tasks.is_service = 1) a
+// services list returns (Store.ListServices), newest first.
+type ServiceListOptions struct {
+	// IncludeEnded lists services whose task is terminal too (default: only
+	// non-terminal tasks).
+	IncludeEnded bool
+	// Owner, when set, keeps services of submissions submitted by exactly
+	// this user. Groups, when set, keeps services of these worker groups.
+	// With both set a service matches either; with neither, every service.
+	// A service whose submission row is gone matches neither filter.
+	Owner  string
+	Groups []string
+	// Labels are submission label filters: "key:value" (exact) or "value"
+	// (any key), all of which must match (the workflows list's rule).
+	Labels []string
+	// Limit is the maximum number of entries (DefaultServiceListLimit when
+	// not positive, at most MaxServiceListLimit).
+	Limit int
+}
+
+// Clamp applies the default and the maximum to Limit.
+func (o *ServiceListOptions) Clamp() {
+	if o.Limit <= 0 {
+		o.Limit = DefaultServiceListLimit
+	}
+	if o.Limit > MaxServiceListLimit {
+		o.Limit = MaxServiceListLimit
+	}
+}
+
+// ServiceListEntry is one service task as the services list shows it
+// (GET /api/v1/services, the /services page, gowe services). It holds no
+// secret: no token, credential, environment, tool document or full stderr.
+type ServiceListEntry struct {
+	SubmissionID string            `json:"submission_id"`
+	TaskID       string            `json:"task_id"`
+	WorkflowID   string            `json:"workflow_id"`
+	WorkflowName string            `json:"workflow_name"`
+	Owner        string            `json:"owner"`
+	WorkerGroup  string            `json:"worker_group"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	TaskState    TaskState         `json:"task_state"`
+	// ServiceState is the shown state (Task.ApplyShownServiceState): the
+	// reported one, or stopped, lost or stopping; "" while a task that is
+	// not yet RUNNING has no status.
+	ServiceState string       `json:"service_state"`
+	Host         string       `json:"host,omitempty"`
+	Port         int          `json:"port,omitempty"`
+	Scheme       string       `json:"scheme,omitempty"`
+	URL          string       `json:"url,omitempty"` // scheme://host:port when host and port are known
+	GPUs         []ServiceGPU `json:"gpus,omitempty"`
+	WorkerID     string       `json:"worker_id,omitempty"`
+	WorkerName   string       `json:"worker_name,omitempty"`
+	ChargedCores *int         `json:"charged_cores,omitempty"`
+	ChargedRamMB *int64       `json:"charged_ram_mb,omitempty"`
+	ChargedGPUs  *int         `json:"charged_gpus,omitempty"`
+	ImageSHA256  string       `json:"image_sha256,omitempty"`
+	SubmittedAt  *time.Time   `json:"submitted_at,omitempty"` // submission created
+	QueuedSince  time.Time    `json:"queued_since"`           // task created
+	StartedAt    *time.Time   `json:"started_at,omitempty"`
+	ReadyAt      *time.Time   `json:"ready_at,omitempty"`
+	UpdatedAt    *time.Time   `json:"updated_at,omitempty"` // last status report
+	// StopRequested is set once the submission was cancelled while the
+	// service ran (service_stop_requested_at).
+	StopRequested bool       `json:"stop_requested"`
+	EndedAt       *time.Time `json:"ended_at,omitempty"`
+	// Reason says why the service ended or is not healthy (ServiceReason).
+	Reason string `json:"reason,omitempty"`
+}
+
+// ServiceURL is scheme://host:port, "" unless host and port are known; the
+// scheme defaults to DefaultServiceScheme and an IPv6 host gets brackets.
+func ServiceURL(scheme, host string, port int) string {
+	if host == "" || port <= 0 {
+		return ""
+	}
+	if scheme == "" {
+		scheme = DefaultServiceScheme
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// The lines a worker writes into a service task's stderr around the log tail
+// (internal/worker/service.go, internal/toolexec).
+const (
+	// ServiceLogTruncatedMarker is the first line of a log tail whose start
+	// was dropped (the line after it may be a fragment).
+	ServiceLogTruncatedMarker = "... [truncated] ..."
+	// serviceLogTailHeader introduces the log tail after the worker's own
+	// one-line message (start timeout, foreign listener).
+	serviceLogTailHeader = "service stderr (tail):"
+	// serviceLogPathPrefix replaces the tail of a service taken up after a
+	// worker restart.
+	serviceLogPathPrefix = "service stderr log on the worker host:"
+)
+
+// ServiceReason is the reason of a services list entry. It is detail (the
+// status detail) when not blank. Otherwise it comes from stderr, which for an
+// ended service is what its worker wrote: either the tail of the service's
+// log (the service exited on its own; possibly starting with
+// ServiceLogTruncatedMarker and a line fragment) or a one-line message of the
+// worker or the server, possibly followed by a "service stderr (tail):"
+// section or the log's path. With such a section the reason is the message
+// line, then ": " and the last non-blank line of the tail, if any; without
+// one, the last non-blank line of stderr. The truncation marker is never
+// taken. When exitCode is set and positive (a negative code means unknown)
+// and the text does not already name it, "exit code N: " is put in front.
+// Every value of secrets of at least MinSecretValueBytes bytes is replaced by
+// "[REDACTED]" (before cutting, so no part of one survives), control and
+// format characters become spaces, and the text is cut to
+// MaxServiceReasonRunes runes (ending in "..." when cut).
+func ServiceReason(detail, stderr string, exitCode *int, secrets []string) string {
+	text := strings.TrimSpace(detail)
+	if text == "" {
+		text = stderrReason(stderr)
+		if text != "" && exitCode != nil && *exitCode > 0 && !strings.Contains(text, fmt.Sprintf("code %d", *exitCode)) {
+			text = fmt.Sprintf("exit code %d: %s", *exitCode, text)
+		}
+	}
+	if text == "" {
+		return ""
+	}
+	for _, v := range secrets {
+		if len(v) >= MinSecretValueBytes {
+			text = strings.ReplaceAll(text, v, "[REDACTED]")
+		}
+	}
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(text, string(utf8.RuneError)))
+	if utf8.RuneCountInString(text) > MaxServiceReasonRunes {
+		r := []rune(text)
+		text = string(r[:MaxServiceReasonRunes-3]) + "..."
+	}
+	return text
+}
+
+// stderrReason is ServiceReason's text from stderr (see there).
+func stderrReason(stderr string) string {
+	lines := strings.Split(stderr, "\n")
+	lastLine := func(ls []string) string {
+		for i := len(ls) - 1; i >= 0; i-- {
+			if l := strings.TrimSpace(ls[i]); l != "" && l != ServiceLogTruncatedMarker {
+				return l
+			}
+		}
+		return ""
+	}
+	for i, l := range lines {
+		l = strings.TrimSpace(l)
+		if l != serviceLogTailHeader && !strings.HasPrefix(l, serviceLogPathPrefix) {
+			continue
+		}
+		msg := lastLine(lines[:i])
+		var tail string
+		if l == serviceLogTailHeader {
+			tail = lastLine(lines[i+1:])
+		}
+		switch {
+		case msg == "":
+			return tail
+		case tail == "":
+			return msg
+		default:
+			return msg + ": " + tail
+		}
+	}
+	return lastLine(lines)
+}

@@ -315,3 +315,31 @@ func (h *RuntimeHints) ScrubSecrets() {
 		h.StagerOverrides.StorageCredentialHost = ""
 	}
 }
+
+// SecretValues returns the secret values ScrubSecrets removes (the
+// task-embedded secrets, the delegated HTTP credential's token, password and
+// header value, the storage credential), to mask them in text shown to
+// users. Empty values are left out; nil for nil hints.
+func (h *RuntimeHints) SecretValues() []string {
+	if h == nil {
+		return nil
+	}
+	var out []string
+	add := func(v string) {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	for _, v := range h.Secrets {
+		add(v)
+	}
+	if so := h.StagerOverrides; so != nil {
+		if c := so.HTTPCredential; c != nil {
+			add(c.Token)
+			add(c.Password)
+			add(c.HeaderValue)
+		}
+		add(so.StorageCredential)
+	}
+	return out
+}

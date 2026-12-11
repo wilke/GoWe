@@ -124,6 +124,7 @@ func TestPostgresDialect_Fragments(t *testing.T) {
 			`(CASE WHEN labels IS JSON OBJECT THEN labels::json ->> CAST(? AS TEXT) END)`},
 		{"jsonAnyValueEquals", d.jsonAnyValueEquals("labels"),
 			`EXISTS (SELECT 1 FROM json_each_text(CASE WHEN labels IS JSON OBJECT THEN labels::json ELSE '{}'::json END) AS kv WHERE kv.value = ?)`},
+		{"textTail", d.textTail("t.stderr", 4096), `right(t.stderr, 4096)`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

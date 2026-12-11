@@ -419,15 +419,9 @@ func (s *SQLStore) ListWorkflows(ctx context.Context, opts model.ListOptions) ([
 		pat := "%" + opts.Search + "%"
 		args = append(args, pat, pat, pat)
 	}
-	for _, lbl := range opts.Labels {
-		if k, v, ok := strings.Cut(lbl, ":"); ok {
-			where = append(where, s.dialect.jsonTextParam("labels")+` = ?`)
-			args = append(args, k, v)
-		} else {
-			where = append(where, s.dialect.jsonAnyValueEquals("labels"))
-			args = append(args, lbl)
-		}
-	}
+	lblWhere, lblArgs := s.labelConditions("labels", opts.Labels)
+	where = append(where, lblWhere...)
+	args = append(args, lblArgs...)
 
 	whereSQL := ""
 	if len(where) > 0 {
@@ -499,6 +493,24 @@ func (s *SQLStore) ListWorkflows(ctx context.Context, opts model.ListOptions) ([
 		workflows = append(workflows, &wf)
 	}
 	return workflows, total, rows.Err()
+}
+
+// labelConditions returns one WHERE condition (and its arguments) per label
+// filter on the JSON labels column col: "key:value" matches that key's value
+// exactly, a filter without ":" matches any key's value.
+func (s *SQLStore) labelConditions(col string, labels []string) ([]string, []any) {
+	var where []string
+	var args []any
+	for _, lbl := range labels {
+		if k, v, ok := strings.Cut(lbl, ":"); ok {
+			where = append(where, s.dialect.jsonTextParam(col)+` = ?`)
+			args = append(args, k, v)
+		} else {
+			where = append(where, s.dialect.jsonAnyValueEquals(col))
+			args = append(args, lbl)
+		}
+	}
+	return where, args
 }
 
 func (s *SQLStore) UpdateWorkflow(ctx context.Context, wf *model.Workflow) error {
@@ -664,7 +676,7 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.ID, sub.WorkflowID, sub.WorkflowName, string(sub.State),
-		string(inputsJSON), string(outputsJSON), string(labelsJSON),
+		string(inputsJSON), string(outputsJSON), s.dialect.jsonDoc(string(labelsJSON)),
 		sub.SubmittedBy, formatTime(sub.CreatedAt), completedAt,
 		storedToken, tokenExpiry, sub.AuthProvider, sub.ParentTaskID,
 		sub.OutputDestination, sub.OutputState,
@@ -1153,7 +1165,7 @@ func (s *SQLStore) execSubmissionUpdate(ctx context.Context, sub *model.Submissi
 	}
 
 	args := append([]any{
-		string(sub.State), string(outputsJSON), string(labelsJSON), errorJSON,
+		string(sub.State), string(outputsJSON), s.dialect.jsonDoc(string(labelsJSON)), errorJSON,
 		completedAt, sub.OutputDestination, sub.OutputState,
 		formatTimePtr(sub.PrestageStartedAt), formatTimePtr(sub.PrestageCompletedAt),
 		formatTimePtr(sub.PoststageStartedAt), formatTimePtr(sub.PoststageCompletedAt),

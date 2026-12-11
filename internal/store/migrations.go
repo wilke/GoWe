@@ -608,6 +608,8 @@ var alterStatements = []struct {
 		table:    "tasks",
 		column:   "is_service",
 		alterSQL: "ALTER TABLE tasks ADD COLUMN is_service INTEGER NOT NULL DEFAULT 0",
+		// The services list (ListServices) reads service tasks newest first.
+		indexSQL: "CREATE INDEX IF NOT EXISTS idx_tasks_services ON tasks(created_at) WHERE is_service = 1",
 	},
 	{
 		table:    "tasks",

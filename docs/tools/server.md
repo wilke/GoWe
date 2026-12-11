@@ -1266,6 +1266,63 @@ key does not stop a task already running on a worker, nor recall the token that 
 
 ---
 
+### Services
+
+#### `GET /api/v1/services`
+
+Lists the long-running services (`gowe:Service` tasks) and the resources they hold, newest first. Who sees which
+services is decided in one place (`ListServices` in `internal/server/group_admin.go`, also behind the web UI page
+`/services` and `gowe services`): a server admin sees all; any other signed-in caller, a service identity included, sees
+the services of their own submissions and of the worker groups they manage; no user or the anonymous user gets `401`.
+
+Query: `all=true` (ended services too; default only services whose task has not ended), `label` (repeatable,
+`key:value` exact or `value` for any key, all must match the submission's labels), `limit` (1-500, default 200). A
+malformed value is `400`.
+
+```bash
+curl "http://localhost:8080/api/v1/services?all=true&label=project:llm" -H "Authorization: $TOKEN"
+```
+
+Response (`data`):
+
+```json
+{
+  "services": [
+    {
+      "submission_id": "sub_1a2b", "task_id": "task_3c4d", "workflow_id": "wf_5e6f", "workflow_name": "vllm-service",
+      "owner": "alice@bvbrc", "worker_group": "llm", "labels": {"project": "llm"},
+      "task_state": "RUNNING", "service_state": "ready",
+      "host": "gpu01.example.com", "port": 20000, "scheme": "http", "url": "http://gpu01.example.com:20000",
+      "gpus": [{"uuid": "GPU-1a2b3c4d-0000-1111-2222-333344445555", "index": 3}],
+      "worker_id": "wrk_7a8b", "worker_name": "gpu01-svc",
+      "charged_cores": 8, "charged_ram_mb": 65536, "charged_gpus": 1,
+      "image_sha256": "4f…", "submitted_at": "2026-12-10T09:00:00Z", "queued_since": "2026-12-10T09:00:01Z",
+      "started_at": "2026-12-10T09:00:05Z", "ready_at": "2026-12-10T09:03:00Z", "updated_at": "2026-12-10T10:00:00Z",
+      "stop_requested": false
+    }
+  ]
+}
+```
+
+- `service_state` is the state the server shows for every task read: the reported one (`starting`, `ready`,
+  `unhealthy`, `stopping`), `stopped` once the task ended, `lost` while its worker is silent, `stopping` with a stop
+  request; empty while a task not yet RUNNING has no status. `queued_since` is when the task was created, so a reader
+  sees how long a service has waited for a worker.
+- `url` is `scheme://host:port` when the worker reported host and port. `ended_at` is set for an ended task.
+- `reason` (when present) says why a service ended or is not healthy: the status detail; otherwise taken from the
+  task's stderr (of which the server reads only the first 1 KiB and the last 4 KiB): the last non-empty line of the
+  service's log tail, or the worker's own message (start timeout, foreign listener, shutdown, ...) followed by the
+  last line of the log tail it attached; prefixed with `exit code N: ` for a positive exit code the text does not
+  already name; cut to 300 characters. The secrets the server still holds for the task (its delegated credential and
+  submission secrets while it has not ended, the submission's token until it is purged) are masked as `[REDACTED]`;
+  once a task has ended its hints are scrubbed, so for an ended service the reason relies on the redaction its worker
+  applied to the log tail before reporting it. A task whose stored hints cannot be read shows no reason. Tokens, the
+  storage credential, the environment, the tool document and full stderr are never part of the answer.
+- A service task whose submission row is gone (the case force release handles for admins only) is listed to server
+  admins only.
+
+---
+
 ### Hosts
 
 #### `GET /api/v1/hosts`

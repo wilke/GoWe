@@ -134,6 +134,9 @@ func (m *mockStore) CancelNonTerminalTasks(context.Context, string, time.Time) (
 }
 func (m *mockStore) CountStoppingServices(context.Context, string) (int, error) { return 0, nil }
 func (m *mockStore) HasRunningService(context.Context, string) (bool, error)    { return false, nil }
+func (m *mockStore) ListServices(context.Context, model.ServiceListOptions) ([]model.ServiceListEntry, error) {
+	return nil, nil
+}
 func (m *mockStore) ForceReleaseService(context.Context, string, string, string) (*model.Task, error) {
 	return nil, nil
 }
