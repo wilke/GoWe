@@ -92,9 +92,10 @@ hints:
   step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
-- Placing services on a GPU by declared memory needs a `--gpu-share` worker and a server of the same release. Until
-  both exist the value is recorded only: `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`), so the service
-  needs a `--gpu` service-mode worker of its group and gets whole GPUs; on a worker without GPUs it waits QUEUED.
+- Placing services on a GPU by declared memory needs a `--gpu-share` worker and a server of the same release.
+  `gpu_memory` implies `gpu_count` 1 (more with `gpu_count`). The server hands a service with `gpu_memory` only to a
+  worker whose registration it accepted as sharing GPUs (`gpu_share`, see [Server behaviour](#server-behaviour)); no
+  worker reports `gpu_share` until the worker change ships, so until then such a service waits QUEUED.
 - Until the worker side ships, the worker does not set `gpu_memory_fraction_input`: the tool gets what the job or the
   input's default supplies, and a `float` input without a default must be given by the submitter.
 - Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`) creates a
@@ -522,6 +523,36 @@ A task created from a service step is a service task (`is_service`). The server 
   each other. Limit: a restarted worker registers under a new id, so its lost services stay charged to the old row
   (and are protected through this overlap rule) until they are force-released (see below); the protection is by
   inventory, not by the devices a service was actually given.
+- **Shared GPUs (`gpu_share`).** A service-mode worker may register with `gpu_share: true` (`--gpu-share`). The
+  server stores it only for a service-mode worker with `gpu_enabled`, a host id and a GPU inventory whose every
+  device reports its total memory and has a UUID no other device has; otherwise it stores false, logs one WARN
+  naming the reason and registers the worker anyway. The registration answer echoes `gpu_share` when it was
+  accepted, and a resume rewrites it. A service with `gpu_memory` is handed out only to such a worker; on any other
+  worker it is not offered (it waits QUEUED, never failed). No worker sends `gpu_share` until the worker change ships,
+  so until then every service with `gpu_memory` waits QUEUED.
+
+  On a `gpu_share` worker the server accounts per GPU device instead of by count, and records the devices it gives a
+  GPU service in the task's `gpu_assignment` (a list of `{uuid, mem_mb}`; `mem_mb` omitted means the whole device);
+  `charged_gpus` stays the number of devices. A device is held whole by a service without `gpu_memory`, or holds
+  shares: a service with `gpu_memory` fits a device when the declared memory of the shares already on it, plus its
+  own, plus a reserve of 1024 MiB per device, is at most the device's total memory. Shares go to a device that
+  already holds a share first (so empty devices stay free for whole-GPU services), then to the tightest fit, then in
+  inventory order; whole devices are the first free ones in inventory order. With `gpu_count` above 1 the service
+  gets that many distinct devices with `gpu_memory` on each. A device whose fresh usage report (the worker's
+  heartbeat, at most 2 minutes old) shows less free memory than the declared amount plus the 1024 MiB reserve is
+  skipped for shares, so a device held by a process GoWe did not start does not get the same service again and
+  again. The two bounds are combined as the smaller one, never added, so this is optimistic: device-level usage
+  cannot tell a declared share that has not loaded yet from memory of a process GoWe did not start, and while a
+  placed share is still loading such foreign memory is hidden behind it, so a further share can still be placed on a
+  device that will not hold it. The worker's check of the free memory right before the launch is the guard for that
+  case. A service-mode worker's heartbeat with `"gpu_share": false` clears a stored `gpu_share` (never sets it).
+  The server counts the
+  RUNNING services of this worker and of every other worker row of the same host, online or offline (and those with a
+  `gpu_assignment` whose worker row was removed): by their
+  `gpu_assignment` when they have one; otherwise (started before the upgrade, or by a worker without `gpu_share`) as
+  holding whole the devices their worker last reported for them, or, without such a report, every device of their
+  worker's inventory. So a worker restarted with `--gpu-share` while kept services run shares nothing until those
+  services have reported once. Other workers keep the count rule above and see each share as one whole GPU.
 - **Never retried, requeued or re-run.** `max_retries` is 0, the scheduler never marks a FAILED service for retry
   (whatever its `max_retries`) and its retry phase refuses one before archiving or clearing anything. No requeue path
   (worker removal, reaper, worker heartbeat reconcile, submission retry reset) puts a service back in the queue. A

@@ -455,7 +455,19 @@ devices:
 - The server charges each task its GPU count (`gpu_count`, `CUDARequirement`,
   or 1 for `gpu: true`; see the CWL hints) against the worker's inventory and
   hands out a task only when its GPUs are free (`charged_gpus`, see the
-  server's capacity accounting).
+  server's capacity accounting). Exception: on a service-mode worker whose
+  registration the server accepted as `gpu_share` (`--gpu-share`, with the
+  worker change of the same release) the server accounts per device and
+  names the devices, whole or as a share of the declared `gpu_memory`, in
+  the task's `gpu_assignment` (see "Shared GPUs" in the `gowe:Service`
+  server behaviour of the CWL hints). The server's placement uses declared
+  memory and, when fresh, the reported usage minus a 1024 MiB reserve; it
+  cannot tell a share still loading from memory of a process GoWe did not
+  start, so it can still over-place a device in that case, and the
+  worker's free-memory check before the launch is the guard. No worker
+  reports `gpu_share` until
+  the worker change ships, so until then a service with `gpu_memory` waits
+  QUEUED.
 - The worker assigns the task that many devices of its inventory, in
   inventory order, identified by UUID (by index only if the inventory has no
   UUID), and logs `GPU devices assigned` with the task id. Docker gets

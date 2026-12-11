@@ -1100,3 +1100,115 @@ func TestRegisterWorker_ResumeKeepsTwoStrikeClock(t *testing.T) {
 		t.Errorf("service = %s after a heartbeat omitting it past the grace window, want FAILED", tk.State)
 	}
 }
+
+// gpu_share is applied on the resume path too: a resume rewrites it with the
+// registration's checked value (accepted, refused, or not sent).
+func TestRegisterWorker_ResumeAppliesGPUShare(t *testing.T) {
+	ctx := context.Background()
+	srv, st, logs := newResumeServer(t, nil)
+	id, _ := mustRegister(t, srv, "secretG1", resumeBody(resumableField))
+	seedChargedService(t, st, "sub_resume", "task_svc", id)
+	steps := []struct {
+		name  string
+		extra map[string]any
+		want  bool
+	}{
+		{"accepted", map[string]any{"gpu_share": true}, true},
+		{"refused: a device without total memory", map[string]any{"gpu_share": true,
+			"gpus": []map[string]any{{"index": 0, "uuid": "GPU-0", "name": "H200", "mem_total_mb": 0}}}, false},
+		{"accepted again", map[string]any{"gpu_share": true}, true},
+		{"not sent", nil, false},
+	}
+	for _, s := range steps {
+		extra := withFields(resumableField, withFields(map[string]any{"worker_id": id}, s.extra))
+		code, data, env := registerWith(t, srv, "secretG1", resumeBody(extra))
+		if code != http.StatusCreated || data["id"] != id || data["resumed"] != true {
+			t.Fatalf("%s: resume = %d %v %+v, want 201 resumed under %s", s.name, code, data, env.Error, id)
+		}
+		if echoed, _ := data["gpu_share"].(bool); echoed != s.want {
+			t.Errorf("%s: echoed gpu_share %v, want %v", s.name, data["gpu_share"], s.want)
+		}
+		if w, err := st.GetWorker(ctx, id); err != nil || w == nil || w.GPUShare != s.want {
+			t.Errorf("%s: stored worker %+v (%v), want gpu_share %v", s.name, w, err, s.want)
+		}
+	}
+	if !strings.Contains(logs.String(), "reports no total memory") {
+		t.Errorf("no WARN for the refused gpu_share:\n%s", logs.String())
+	}
+}
+
+// A service-mode heartbeat with "gpu_share": false clears a stored
+// gpu_share; an absent field keeps it; true never sets it.
+func TestWorkerHeartbeat_GPUShare(t *testing.T) {
+	tests := []struct {
+		name      string
+		stored    bool
+		body      string
+		want      bool
+		wantWarns int
+	}{
+		{"present false clears", true, `{"running_tasks":[],"gpu_share":false}`, false, 1},
+		{"absent keeps", true, `{"running_tasks":[]}`, true, 0},
+		{"present true keeps", true, `{"running_tasks":[],"gpu_share":true}`, true, 0},
+		{"present true does not set", false, `{"running_tasks":[],"gpu_share":true}`, false, 0},
+		{"present false on a 0 row", false, `{"running_tasks":[],"gpu_share":false}`, false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, st, logs := newResumeServer(t, nil)
+			extra := map[string]any{}
+			if tt.stored {
+				extra["gpu_share"] = true
+			}
+			id, _ := mustRegister(t, srv, "secretG1", resumeBody(extra))
+			if w, env := workerDo(t, srv, "secretG1", "", "PUT", "/api/v1/workers/"+id+"/heartbeat", tt.body); w.Code != http.StatusOK {
+				t.Fatalf("heartbeat = %d %+v", w.Code, env.Error)
+			}
+			if w, err := st.GetWorker(context.Background(), id); err != nil || w == nil || w.GPUShare != tt.want {
+				t.Errorf("worker after heartbeat = %+v (%v), want gpu_share %v", w, err, tt.want)
+			}
+			if n := strings.Count(logs.String(), "gpu_share cleared"); n != tt.wantWarns {
+				t.Errorf("%d clear WARN(s), want %d:\n%s", n, tt.wantWarns, logs.String())
+			}
+		})
+	}
+}
+
+// A service checked out by a gpu_share row carries its gpu_assignment in the
+// checkout answer and in GET /workers/{id}/services.
+func TestWorkerServices_CarriesGPUAssignment(t *testing.T) {
+	srv, st, _ := newResumeServer(t, nil)
+	id, _ := mustRegister(t, srv, "secretG1", resumeBody(map[string]any{
+		"gpu_share": true,
+		"gpus":      []map[string]any{{"index": 0, "uuid": "GPU-0", "name": "H200", "mem_total_mb": 98304}},
+	}))
+	ensureLiveSubmission(t, st, "sub_share")
+	tk := serviceTask("sub_share", "svc_share")
+	tk.RuntimeHints.WorkerGroup = "g1"
+	tk.RuntimeHints.GPUMemoryMB = 24576
+	if err := st.CreateTask(context.Background(), tk); err != nil {
+		t.Fatal(err)
+	}
+	want := []model.GPUAssignment{{UUID: "GPU-0", MemMB: 24576}}
+
+	w, env := keyedDo(t, srv, "secretG1", "GET", "/api/v1/workers/"+id+"/work", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("checkout = %d %s", w.Code, w.Body.String())
+	}
+	var got model.Task
+	if err := json.Unmarshal(env.Data, &got); err != nil || got.ID != "svc_share" || !reflect.DeepEqual(got.GPUAssignment, want) {
+		t.Fatalf("checkout answer = %s (%v), want svc_share with assignment %+v", env.Data, err, want)
+	}
+
+	w, env = keyedDo(t, srv, "secretG1", "GET", "/api/v1/workers/"+id+"/services", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("services = %d %s", w.Code, w.Body.String())
+	}
+	var services []model.AssignedService
+	if err := json.Unmarshal(env.Data, &services); err != nil || len(services) != 1 {
+		t.Fatalf("services = %s (%v), want one entry", env.Data, err)
+	}
+	if !reflect.DeepEqual(services[0].Task.GPUAssignment, want) {
+		t.Errorf("services entry assignment = %+v, want %+v", services[0].Task.GPUAssignment, want)
+	}
+}

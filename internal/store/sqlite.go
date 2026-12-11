@@ -1801,7 +1801,7 @@ const taskColumns = `id, submission_id, step_id, step_instance_id, state, execut
 	 stdout, stderr, exit_code, created_at, started_at, completed_at,
 	 tool, job, runtime_hints, scatter_index, dispatched_at, stage_in_ms, stage_out_ms,
 	 charged_cores, charged_ram_mb, charged_gpus, is_service, service_lost_at, service_missing_at,
-	 service_stop_requested_at, service_status`
+	 service_stop_requested_at, service_status, gpu_assignment`
 
 // checkInjectBlessed refuses to persist a non-terminal task that asks for the
 // user's token to be injected into the tool environment without naming the
@@ -1944,7 +1944,7 @@ func (s *SQLStore) insertTask(ctx context.Context, ex execQueryer, task *model.T
 
 	_, err = ex.ExecContext(ctx,
 		`INSERT INTO tasks (`+taskColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.SubmissionID, task.StepID, task.StepInstanceID, string(task.State),
 		string(task.ExecutorType), task.ExternalID, task.BVBRCAppID,
 		string(inputsJSON), string(outputsJSON), string(dependsOnJSON),
@@ -1956,6 +1956,7 @@ func (s *SQLStore) insertTask(ctx context.Context, ex execQueryer, task *model.T
 		nullableInt(task.ChargedCores), nullableInt(task.ChargedRamMB), nullableInt(task.ChargedGPUs),
 		isService, formatTimePtr(task.ServiceLostAt), formatTimePtr(task.ServiceMissingAt),
 		formatTimePtr(task.ServiceStopRequestedAt), serviceStatusJSON,
+		nil, // gpu_assignment: only CheckoutTask writes it
 	)
 	return err
 }
@@ -2609,7 +2610,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 	var inputsJSON, outputsJSON, dependsOnJSON string
 	var toolJSON, jobJSON, runtimeHintsJSON string
 	var state, executorType, createdAt string
-	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus *string
+	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 	var isService int64
 
 	err := row.Scan(
@@ -2622,7 +2623,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 		&toolJSON, &jobJSON, &runtimeHintsJSON,
 		&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 		&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
-		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus,
+		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -2644,6 +2645,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 		return nil, err
 	}
 	s.scanServiceStatus(&task, serviceStatus)
+	s.scanGPUAssignment(&task, gpuAssignment)
 	if err := unmarshalJSON(inputsJSON, &task.Inputs, "inputs"); err != nil {
 		return nil, err
 	}
@@ -2700,7 +2702,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 		var inputsJSON, outputsJSON, dependsOnJSON string
 		var toolJSON, jobJSON, runtimeHintsJSON string
 		var state, executorType, createdAt string
-		var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus *string
+		var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 		var isService int64
 
 		if err := rows.Scan(
@@ -2713,7 +2715,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 			&toolJSON, &jobJSON, &runtimeHintsJSON,
 			&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 			&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
-			&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus,
+			&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
 		); err != nil {
 			return nil, err
 		}
@@ -2740,6 +2742,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 			task.ServiceStopRequestedAt = t
 		}
 		s.scanServiceStatus(&task, serviceStatus)
+		s.scanGPUAssignment(&task, gpuAssignment)
 		if err := unmarshalJSON(inputsJSON, &task.Inputs, "inputs"); err != nil {
 			slog.Error("skipping corrupt task row", "id", task.ID, "error", err)
 			continue
@@ -2914,10 +2917,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 	if w.ServiceMode {
 		serviceMode = 1
 	}
+	gpuShare := 0
+	if w.GPUShare {
+		gpuShare = 1
+	}
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -2927,14 +2934,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
-		w.PeerAddr, serviceMode, nullableText(w.Incarnation),
+		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare,
 	)
 	return err
 }
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -2955,7 +2962,7 @@ func (e *corruptWorkerRowError) Unwrap() error { return e.err }
 func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var w model.Worker
 	var state, runtime, labelsJSON, datasetsJSON, lastSeen, registeredAt string
-	var gpuEnabled, serviceMode int
+	var gpuEnabled, serviceMode, gpuShare int
 	var maxCPUs, maxMem sql.NullInt64
 	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
@@ -2964,7 +2971,7 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
-		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation); err != nil {
+		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -2974,6 +2981,7 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	w.Runtime = model.ContainerRuntime(runtime)
 	w.GPUEnabled = gpuEnabled != 0
 	w.ServiceMode = serviceMode != 0
+	w.GPUShare = gpuShare != 0
 	if maxCPUs.Valid {
 		v := int(maxCPUs.Int64)
 		w.MaxCPUs = &v
@@ -3429,6 +3437,18 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 //     known capacity's free figure also subtracts the GPUs of RUNNING
 //     services of other worker rows of the same host whose inventory shares
 //     a GPU UUID with this worker's (overlappingServiceGPUs).
+//   - GPU sharing: a task declaring GPU memory (RuntimeHints.GPUMemoryMB, a
+//     service) goes only to a share row: a gpu_share service-mode GPU worker
+//     with a host id and a known inventory of unique UUIDs. A share row
+//     accounts per device instead of by count (gpuDeviceUsage: RUNNING
+//     services of this row and of every row of its host, by their recorded
+//     assignment, else their reported devices, else their row's whole
+//     inventory) and records the devices it gives a GPU task in
+//     gpu_assignment (whole devices, or shares of the declared memory that
+//     fit each device's total minus model.GPUShareReserveMB and, with a
+//     fresh usage report, its reported free memory); charged_gpus stays the
+//     device count. Every other row is unchanged and never gets an
+//     assignment.
 //   - Hold (only with SetCheckoutHoldAfter > 0): when the first task in queue
 //     order that this worker could take but for the free capacity on its own
 //     worker gate has waited longer than the hold-after duration, and would
@@ -3457,13 +3477,13 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerHostID, workerKeyID string
 	var workerHostCPUs, workerHostMem, workerDefaultCores, workerDefaultMem sql.NullInt64
 	var workerGPUsJSON sql.NullString
-	var workerServiceMode bool
+	var workerServiceMode, workerGPUShare bool
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
-		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode
+		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share
 		 FROM workers WHERE id = ?`, workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
-			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode); err != nil {
+			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
@@ -3544,6 +3564,16 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	// id; this keeps it from handing out the GPUs its lost services still
 	// hold. Workers of the same host with disjoint inventories do not affect
 	// each other. Overlap is by inventory, not by assigned device.
+	//
+	// Share row (gpu_share, service mode, GPUs on, known inventory with
+	// unique UUIDs, a host id): per-device accounting instead of the count
+	// (gpuDeviceUsage); the request is bounded by the inventory size, the
+	// count gate is off (three shares of one device are three charged_gpus)
+	// and plan decides what fits and which devices a task gets. Every other
+	// row keeps the count rule above.
+	shareRow := workerGPUShare && workerServiceMode && workerGPUEnabled &&
+		workerGPUCap != nil && workerHostID != "" && uniqueNonEmptyUUIDs(workerGPUs)
+	var plan *gpuDevicePlan
 	var capGPUs, freeGPUs, drainGPUs *int64
 	switch {
 	case !workerGPUEnabled:
@@ -3555,6 +3585,12 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	case workerGPUCap == nil:
 		v := int64(1)
 		capGPUs = &v
+	case shareRow:
+		if plan, err = s.gpuDeviceUsage(ctx, tx, workerID, workerHostID, workerGPUs); err != nil {
+			return nil, err
+		}
+		c := int64(*workerGPUCap)
+		capGPUs = &c
 	default:
 		hostServiceGPUs := int64(0)
 		if workerHostID != "" {
@@ -3600,6 +3636,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	// the request and the charge of the GPU dimension.
 	gpuRequest := `(CASE WHEN COALESCE(` + numHint("gpus") + `, 0) > 0 THEN ` + numHint("gpus") +
 		` WHEN COALESCE(` + trueHint("requires_gpu") + `, FALSE) THEN 1 ELSE 0 END)`
+	// gpuMem is model.RuntimeHints.GPUMemoryMB in SQL (no binds): the GPU
+	// memory a service declares per device, 0 for none.
+	gpuMem := `COALESCE(` + numHint("gpu_memory_mb") + `, 0)`
 	// Per dimension: request and charge are SQL expressions; every
 	// occurrence of charge binds chargeArgs.
 	dims := []struct {
@@ -3650,6 +3689,15 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 				args = append(args, dim.chargeArgs...)
 				args = append(args, nullableInt(dim.free))
 			}
+		}
+		// GPU memory: a task that declares gpu_memory goes only to a share
+		// row, which also applies its per-device free gate here (the plan's
+		// figures inlined as literals, so the bind order above is unchanged).
+		if !shareRow {
+			query += `
+		   AND ` + gpuMem + ` = 0`
+		} else if withFree {
+			query += plan.sqlFreeGate(gpuRequest, gpuMem)
 		}
 		// Worker group, same semantics as the Go check below.
 		group := `COALESCE(` + textHint("worker_group") + `, '')`
@@ -3736,6 +3784,11 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		if capGPUs != nil && reqGPUs > *capGPUs {
 			s.logger.Debug("checkout skip: task exceeds worker GPUs", "task_id", task.ID, "worker_id", workerID,
 				"want", reqGPUs, "max", *capGPUs)
+			return 0, false
+		}
+		// GPU memory: only a service declares it, and only a share row
+		// places it (the query applies the same rule).
+		if taskGPUMemory(task) > 0 && (!shareRow || !isService) {
 			return 0, false
 		}
 
@@ -3842,6 +3895,11 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			if freeGPUs != nil && chargeGPUs != 0 && chargeGPUs > *freeGPUs {
 				s.logger.Debug("checkout skip: task exceeds free GPUs", "task_id", task.ID, "worker_id", workerID,
 					"charge", chargeGPUs, "free", *freeGPUs)
+				continue
+			}
+			if plan != nil && chargeGPUs > 0 && plan.assign(int(chargeGPUs), taskGPUMemory(task)) == nil {
+				s.logger.Debug("checkout skip: no GPU devices fit the task", "task_id", task.ID, "worker_id", workerID,
+					"gpus", chargeGPUs, "gpu_memory_mb", taskGPUMemory(task))
 				continue
 			}
 			anyCharged = anyCharged || chargeCores != 0 || chargeMem != 0 || chargeGPUs != 0
@@ -4057,12 +4115,25 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	chargedCores := int(taskCharge(reqCores, defaultCores))
 	chargedMem := taskCharge(reqMem, defaultMem)
 	chargedGPUs := selected.RuntimeHints.GPUCount()
+	// The devices of a GPU task on a share row (nil otherwise: the column is
+	// then NULL, as before).
+	var assignment []model.GPUAssignment
+	if plan != nil && chargedGPUs > 0 {
+		if assignment = plan.assign(chargedGPUs, taskGPUMemory(selected)); assignment == nil {
+			return nil, nil // loadEligible already left out every task that does not fit
+		}
+	}
+	assignmentJSON, err := marshalGPUAssignment(assignment)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	nowStr := formatTime(now)
 	res, err := tx.ExecContext(ctx,
-		`UPDATE tasks SET state = 'RUNNING', external_id = ?, started_at = ?, charged_cores = ?, charged_ram_mb = ?, charged_gpus = ?
+		`UPDATE tasks SET state = 'RUNNING', external_id = ?, started_at = ?, charged_cores = ?, charged_ram_mb = ?, charged_gpus = ?,
+		     gpu_assignment = ?
 		 WHERE id = ? AND state = 'QUEUED'`,
-		workerID, nowStr, chargedCores, chargedMem, chargedGPUs, selected.ID)
+		workerID, nowStr, chargedCores, chargedMem, chargedGPUs, assignmentJSON, selected.ID)
 	if err != nil {
 		return nil, fmt.Errorf("update task state: %w", err)
 	}
@@ -4101,6 +4172,7 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	selected.ChargedCores = &chargedCores
 	selected.ChargedRamMB = &chargedMem
 	selected.ChargedGPUs = &chargedGPUs
+	selected.GPUAssignment = assignment
 
 	return selected, nil
 }
@@ -4120,7 +4192,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 	var inputsJSON, outputsJSON, dependsOnJSON string
 	var toolJSON, jobJSON, runtimeHintsJSON string
 	var stateStr, executorType, createdAt string
-	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus *string
+	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 	var isService int64
 
 	if err := rows.Scan(
@@ -4133,7 +4205,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 		&toolJSON, &jobJSON, &runtimeHintsJSON,
 		&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 		&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
-		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus,
+		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
 	); err != nil {
 		return nil, err
 	}
@@ -4160,6 +4232,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 		task.ServiceStopRequestedAt = t
 	}
 	s.scanServiceStatus(&task, serviceStatus)
+	s.scanGPUAssignment(&task, gpuAssignment)
 	if err := unmarshalJSON(inputsJSON, &task.Inputs, "inputs"); err != nil {
 		slog.Error("skipping corrupt task row in checkout", "id", task.ID, "error", err)
 		return nil, nil
@@ -4228,6 +4301,15 @@ func taskRequest(t *model.Task) (cores, ramMB int64) {
 		return 0, 0
 	}
 	return int64(t.RuntimeHints.Cores), t.RuntimeHints.RamMB
+}
+
+// taskGPUMemory is the GPU memory (MiB per device) a task declares
+// (RuntimeHints.GPUMemoryMB), 0 for none.
+func taskGPUMemory(t *model.Task) int64 {
+	if t.RuntimeHints == nil {
+		return 0
+	}
+	return t.RuntimeHints.GPUMemoryMB
 }
 
 // taskCharge is what checkout charges for one dimension of a task: its

@@ -282,3 +282,89 @@ func TestRegisterWorker_BodyTooLarge(t *testing.T) {
 		t.Fatalf("oversized body: status=%d, want 400", w.Code)
 	}
 }
+
+// gpuShareGPUs is a GPU inventory of the given totals (MiB) for a
+// registration body.
+func gpuShareGPUs(totalsMB ...int64) []map[string]any {
+	out := make([]map[string]any, len(totalsMB))
+	for i, mb := range totalsMB {
+		out[i] = map[string]any{"index": i, "uuid": fmt.Sprintf("GPU-%d", i), "name": "H200", "mem_total_mb": mb}
+	}
+	return out
+}
+
+// registerGPUShare registers body with worker key secret on a fresh server
+// and returns the answer's data, the stored row and the server's logs.
+func registerGPUShare(t *testing.T, secret, body string) (map[string]any, *model.Worker, string) {
+	t.Helper()
+	srv, st, logs := newResumeServer(t, nil)
+	code, data, env := registerWith(t, srv, secret, body)
+	if code != http.StatusCreated {
+		t.Fatalf("register = %d %+v, want 201 (gpu_share never fails a registration)", code, env.Error)
+	}
+	stored, err := st.GetWorker(context.Background(), data["id"].(string))
+	if err != nil || stored == nil {
+		t.Fatalf("GetWorker = (%v, %v)", stored, err)
+	}
+	return data, stored, logs.String()
+}
+
+// checkGPUShareDropped fails unless the registration of body stored and
+// echoed no gpu_share and logged one WARN naming reason.
+func checkGPUShareDropped(t *testing.T, secret, body, reason string) {
+	t.Helper()
+	data, stored, logs := registerGPUShare(t, secret, body)
+	if _, ok := data["gpu_share"]; ok || stored.GPUShare {
+		t.Errorf("gpu_share echoed %v, stored %v; want dropped", data["gpu_share"], stored.GPUShare)
+	}
+	if n := strings.Count(logs, "gpu_share not accepted"); n != 1 || !strings.Contains(logs, reason) {
+		t.Errorf("logs have %d gpu_share WARN(s), want one naming %q:\n%s", n, reason, logs)
+	}
+}
+
+func TestRegister_GPUShareEchoed(t *testing.T) {
+	data, stored, logs := registerGPUShare(t, "secretG1", resumeBody(map[string]any{
+		"gpu_share": true, "gpus": gpuShareGPUs(98304, 98304),
+	}))
+	if data["gpu_share"] != true || !stored.GPUShare {
+		t.Errorf("gpu_share echoed %v, stored %v; want true", data["gpu_share"], stored.GPUShare)
+	}
+	if strings.Contains(logs, "gpu_share not accepted") {
+		t.Errorf("unexpected WARN:\n%s", logs)
+	}
+	// Without the field nothing is echoed or stored.
+	data, stored, _ = registerGPUShare(t, "secretG1", resumeBody(nil))
+	if _, ok := data["gpu_share"]; ok || stored.GPUShare {
+		t.Errorf("without gpu_share: echoed %v, stored %v; want neither", data["gpu_share"], stored.GPUShare)
+	}
+}
+
+func TestRegister_GPUShareDroppedWithoutServiceMode(t *testing.T) {
+	tests := []struct {
+		name, secret string
+		extra        map[string]any
+		reason       string
+	}{
+		{"batch worker", "secretA", map[string]any{"service_mode": false, "gpu_share": true}, "gpu_share requires service_mode"},
+		{"no gpu", "secretG1", map[string]any{"gpu_enabled": false, "gpu_share": true}, "gpu_share requires gpu_enabled"},
+		{"no inventory", "secretG1", map[string]any{"gpus": nil, "gpu_share": true}, "gpu_share requires a GPU inventory"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkGPUShareDropped(t, tt.secret, resumeBody(tt.extra), tt.reason)
+		})
+	}
+}
+
+func TestRegister_GPUShareDroppedZeroMemory(t *testing.T) {
+	checkGPUShareDropped(t, "secretG1", resumeBody(map[string]any{
+		"gpu_share": true, "gpus": gpuShareGPUs(98304, 0),
+	}), "GPU 1 (GPU-1) reports no total memory")
+}
+
+func TestRegister_GPUShareDroppedDuplicateUUID(t *testing.T) {
+	gpus := gpuShareGPUs(98304, 98304)
+	gpus[1]["uuid"] = "GPU-0"
+	checkGPUShareDropped(t, "secretG1", resumeBody(map[string]any{"gpu_share": true, "gpus": gpus}),
+		"GPU uuid GPU-0 appears more than once")
+}

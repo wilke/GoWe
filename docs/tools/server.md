@@ -1131,6 +1131,17 @@ stale: it is what the worker last reported, at `updated_at` (the server's receiv
 status. `host` and `port` are whatever the worker reports, any host it names: the server checks their form only. The
 heartbeat answer does not change.
 
+A service-mode worker may also send a top-level boolean `gpu_share`: whether it actually shares GPUs between services
+(a `--gpu-share` worker whose registration the server accepted). Only `false` is acted on: when the worker's record has
+`gpu_share` set, the server clears it (one WARN naming the worker), so its GPU services are placed by count again.
+This repairs a record left set after a server rollback and roll-forward that resumed the worker without echoing
+`gpu_share`. An absent field changes nothing (older workers), and `true` never sets it: only a registration or resume
+does, after its checks. It is ignored from a worker that is not in service mode.
+
+```json
+{"running_tasks": ["task_789"], "services": [...], "gpu_share": false}
+```
+
 #### `GET /api/v1/workers/{id}/work`
 
 Poll for a task. Returns 204 if no work available. Task matching considers: runtime capability, worker group, and dataset affinity (prestage=require, cache=prefer).

@@ -286,6 +286,10 @@ type Store interface {
 	// for them. A stored ready_at is never cleared or changed; without one the
 	// report's is taken, or now when the reported state is ready.
 	UpdateServiceStatuses(ctx context.Context, workerID string, reports []model.ServiceReport, now time.Time) (ignored []string, err error)
+	// ClearWorkerGPUShare sets gpu_share to 0 on worker row id when it is 1
+	// and reports whether it changed the row. Nothing ever sets it to 1
+	// except registration (CreateWorker) and ResumeServiceWorker.
+	ClearWorkerGPUShare(ctx context.Context, id string) (bool, error)
 	// ResumeServiceWorker updates the worker row w.ID in place with w's
 	// registration values (incarnation included), in one transaction and
 	// only while that row is a service-mode row with w's name, group and

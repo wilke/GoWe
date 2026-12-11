@@ -207,6 +207,7 @@ func (m *mockStore) CancelledTasksForWorker(context.Context, string, []string) (
 func (m *mockStore) UpdateServiceStatuses(context.Context, string, []model.ServiceReport, time.Time) ([]string, error) {
 	return nil, nil
 }
+func (m *mockStore) ClearWorkerGPUShare(context.Context, string) (bool, error) { return false, nil }
 func (m *mockStore) ResumeServiceWorker(context.Context, *model.Worker, string) (*store.ServiceWorkerResume, error) {
 	return nil, nil
 }
