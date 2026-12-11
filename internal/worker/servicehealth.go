@@ -139,8 +139,8 @@ func (c *healthChecker) get(ctx context.Context, path string) (string, error) {
 // the first good check, then ready; failureThreshold consecutive failed
 // checks after that make it unhealthy, the next good one ready again. A
 // tracker started with a readyAt (a service taken up after a restart that was
-// ready before, resumeReady) is ready from the start, and unhealthy after
-// failureThreshold failed checks.
+// ready before, resumeReady) starts in its last recorded state, ready or
+// unhealthy.
 type healthTracker struct {
 	threshold int
 	state     string
@@ -153,11 +153,17 @@ func newHealthTracker(threshold int) *healthTracker {
 }
 
 // resumeReady starts the tracker of a service that was first ready at at
-// (taken up after a worker restart): ready, with that ready time.
-func (t *healthTracker) resumeReady(at time.Time) {
+// (taken up after a worker restart) in its last recorded state: unhealthy
+// when last is unhealthy (one good check makes it ready), else ready (also
+// for "", a state file of an older worker); then failureThreshold failed
+// checks make it unhealthy, as for any service that was ready.
+func (t *healthTracker) resumeReady(at time.Time, last string) {
 	at = at.UTC()
 	t.readyAt = &at
-	t.state = model.ServiceStateReady
+	t.state = adoptedHealthState(last)
+	if t.state == model.ServiceStateUnhealthy {
+		t.failures = t.threshold
+	}
 }
 
 // observe records one check and returns the state and whether it changed.

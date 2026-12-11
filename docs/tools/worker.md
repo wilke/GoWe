@@ -1019,8 +1019,10 @@ matches the server's list with its state files:
 - a service whose state file was written on this host in this boot and whose process still runs (same pid, start
   time and process group, leading it) is taken up: the same port, exactly the recorded GPU devices, a slot of
   `--concurrency`; it is supervised again as usual (health checks, server stop requests); one that was ready before
-  gets no new start timeout (it turns `unhealthy` after `failure_threshold` failed checks and is never stopped for
-  that), one that never was gets what is left of its start timeout since its launch (at least 1 s). The scheme and stop
+  gets no new start timeout and is reported from the first heartbeat in the health state its state file recorded
+  last (`ready`, or `unhealthy`; `ready` for a file of an older worker that records only `ready_at`; the file is
+  rewritten whenever the service changes between `ready` and `unhealthy`), then turns `unhealthy` after
+  `failure_threshold` failed checks and `ready` after a good one, and is never stopped for that; one that never was gets what is left of its start timeout since its launch (at least 1 s). The scheme and stop
   grace come from the state file when they are valid for the hint, else from the task. A stop request or a submission
   that ended meanwhile is carried out by the first heartbeat's answer;
 - a service whose process has gone is reported FAILED (`process gone while the worker was down`) once what is left of

@@ -516,6 +516,18 @@ func TestService_UnhealthyThenReadyAgain(t *testing.T) {
 	if _, ok := fs.result("svc_flaky"); ok {
 		t.Error("an unhealthy service was stopped; the router decides")
 	}
+	// Each change between ready and unhealthy rewrote the state file, in
+	// order, and it now records ready with the first ready time.
+	out := logs.String()
+	r1 := strings.Index(out, `msg="service state file updated" task_id=svc_flaky health_state=ready`)
+	u := strings.Index(out, `msg="service state file updated" task_id=svc_flaky health_state=unhealthy`)
+	if r1 < 0 || u < r1 || !strings.Contains(out[u:], `msg="service state file updated" task_id=svc_flaky health_state=ready`) {
+		t.Errorf("state file writes not ready, unhealthy, ready:\n%s", out)
+	}
+	st, err := readServiceState(serviceStatePath(serviceStateDir(w.workDir), "svc_flaky"))
+	if err != nil || st.HealthState != model.ServiceStateReady || st.ReadyAt == nil {
+		t.Errorf("state file = %+v, %v; want health_state ready with ready_at", st, err)
+	}
 	_ = run.stop()
 }
 

@@ -9,11 +9,22 @@ import (
 	"github.com/me/gowe/pkg/model"
 )
 
-// A QUEUED service gets a wait reason in the services list (#408), checked
-// in order: workers of its group, prestage datasets, GPU sharing, slots,
-// GPUs that fit.
+// A QUEUED service gets a wait reason in the services list (#408): the first
+// filter (workers of its group, prestage datasets, GPU sharing, GPU
+// capacity, a free slot, free GPUs) that leaves no worker, describing the
+// set it looked at; else the neutral text. Each case is cross-checked
+// against CheckoutTask: with a specific reason no online worker of the group
+// that would poll (one with a free slot: a full worker does not ask for
+// work) gets the task; with the neutral text one does.
 func TestListServices_WaitReason(t *testing.T) {
 	const card = int64(143771)
+	withDataset := func(w *model.Worker) { w.Datasets = map[string]string{"weights": "/data/weights"} }
+	needsDataset := func(tk *model.Task) *model.Task {
+		tk.RuntimeHints.RequiredDatasets = []model.DatasetRequirement{
+			{ID: "weights", Mode: "prestage"}, {ID: "cached", Mode: "cache"}}
+		return tk
+	}
+	grp := fmt.Sprintf("online service-mode worker of group %q", svcGroup)
 	tests := []struct {
 		name string
 		seed func(t *testing.T, st *SQLStore)
@@ -42,12 +53,7 @@ func TestListServices_WaitReason(t *testing.T) {
 					w.Datasets = map[string]string{"other": "/data/other"}
 				}))
 			},
-			task: func() *model.Task {
-				tk := svcQueued("svc", true, 0, 0, time.Minute)
-				tk.RuntimeHints.RequiredDatasets = []model.DatasetRequirement{
-					{ID: "weights", Mode: "prestage"}, {ID: "cached", Mode: "cache"}}
-				return tk
-			},
+			task: func() *model.Task { return needsDataset(svcQueued("svc", true, 0, 0, time.Minute)) },
 			want: fmt.Sprintf(waitNoDataset, svcGroup, "weights"),
 		},
 		{
@@ -56,16 +62,59 @@ func TestListServices_WaitReason(t *testing.T) {
 				mustCreateWorker(t, st, svcWorker("wrk_a", true, oneGPU))
 			},
 			task: func() *model.Task { return shareTask("svc", 1, 8192, time.Minute) },
-			want: fmt.Sprintf(waitNoShare, svcGroup),
+			want: fmt.Sprintf(waitNoShare, grp),
 		},
 		{
-			name: "no free slot",
+			name: "mixed: the sharing worker lacks the dataset",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_ds", true, func(w *model.Worker) { oneGPU(w); withDataset(w) }))
+				mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{card}, nil))
+			},
+			task: func() *model.Task { return needsDataset(shareTask("svc", 1, 8192, time.Minute)) },
+			want: fmt.Sprintf(waitNoShare, grp+" with dataset(s) weights"),
+		},
+		{
+			name: "mixed: dataset on a full worker, free slots on another",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_ds", true, func(w *model.Worker) { withDataset(w); w.Slots = intP(1) }))
+				seedRunningOn(t, st, "run1", "wrk_ds", true, 0, 0)
+				mustCreateWorker(t, st, svcWorker("wrk_free", true, func(w *model.Worker) { w.Slots = intP(4) }))
+			},
+			task: func() *model.Task { return needsDataset(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoSlot, grp+" with dataset(s) weights"),
+		},
+		{
+			name: "no free slot on the only sharing worker",
 			seed: func(t *testing.T, st *SQLStore) {
 				mustCreateWorker(t, st, shareWorker("wrk_a", []int64{card}, func(w *model.Worker) { w.Slots = intP(1) }))
 				seedRunningService(t, st, "run1", "wrk_a", 1, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 8192}})
 			},
 			task: func() *model.Task { return shareTask("svc", 1, 8192, time.Minute) },
-			want: fmt.Sprintf(waitNoSlot, svcGroup),
+			want: fmt.Sprintf(waitNoSlot, "GPU-sharing "+grp+" with 1 usable GPU(s)"),
+		},
+		{
+			name: "capacity: a worker without GPUs",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_cpu", true, nil))
+			},
+			task: func() *model.Task { return svcQueued("svc", true, 0, 1, time.Minute) },
+			want: fmt.Sprintf(waitNoCapacity, grp, 1),
+		},
+		{
+			name: "capacity: two whole GPUs on a one-GPU worker",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_a", true, func(w *model.Worker) { oneGPU(w); w.HostID = "host-1" }))
+			},
+			task: func() *model.Task { return svcQueued("svc", true, 0, 2, time.Minute) },
+			want: fmt.Sprintf(waitNoCapacity, grp, 2),
+		},
+		{
+			name: "capacity: two shares on a one-GPU sharing worker",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, shareWorker("wrk_a", []int64{card}, nil))
+			},
+			task: func() *model.Task { return shareTask("svc", 2, 8192, time.Minute) },
+			want: fmt.Sprintf(waitNoCapacity, "GPU-sharing "+grp, 2),
 		},
 		{
 			name: "share does not fit the free memory",
@@ -112,20 +161,39 @@ func TestListServices_WaitReason(t *testing.T) {
 			want: fmt.Sprintf(waitNoWhole, 1),
 		},
 		{
-			name: "everything fits: no cause found",
+			name: "neutral: a share fits",
 			seed: func(t *testing.T, st *SQLStore) {
 				mustCreateWorker(t, st, shareWorker("wrk_a", []int64{card}, nil))
 			},
 			task: func() *model.Task { return shareTask("svc", 1, 8192, time.Minute) },
-			want: waitUnknown,
+			want: waitNeutral,
+		},
+		{
+			name: "neutral: whole GPU free on a count row",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_a", true, func(w *model.Worker) { oneGPU(w); w.HostID = "host-1" }))
+			},
+			task: func() *model.Task { return svcQueued("svc", true, 0, 1, time.Minute) },
+			want: waitNeutral,
+		},
+		{
+			name: "neutral mixed: dataset and a free slot on one worker",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_ds", true, func(w *model.Worker) { withDataset(w); w.Slots = intP(2) }))
+				seedRunningOn(t, st, "run1", "wrk_ds", true, 0, 0)
+				mustCreateWorker(t, st, svcWorker("wrk_free", true, func(w *model.Worker) { w.Slots = intP(4) }))
+			},
+			task: func() *model.Task { return needsDataset(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: waitNeutral,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := testStore(t)
+			ctx := context.Background()
 			tt.seed(t, st)
 			mustCreateTask(t, st, tt.task())
-			got, err := st.ListServices(context.Background(), model.ServiceListOptions{})
+			got, err := st.ListServices(ctx, model.ServiceListOptions{})
 			if err != nil {
 				t.Fatalf("ListServices: %v", err)
 			}
@@ -142,6 +210,47 @@ func TestListServices_WaitReason(t *testing.T) {
 			}
 			if reason != tt.want {
 				t.Errorf("reason = %q, want %q", reason, tt.want)
+			}
+
+			// Cross-check with the checkout of every online worker of the
+			// group that would poll.
+			workers, err := st.ListWorkers(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			running, err := st.ListTasksBySubmission(ctx, "sub_1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			busy := map[string]int{}
+			for _, tk := range running {
+				if tk.State == model.TaskStateRunning {
+					busy[tk.ExternalID]++
+				}
+			}
+			taker := ""
+			for _, w := range workers {
+				if w.State != model.WorkerStateOnline || w.Group != svcGroup ||
+					(w.Slots != nil && busy[w.ID] >= *w.Slots) {
+					continue
+				}
+				tk, err := st.CheckoutTask(ctx, w.ID, w.Group, w.Runtime)
+				if err != nil {
+					t.Fatalf("checkout for %s: %v", w.ID, err)
+				}
+				if tk != nil {
+					if tk.ID != "svc" {
+						t.Fatalf("worker %s checked out %s", w.ID, tk.ID)
+					}
+					taker = w.ID
+					break
+				}
+			}
+			switch {
+			case tt.want == waitNeutral && taker == "":
+				t.Errorf("neutral reason, but no worker checked the task out")
+			case tt.want != waitNeutral && taker != "":
+				t.Errorf("reason %q, but worker %s checked the task out", reason, taker)
 			}
 		})
 	}

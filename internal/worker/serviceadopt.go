@@ -670,11 +670,12 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		stillOurs:   h.verified,
 	}
 	if st.ReadyAt != nil {
-		// Ready before the restart: reported ready from the first heartbeat,
-		// with its recorded ready_at (superviseService's tracker agrees).
+		// Ready before the restart: reported in its last recorded health
+		// state (ready, or unhealthy) from the first heartbeat, with its
+		// recorded ready_at (superviseService's tracker agrees).
 		at := st.ReadyAt.UTC()
 		entry.readyAt = &at
-		entry.state = model.ServiceStateReady
+		entry.state = adoptedHealthState(st.HealthState)
 	}
 	if err := w.services.adopt(task.ID, entry); err != nil {
 		_ = h.Close()
@@ -740,6 +741,16 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 	return nil
 }
 
+// adoptedHealthState is the first state of an adopted service with a
+// recorded ready_at: unhealthy when its state file says so, else ready (also
+// a file of an older worker, without health_state).
+func adoptedHealthState(recorded string) string {
+	if recorded == model.ServiceStateUnhealthy {
+		return model.ServiceStateUnhealthy
+	}
+	return model.ServiceStateReady
+}
+
 // superviseAdopted supervises an adopted service until it ends, like
 // executeService after the launch: every path stops it (unless it is left
 // running at the shutdown), removes its state file (kept when its process
@@ -770,10 +781,11 @@ func (w *Worker) superviseAdopted(ctx context.Context, cancel context.CancelFunc
 	// scrubs the task), so no log tail is ever sent for it (serviceLogSection);
 	// the worker's own --secret values mask the health check details.
 	err := w.superviseService(ctx, task, spec, st.Port, h, w.secrets, superviseOpts{
-		readyAt:    st.ReadyAt,
-		launchedAt: st.LaunchedAt,
-		canDetach:  true,
-		onReady:    func(at time.Time) { w.persistServiceReadyAt(st, at) },
+		readyAt:     st.ReadyAt,
+		healthState: st.HealthState,
+		launchedAt:  st.LaunchedAt,
+		canDetach:   true,
+		onHealth:    func(state string, at time.Time) { w.persistServiceHealth(&st, state, at) },
 	})
 	if errors.Is(err, errServiceAbandoned) {
 		abandoned = true

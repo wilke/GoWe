@@ -686,6 +686,14 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	if !cwltool.HasDockerRequirement(tool) || cwltool.GetDockerImage(tool) == "" {
 		return w.reportFailure(ctx, task, errors.New("a service must run in a container: the tool has no DockerRequirement image"))
 	}
+	// The image is checked before the stage-in: prepareCWLJob parses the
+	// same task.Tool, so its image ref is this one, and a missing image
+	// should not cost staging large inputs first.
+	imageSHA, resolvedImage, err := w.serviceImage(task.ID, tool)
+	if err != nil {
+		w.logger.Warn("service not started: image not found", "task_id", task.ID, "error", err)
+		return w.reportFailure(ctx, task, err)
+	}
 
 	// The batch preparation: file literals, configuration, secrets (env
 	// only, secret inputs were refused above), remapping, stage-in.
@@ -711,11 +719,6 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	}
 	prep = nil
 
-	imageSHA, resolvedImage, err := w.serviceImage(task.ID, tool)
-	if err != nil {
-		w.logger.Warn("service not started: image not found", "task_id", task.ID, "error", err)
-		return w.reportFailure(ctx, task, err)
-	}
 	if resolvedImage != "" {
 		cfg.ResolvedImage = resolvedImage
 	}
@@ -869,7 +872,7 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	)
 	opts := superviseOpts{canDetach: stateWritten}
 	if stateWritten {
-		opts.onReady = func(at time.Time) { w.persistServiceReadyAt(st, at) }
+		opts.onHealth = func(state string, at time.Time) { w.persistServiceHealth(&st, state, at) }
 	}
 	err = w.superviseService(ctx, task, spec, port, h, maskSet, opts)
 	if errors.Is(err, errServiceAbandoned) {
@@ -885,6 +888,9 @@ type superviseOpts struct {
 	// taken up after a worker restart that was ready before): it gets no
 	// start timeout, and its health tracker starts with this ready time.
 	readyAt *time.Time
+	// healthState is the last health state recorded with readyAt (ready or
+	// unhealthy; "" = ready, a file of an older worker).
+	healthState string
 	// launchedAt, when set, is when the service was launched (a service
 	// taken up after a worker restart): "since_launch" counts from it, and
 	// one never ready (no readyAt) gets only what is left of its start
@@ -894,9 +900,10 @@ type superviseOpts struct {
 	// (detachOnShutdown); false without a state file, which the next start
 	// needs to find it.
 	canDetach bool
-	// onReady, when set, is called once, when the service becomes ready for
-	// the first time (persists ready_at in its state file).
-	onReady func(at time.Time)
+	// onHealth, when set, is called when the service becomes ready for the
+	// first time and whenever it changes between ready and unhealthy, with
+	// the state and the first ready time (persists both in its state file).
+	onHealth func(state string, readyAt time.Time)
 }
 
 // superviseService checks the service's health until it ends: its process
@@ -910,7 +917,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 	tracker := newHealthTracker(spec.Health.FailureThreshold)
 	if opts.readyAt != nil {
 		// Ready before a worker restart: still ready until checks fail.
-		tracker.resumeReady(*opts.readyAt)
+		tracker.resumeReady(*opts.readyAt, opts.healthState)
 	}
 	launched := time.Now()
 	if !opts.launchedAt.IsZero() {
@@ -1019,11 +1026,10 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 				foreignChecks = 0
 			}
 			prev := tracker.state
-			wasReady := tracker.everReady()
 			state, changed := tracker.observe(r.ok, time.Now())
 			readyAt := tracker.readyAt
-			if !wasReady && tracker.everReady() && opts.onReady != nil {
-				opts.onReady(*readyAt)
+			if changed && (state == model.ServiceStateReady || state == model.ServiceStateUnhealthy) && opts.onHealth != nil {
+				opts.onHealth(state, *readyAt)
 			}
 			w.services.update(task.ID, func(e *serviceEntry) {
 				if e.state == model.ServiceStateStopping {

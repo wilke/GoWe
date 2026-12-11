@@ -15,19 +15,23 @@ import (
 // their running tasks and CheckoutTask's own GPU accounting (gpuDeviceUsage /
 // gpuDevicePlan for a share row, the count rule with overlappingServiceGPUs
 // otherwise), and name only the task's own group, datasets and GPU figures.
+// Each text describes exactly the set of workers it was computed on (%s: a
+// set as serviceWaitReason describes it); "the workers that could take it"
+// are those left after every filter but the free GPUs.
 const (
-	waitNoWorker  = "no online service-mode worker in group %q"
-	waitNoDataset = "no online service-mode worker of group %q has dataset(s) %s"
-	waitNoShare   = "declares gpu_memory but no online worker of group %q shares GPUs (--gpu-share)"
-	waitNoSlot    = "every online service-mode worker of group %q is full (no free slot)"
-	waitNoWhole   = "no free whole GPU (needs %d)"
-	waitNoMemory  = "no GPU has %d MiB free for the share (largest free: %d MiB)"
-	waitNoMemoryK = "fewer than %d GPUs have %d MiB free each for the share (largest free: %d MiB)"
-	waitAllWhole  = "no GPU can take a share (every shared GPU of the group is held whole)"
-	// waitUnknown: none of the causes above was found; the checkout has
-	// other gates (cores, memory, container runtime, the submission's state)
-	// this list does not repeat.
-	waitUnknown = "no worker can take it now"
+	waitNoWorker   = "no online service-mode worker in group %q"
+	waitNoDataset  = "no online service-mode worker of group %q has dataset(s) %s"
+	waitNoShare    = "declares gpu_memory but no %s shares GPUs (--gpu-share)"
+	waitNoCapacity = "no %s has %d usable GPU(s)"
+	waitNoSlot     = "no %s has a free slot"
+	waitNoWhole    = "no worker that could take it has %d free whole GPU(s)"
+	waitNoMemory   = "no GPU of the workers that could take it has %d MiB free for the share (largest free: %d MiB)"
+	waitNoMemoryK  = "no worker that could take it has %d GPUs with %d MiB free each for the share (largest free: %d MiB)"
+	waitAllWhole   = "every GPU of the workers that could take it is held whole"
+	waitNoShareGPU = "no GPU of the workers that could take it can take a %d MiB share"
+	// waitNeutral: no blocking cause found (the task may simply not have
+	// been polled for yet); it claims nothing.
+	waitNeutral = "waiting for a worker"
 )
 
 // serviceWait is a QUEUED service task of a services list page whose wait
@@ -189,14 +193,53 @@ func (s *SQLStore) fillServiceWaitReasons(ctx context.Context, out []model.Servi
 	return nil
 }
 
-// serviceWaitReason is the wait reason of one queued service, checking in
-// order: online service-mode workers of its group, prestage datasets, GPU
-// sharing for a gpu_memory service, a free slot, GPUs that fit.
+// gpuCapacity is how many GPUs CheckoutTask could ever give a task declaring
+// memMB MiB per GPU (0: whole devices) on worker w (service mode): 0 without
+// GPUs or with an unknown capacity, the inventory size otherwise, and for a
+// share (memMB > 0) only on a share row.
+func gpuCapacity(w *model.Worker, memMB int64) int {
+	gpuCap := w.GPUCapacity()
+	if !w.GPUEnabled || gpuCap == nil {
+		return 0
+	}
+	if memMB > 0 && !isGPUShareRow(w.GPUShare, w.ServiceMode, w.GPUEnabled, gpuCap, w.HostID, w.GPUs) {
+		return 0
+	}
+	return *gpuCap
+}
+
+// serviceWaitReason is the wait reason of one queued service. It narrows
+// the online service-mode workers of its group step by step (prestage
+// datasets, GPU sharing for a gpu_memory service, GPU capacity, a free
+// slot) and names the first step that leaves none, describing exactly the
+// set that step looked at; then the GPUs free on what is left. When nothing
+// blocks it, the neutral waitNeutral.
 func serviceWaitReason(wt serviceWait, cands []*waitWorker, gpuOf func(*waitWorker) error) (string, error) {
 	h := wt.hints
 	if len(cands) == 0 {
 		return fmt.Sprintf(waitNoWorker, wt.group), nil
 	}
+	// The set described: prefix + "online service-mode worker of group g"
+	// + " with " + the qualifiers met so far.
+	prefix := ""
+	var quals []string
+	desc := func() string {
+		d := prefix + fmt.Sprintf("online service-mode worker of group %q", wt.group)
+		if len(quals) > 0 {
+			d += " with " + strings.Join(quals, " and ")
+		}
+		return d
+	}
+	keep := func(ok func(*waitWorker) bool) []*waitWorker {
+		var out []*waitWorker
+		for _, ww := range cands {
+			if ok(ww) {
+				out = append(out, ww)
+			}
+		}
+		return out
+	}
+
 	var prestage []string
 	for _, req := range h.RequiredDatasets {
 		if req.Mode == "prestage" {
@@ -204,88 +247,78 @@ func serviceWaitReason(wt serviceWait, cands []*waitWorker, gpuOf func(*waitWork
 		}
 	}
 	if len(prestage) > 0 {
-		var keep []*waitWorker
-		for _, ww := range cands {
-			ok := true
+		cands = keep(func(ww *waitWorker) bool {
 			for _, id := range prestage {
 				if _, has := ww.w.Datasets[id]; !has {
-					ok = false
-					break
+					return false
 				}
 			}
-			if ok {
-				keep = append(keep, ww)
-			}
-		}
-		if len(keep) == 0 {
+			return true
+		})
+		if len(cands) == 0 {
 			return fmt.Sprintf(waitNoDataset, wt.group, strings.Join(prestage, ", ")), nil
 		}
-		cands = keep
+		quals = append(quals, "dataset(s) "+strings.Join(prestage, ", "))
 	}
 	memMB := h.GPUMemoryMB
 	if memMB > 0 {
-		var keep []*waitWorker
-		for _, ww := range cands {
-			if ww.w.GPUShare {
-				keep = append(keep, ww)
-			}
+		cands = keep(func(ww *waitWorker) bool { return ww.w.GPUShare })
+		if len(cands) == 0 {
+			return fmt.Sprintf(waitNoShare, desc()), nil
 		}
-		if len(keep) == 0 {
-			return fmt.Sprintf(waitNoShare, wt.group), nil
-		}
-		cands = keep
-	}
-	var free []*waitWorker
-	for _, ww := range cands {
-		if ww.hasFreeSlot() {
-			free = append(free, ww)
-		}
-	}
-	if len(free) == 0 {
-		return fmt.Sprintf(waitNoSlot, wt.group), nil
+		prefix = "GPU-sharing "
 	}
 	k := h.GPUCount()
-	if k <= 0 {
-		return waitUnknown, nil
+	if k > 0 {
+		cands = keep(func(ww *waitWorker) bool { return gpuCapacity(ww.w, memMB) >= k })
+		if len(cands) == 0 {
+			return fmt.Sprintf(waitNoCapacity, desc(), k), nil
+		}
+		quals = append(quals, fmt.Sprintf("%d usable GPU(s)", k))
 	}
-	largest, shareable, shareRows := int64(-1), false, false
-	for _, ww := range free {
+	cands = keep((*waitWorker).hasFreeSlot)
+	if len(cands) == 0 {
+		return fmt.Sprintf(waitNoSlot, desc()), nil
+	}
+	if k <= 0 {
+		return waitNeutral, nil
+	}
+
+	// GPUs free now on the workers that could take it (every one has the
+	// capacity; a share always runs on a share row, which has a plan).
+	largest, shareable, allExclusive := int64(-1), false, true
+	for _, ww := range cands {
 		if err := gpuOf(ww); err != nil {
 			return "", err
 		}
-		if ww.plan != nil {
-			if ww.plan.assign(k, memMB) != nil {
-				return waitUnknown, nil
-			}
-			shareRows = true
-			for _, d := range ww.plan.devs {
-				if d.shareable() {
-					shareable = true
-					if f := d.shareFree(); f > largest {
-						largest = f
-					}
-				}
+		if ww.plan == nil {
+			if memMB == 0 && int64(k) <= ww.freeGPUs {
+				return waitNeutral, nil
 			}
 			continue
 		}
-		// Count rule (never a gpu_memory service: CheckoutTask places those
-		// only on a share row).
-		if memMB == 0 && ww.w.GPUEnabled && ww.w.GPUCapacity() != nil &&
-			int64(k) <= int64(*ww.w.GPUCapacity()) && int64(k) <= ww.freeGPUs {
-			return waitUnknown, nil
+		if ww.plan.assign(k, memMB) != nil {
+			return waitNeutral, nil
+		}
+		for _, d := range ww.plan.devs {
+			if !d.exclusive {
+				allExclusive = false
+			}
+			if d.shareable() {
+				shareable = true
+				largest = max(largest, d.shareFree())
+			}
 		}
 	}
 	switch {
 	case memMB == 0:
 		return fmt.Sprintf(waitNoWhole, k), nil
-	case !shareRows:
-		return waitUnknown, nil
-	case !shareable:
+	case !shareable && allExclusive:
 		return waitAllWhole, nil
+	case !shareable:
+		return fmt.Sprintf(waitNoShareGPU, memMB), nil
 	}
-	if largest < 0 { // over-committed devices
-		largest = 0
-	}
+	largest = max(largest, 0) // over-committed devices
 	if k == 1 {
 		return fmt.Sprintf(waitNoMemory, memMB, largest), nil
 	}

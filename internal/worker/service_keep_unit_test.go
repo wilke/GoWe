@@ -477,13 +477,32 @@ func TestAdoptedHandle_Alive(t *testing.T) {
 // restart is ready at once, and turns unhealthy after failure_threshold
 // failed checks, without a good one first.
 func TestHealthTracker_ReadyBeforeTurnsUnhealthy(t *testing.T) {
-	tr := newHealthTracker(2)
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	tr.resumeReady(at)
-	if tr.state != model.ServiceStateReady || !tr.everReady() {
-		t.Errorf("resumed tracker: %s (ever ready %v), want ready", tr.state, tr.everReady())
-	}
 	now := at.Add(time.Hour)
+	// Recorded ready, or no recorded state (an older worker's file): ready.
+	for _, last := range []string{model.ServiceStateReady, ""} {
+		tr := newHealthTracker(2)
+		tr.resumeReady(at, last)
+		if tr.state != model.ServiceStateReady || !tr.everReady() {
+			t.Errorf("resumed tracker (last %q): %s (ever ready %v), want ready", last, tr.state, tr.everReady())
+		}
+	}
+	// Recorded unhealthy: unhealthy, still after a failed check, ready
+	// after one good check.
+	un := newHealthTracker(2)
+	un.resumeReady(at, model.ServiceStateUnhealthy)
+	if un.state != model.ServiceStateUnhealthy {
+		t.Errorf("resumed unhealthy tracker: %s", un.state)
+	}
+	if s, changed := un.observe(false, now); s != model.ServiceStateUnhealthy || changed {
+		t.Errorf("unhealthy after a failed check: %s (changed %v)", s, changed)
+	}
+	if s, changed := un.observe(true, now); s != model.ServiceStateReady || !changed || !un.readyAt.Equal(at) {
+		t.Errorf("unhealthy after a good check: %s (changed %v) ready_at %v", s, changed, un.readyAt)
+	}
+
+	tr := newHealthTracker(2)
+	tr.resumeReady(at, model.ServiceStateReady)
 	if s, changed := tr.observe(false, now); s != model.ServiceStateReady || changed {
 		t.Errorf("after 1 failed check: %s (changed %v), want still ready", s, changed)
 	}
@@ -499,6 +518,43 @@ func TestHealthTracker_ReadyBeforeTurnsUnhealthy(t *testing.T) {
 		if s, _ := fresh.observe(false, now); s != model.ServiceStateStarting {
 			t.Fatalf("never ready, check %d: %s, want starting", i+1, s)
 		}
+	}
+}
+
+func TestAdoptedHealthState(t *testing.T) {
+	tests := []struct{ recorded, want string }{
+		{model.ServiceStateReady, model.ServiceStateReady},
+		{model.ServiceStateUnhealthy, model.ServiceStateUnhealthy},
+		{"", model.ServiceStateReady},
+	}
+	for _, tt := range tests {
+		t.Run("recorded "+tt.recorded, func(t *testing.T) {
+			if got := adoptedHealthState(tt.recorded); got != tt.want {
+				t.Errorf("adoptedHealthState(%q) = %q, want %q", tt.recorded, got, tt.want)
+			}
+		})
+	}
+}
+
+// persistServiceHealth rewrites the state file on every change, keeping the
+// first ready time; a failed write is logged and changes nothing else.
+func TestPersistServiceHealth_Sequence(t *testing.T) {
+	logs := &syncBuffer{}
+	w := &Worker{svcStateDir: t.TempDir(), logger: slog.New(slog.NewTextHandler(logs, nil))}
+	ready := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	st := serviceState{TaskID: "svc_seq", PID: 7, PGID: 7, StartTime: 42, Port: 20000, LaunchedAt: ready.Add(-time.Minute),
+		WorkerPID: 8, WorkerStartTime: 43}
+	for i, state := range []string{model.ServiceStateReady, model.ServiceStateUnhealthy, model.ServiceStateReady} {
+		w.persistServiceHealth(&st, state, ready)
+		got, err := readServiceState(serviceStatePath(w.svcStateDir, "svc_seq"))
+		if err != nil || got.HealthState != state || got.ReadyAt == nil || !got.ReadyAt.Equal(ready) || got.PID != 7 {
+			t.Errorf("write %d (%s): file = %+v, %v", i+1, state, got, err)
+		}
+	}
+	w.svcStateDir = filepath.Join(w.svcStateDir, "missing")
+	w.persistServiceHealth(&st, model.ServiceStateUnhealthy, ready)
+	if !strings.Contains(logs.String(), "service state file not updated") {
+		t.Errorf("no WARN for a failed write:\n%s", logs.String())
 	}
 }
 
