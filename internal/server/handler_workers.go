@@ -687,6 +687,7 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 				"worker_id", worker.ID, "tasks", logged)
 		}
 	}
+	s.heartbeatGPUShare(r.Context(), worker, req.GPUShare)
 
 	// Tell the worker which of its running tasks have been cancelled so it can
 	// kill the underlying process and free resources; this includes every
@@ -718,6 +719,30 @@ type heartbeatBody struct {
 	Host         json.RawMessage `json:"host"`
 	GPUs         json.RawMessage `json:"gpu_usage"`
 	Services     json.RawMessage `json:"services"`
+	// GPUShare is a service-mode worker's actual GPU-sharing state (nil:
+	// field absent, an older worker). Only false is acted on: it clears a
+	// stored gpu_share (heartbeatGPUShare); a heartbeat never sets it.
+	GPUShare *bool `json:"gpu_share"`
+}
+
+// heartbeatGPUShare clears the stored gpu_share of a service-mode worker
+// whose heartbeat says it does not share GPUs (gpu_share present and
+// false), with one WARN when it changed the row. An absent field and true
+// change nothing: only registration and resume set gpu_share, after their
+// checks. A store error is logged and never fails the heartbeat.
+func (s *Server) heartbeatGPUShare(ctx context.Context, worker *model.Worker, gpuShare *bool) {
+	if !worker.ServiceMode || gpuShare == nil || *gpuShare || !worker.GPUShare {
+		return
+	}
+	cleared, err := s.store.ClearWorkerGPUShare(ctx, worker.ID)
+	if err != nil {
+		s.logger.Error("heartbeat: clear gpu_share", "worker_id", worker.ID, "error", err)
+		return
+	}
+	if cleared {
+		s.logger.Warn("heartbeat: worker reports it does not share GPUs; gpu_share cleared, its GPU services are placed by count again",
+			"worker_id", worker.ID, "name", worker.Name)
+	}
 }
 
 // heartbeatServices decodes, normalises and validates the services list of

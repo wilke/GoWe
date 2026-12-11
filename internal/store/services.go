@@ -149,12 +149,18 @@ type gpuDevice struct {
 // free is the memory still available to shares.
 func (d *gpuDevice) free() int64 { return d.totalMB - model.GPUShareReserveMB - d.sharedMB }
 
-// shareFree is free, bounded by the fresh reported free memory (total -
-// used) when there is one: memory held by a process GoWe did not start.
+// shareFree is free, bounded by the fresh reported free memory minus the
+// reserve (total - reserve - used) when there is one: memory held by a
+// process GoWe did not start. It is a min, never a sum, so it is optimistic
+// by design: device-level usage cannot tell a declared share that has not
+// loaded yet from memory of a foreign process, so while a placed share is
+// still loading, foreign memory hidden behind it is not seen and a new
+// share can still be placed on a device that will not hold it. The worker's
+// start check (free memory right before launch) is the guard for that case.
 func (d *gpuDevice) shareFree() int64 {
 	f := d.free()
 	if d.usedMB >= 0 {
-		if r := d.totalMB - d.usedMB; r < f {
+		if r := d.totalMB - model.GPUShareReserveMB - d.usedMB; r < f {
 			f = r
 		}
 	}
@@ -272,7 +278,8 @@ func uniqueNonEmptyUUIDs(inventory []model.GPUInfo) bool {
 // hostID (non-empty) with GPU inventory inventory (unique non-empty UUIDs),
 // read on tx, CheckoutTask's transaction. It looks at the RUNNING service
 // tasks of this row and of every other row of the same host, online or
-// offline (as overlappingServiceGPUs), that hold GPUs:
+// offline (as overlappingServiceGPUs), plus those with a gpu_assignment
+// whose worker row no longer exists, that hold GPUs:
 //   - a task with a gpu_assignment holds exactly its devices: whole (mem_mb
 //     0, exclusive) or a share of mem_mb;
 //   - any other (checked out before the upgrade, or by a row without
@@ -283,7 +290,8 @@ func uniqueNonEmptyUUIDs(inventory []model.GPUInfo) bool {
 //
 // A row whose inventory cannot be decoded shares nothing, with a WARN.
 // The row's reported GPU usage, when younger than gpuShareUsageMaxAge, bounds
-// what shares may still take (gpuDevice.shareFree).
+// what shares may still take (gpuDevice.shareFree, which also keeps the
+// reserve on the reported side and explains why the bound is optimistic).
 func (s *SQLStore) gpuDeviceUsage(ctx context.Context, tx *sqlTx, workerID, hostID string, inventory []model.GPUInfo) (*gpuDevicePlan, error) {
 	plan := &gpuDevicePlan{}
 	byUUID := make(map[string]*gpuDevice, len(inventory))
@@ -293,11 +301,16 @@ func (s *SQLStore) gpuDeviceUsage(ctx context.Context, tx *sqlTx, workerID, host
 		byUUID[g.UUID] = d
 	}
 
+	// A task whose worker row is gone (removed while it ran) is kept by the
+	// LEFT JOIN when it has an assignment: that names the UUIDs itself, and a
+	// UUID is one physical device whatever host row reported it. Without an
+	// assignment such a task is skipped below (no inventory to close), as
+	// overlappingServiceGPUs does.
 	rows, err := tx.QueryContext(ctx,
 		`SELECT t.id, t.external_id, t.charged_gpus, t.gpu_assignment, t.service_status, w.gpus
-		 FROM tasks t JOIN workers w ON w.id = t.external_id
+		 FROM tasks t LEFT JOIN workers w ON w.id = t.external_id
 		 WHERE t.state = 'RUNNING' AND t.executor_type = 'worker' AND t.is_service = 1
-		   AND (t.external_id = ? OR w.host_id = ?)
+		   AND (t.external_id = ? OR w.host_id = ? OR (w.id IS NULL AND t.gpu_assignment IS NOT NULL))
 		   AND (t.gpu_assignment IS NOT NULL OR t.charged_gpus > 0)`, workerID, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("gpu device usage: %w", err)
@@ -432,6 +445,21 @@ func (s *SQLStore) scanGPUAssignment(task *model.Task, raw *string) {
 	if asg := s.decodeGPUAssignment(task.ID, sql.NullString{String: *raw, Valid: true}); len(asg) > 0 {
 		task.GPUAssignment = asg
 	}
+}
+
+// ClearWorkerGPUShare implements Store: one UPDATE that sets gpu_share to 0
+// only where it is 1 (a heartbeat of a worker that no longer shares GPUs,
+// e.g. after it was resumed by a server that did not write gpu_share).
+func (s *SQLStore) ClearWorkerGPUShare(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE workers SET gpu_share = 0 WHERE id = ? AND gpu_share = 1`, id)
+	if err != nil {
+		return false, fmt.Errorf("clear gpu_share of worker %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("clear gpu_share of worker %s: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 // ServiceMissingStderr is the stderr of a RUNNING service task marked FAILED

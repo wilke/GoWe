@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"reflect"
 	"testing"
 	"time"
@@ -470,5 +471,277 @@ func TestMigrate_GPUShareColumnsIdempotent(t *testing.T) {
 	mustCreateTask(t, st, tk)
 	if got := mustGetTask(t, st, "t"); got.GPUAssignment != nil {
 		t.Errorf("inserted task assignment = %+v, want none (only checkout writes it)", got.GPUAssignment)
+	}
+}
+
+func TestClearWorkerGPUShare(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		stored      bool
+		wantCleared bool
+	}{
+		{"share row cleared", true, true},
+		{"other row unchanged", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib}, func(w *model.Worker) { w.GPUShare = tt.stored }))
+			cleared, err := st.ClearWorkerGPUShare(ctx, "wrk_sh")
+			if err != nil || cleared != tt.wantCleared {
+				t.Fatalf("ClearWorkerGPUShare = (%v, %v), want %v", cleared, err, tt.wantCleared)
+			}
+			if w, err := st.GetWorker(ctx, "wrk_sh"); err != nil || w == nil || w.GPUShare {
+				t.Errorf("worker after clear = %+v (%v), want gpu_share false", w, err)
+			}
+			if cleared, err := st.ClearWorkerGPUShare(ctx, "wrk_missing"); err != nil || cleared {
+				t.Errorf("ClearWorkerGPUShare(missing) = (%v, %v), want (false, nil)", cleared, err)
+			}
+		})
+	}
+}
+
+// The reported side keeps the reserve too: a device reporting exactly N MiB
+// free does not take an N MiB share.
+func TestCheckoutShare_ReportedFreeKeepsReserve(t *testing.T) {
+	st := testStore(t)
+	mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib}, nil))
+	setGPUUsage(t, st, "wrk_sh", time.Now().UTC(), map[string]int64{"GPU-0": 66 * gib}) // 30 GiB reported free
+	mustCreateTask(t, st, shareTask("exact", 1, 30*gib, 2*time.Minute))
+	if got := checkoutShare(t, st, "wrk_sh"); got != nil {
+		t.Fatalf("checked out %s, want nothing: 30 GiB reported free leaves 29 GiB after the reserve", got.ID)
+	}
+	mustCreateTask(t, st, shareTask("fits", 1, 29*gib, time.Minute))
+	wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "fits", []model.GPUAssignment{share("GPU-0", 29*gib)})
+}
+
+// Optimistic by design, documented: the declared and the reported bounds
+// are combined with a min, so a placed share that has not loaded yet hides
+// memory of a process GoWe did not start. Here a 40 GiB share is placed but
+// not loaded and a foreign process holds 20 GiB (reported used 20 GiB):
+// declared free 55 GiB, reported free 75 GiB, so a 50 GiB share is placed
+// although 20 + 40 + 50 GiB exceed the device. The worker's start check is
+// the guard for this case.
+func TestCheckoutShare_OptimisticWithUnloadedShare(t *testing.T) {
+	st := testStore(t)
+	mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib}, nil))
+	seedRunningService(t, st, "loading", "wrk_sh", 1, []model.GPUAssignment{share("GPU-0", 40*gib)})
+	setGPUUsage(t, st, "wrk_sh", time.Now().UTC(), map[string]int64{"GPU-0": 20 * gib})
+	mustCreateTask(t, st, shareTask("next", 1, 50*gib, time.Minute))
+	wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "next", []model.GPUAssignment{share("GPU-0", 50*gib)})
+}
+
+// A share row and a non-share row of one host with the same inventory hand
+// out tasks in turn: the share row closes the other row's services (by
+// their reported devices, else that row's whole inventory); the non-share
+// row counts each share as one whole GPU.
+func TestCheckoutShare_ShareAndNonShareRowsInTurn(t *testing.T) {
+	st := testStore(t)
+	mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib, 96 * gib}, nil))
+	mustCreateWorker(t, st, shareWorker("wrk_ns", []int64{96 * gib, 96 * gib}, func(w *model.Worker) { w.GPUShare = false }))
+
+	mustCreateTask(t, st, shareTask("a", 1, 0, 5*time.Minute))
+	if got := checkoutShare(t, st, "wrk_ns"); got == nil || got.ID != "a" || got.GPUAssignment != nil {
+		t.Fatalf("non-share row checked out %v (%+v), want a without an assignment", taskIDOf(got), got)
+	}
+	mustCreateTask(t, st, shareTask("s1", 1, 10*gib, 4*time.Minute))
+	if got := checkoutShare(t, st, "wrk_sh"); got != nil {
+		t.Fatalf("share row checked out %s, want nothing: a has not reported its device, both are closed", got.ID)
+	}
+	setServiceStatusGPUs(t, st, "a", "GPU-1")
+	wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "s1", []model.GPUAssignment{share("GPU-0", 10*gib)})
+
+	mustCreateTask(t, st, shareTask("b", 1, 0, 3*time.Minute))
+	if got := checkoutShare(t, st, "wrk_ns"); got != nil {
+		t.Fatalf("non-share row checked out %s, want nothing: a and the share s1 count as two GPUs", got.ID)
+	}
+	if got := checkoutShare(t, st, "wrk_sh"); got != nil {
+		t.Fatalf("share row checked out %s, want nothing: GPU-0 has a share, GPU-1 is a's", got.ID)
+	}
+	// A second share fits beside s1 on the share row.
+	mustCreateTask(t, st, shareTask("s2", 1, 20*gib, 2*time.Minute))
+	wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "s2", []model.GPUAssignment{share("GPU-0", 20*gib)})
+}
+
+// A RUNNING service whose worker row is gone still occupies the devices of
+// its gpu_assignment; one without an assignment is not counted (as today).
+func TestCheckoutShare_GoneRowAssignmentCounts(t *testing.T) {
+	ctx := context.Background()
+	t.Run("with assignment", func(t *testing.T) {
+		st := testStore(t)
+		mustCreateWorker(t, st, shareWorker("wrk_gone", []int64{96 * gib}, func(w *model.Worker) { w.Name = "gone" }))
+		seedRunningService(t, st, "r", "wrk_gone", 1, []model.GPUAssignment{share("GPU-0", 60*gib)})
+		if _, err := st.db.ExecContext(ctx, `DELETE FROM workers WHERE id = ?`, "wrk_gone"); err != nil {
+			t.Fatal(err)
+		}
+		mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib}, nil))
+		mustCreateTask(t, st, shareTask("big", 1, 40*gib, 2*time.Minute))
+		if got := checkoutShare(t, st, "wrk_sh"); got != nil {
+			t.Fatalf("checked out %s, want nothing: the gone row's share holds 60 of 96 GiB", got.ID)
+		}
+		mustCreateTask(t, st, shareTask("small", 1, 30*gib, time.Minute))
+		wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "small", []model.GPUAssignment{share("GPU-0", 30*gib)})
+	})
+	t.Run("legacy without assignment", func(t *testing.T) {
+		st := testStore(t)
+		mustCreateWorker(t, st, shareWorker("wrk_gone", []int64{96 * gib}, func(w *model.Worker) { w.Name = "gone" }))
+		seedRunningService(t, st, "r", "wrk_gone", 1, nil)
+		if _, err := st.db.ExecContext(ctx, `DELETE FROM workers WHERE id = ?`, "wrk_gone"); err != nil {
+			t.Fatal(err)
+		}
+		mustCreateWorker(t, st, shareWorker("wrk_sh", []int64{96 * gib}, nil))
+		mustCreateTask(t, st, shareTask("whole", 1, 0, time.Minute))
+		wantAssigned(t, st, checkoutShare(t, st, "wrk_sh"), "whole", []model.GPUAssignment{{UUID: "GPU-0"}})
+	})
+}
+
+// TestCheckoutShare_Invariants checks, with a fixed seed, random share rows
+// (devices of 0 MiB and tiny ones included), random fresh usage reports and
+// random whole/shared tasks. Before every checkout it asks the plan which
+// queued tasks fit: the checkout must hand out one of them when there is
+// one and nothing otherwise (the SQL gate admits a task iff assign places
+// it). After every checkout: no device holds a whole-GPU task and a share,
+// or two whole-GPU tasks; declared shares plus the reserve never exceed a
+// device's total; every GPU task carries exactly gpu_count distinct
+// devices with its declared memory.
+func TestCheckoutShare_Invariants(t *testing.T) {
+	rng := rand.New(rand.NewSource(408))
+	totals := []int64{0, 512, 1024, 1536, 8 * gib, 24 * gib, 80 * gib, 96 * gib}
+	mems := []int64{0, 0, 0, 512, gib, 4 * gib, 10 * gib, 20 * gib, 40 * gib, 90 * gib}
+	gpuCounts := []int{0, 1, 1, 1, 1, 2, 2, 3}
+	for round := 0; round < 25; round++ {
+		t.Run(fmt.Sprintf("round%02d", round), func(t *testing.T) {
+			st := testStore(t)
+			n := 1 + rng.Intn(4)
+			inv := make([]int64, n)
+			for i := range inv {
+				inv[i] = totals[rng.Intn(len(totals))]
+			}
+			mustCreateWorker(t, st, shareWorker("wrk_sh", inv, nil))
+			if rng.Intn(2) == 0 {
+				used := map[string]int64{}
+				for i, total := range inv {
+					if rng.Intn(3) > 0 {
+						used[fmt.Sprintf("GPU-%d", i)] = rng.Int63n(total + 1)
+					}
+				}
+				setGPUUsage(t, st, "wrk_sh", time.Now().UTC(), used)
+			}
+			want := map[string]*model.Task{}
+			for i := 0; i < 12; i++ {
+				tk := shareTask(fmt.Sprintf("t%02d", i), gpuCounts[rng.Intn(len(gpuCounts))], mems[rng.Intn(len(mems))],
+					time.Duration(60-i)*time.Minute)
+				if tk.RuntimeHints.GPUs == 0 {
+					tk.RuntimeHints.GPUMemoryMB = 0 // gpu_memory always comes with at least one GPU
+				}
+				mustCreateTask(t, st, tk)
+				want[tk.ID] = tk
+			}
+
+			var running []string
+			for step := 0; step <= len(want); step++ {
+				fits := fittingQueued(t, st, want)
+				got := checkoutShare(t, st, "wrk_sh")
+				if len(fits) == 0 {
+					if got != nil {
+						t.Fatalf("step %d: checked out %s, but the plan places no queued task", step, got.ID)
+					}
+					break
+				}
+				if got == nil {
+					t.Fatalf("step %d: nothing checked out, but the plan places %v", step, fits)
+				}
+				if !fits[got.ID] {
+					t.Fatalf("step %d: checked out %s, which the plan does not place (%v)", step, got.ID, fits)
+				}
+				running = append(running, got.ID)
+				checkShareInvariants(t, st, inv, running, want)
+			}
+		})
+	}
+}
+
+// fittingQueued returns the QUEUED tasks of want that the share row
+// wrk_sh's plan places now (a task needing no GPU always fits).
+func fittingQueued(t *testing.T, st *SQLStore, want map[string]*model.Task) map[string]bool {
+	t.Helper()
+	ctx := context.Background()
+	w, err := st.GetWorker(ctx, "wrk_sh")
+	if err != nil || w == nil {
+		t.Fatalf("GetWorker = (%v, %v)", w, err)
+	}
+	// Read the states first: the store has one connection, which the
+	// transaction below holds until it ends.
+	queued := map[string]bool{}
+	for id := range want {
+		queued[id] = mustGetTask(t, st, id).State == model.TaskStateQueued
+	}
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	plan, err := st.gpuDeviceUsage(ctx, tx, w.ID, w.HostID, w.GPUs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for id, tk := range want {
+		if !queued[id] {
+			continue
+		}
+		k := tk.RuntimeHints.GPUCount()
+		if k == 0 || plan.assign(k, tk.RuntimeHints.GPUMemoryMB) != nil {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// checkShareInvariants checks the stored assignments of the running tasks
+// against the inventory (totals in MiB, devices GPU-0, GPU-1, ...).
+func checkShareInvariants(t *testing.T, st *SQLStore, inv []int64, running []string, want map[string]*model.Task) {
+	t.Helper()
+	whole := map[string]int{}
+	shares := map[string]int{}
+	declared := map[string]int64{}
+	for _, id := range running {
+		tk := mustGetTask(t, st, id)
+		k := want[id].RuntimeHints.GPUCount()
+		mem := want[id].RuntimeHints.GPUMemoryMB
+		if len(tk.GPUAssignment) != k {
+			t.Fatalf("%s: %d assigned devices, want gpu_count %d (%+v)", id, len(tk.GPUAssignment), k, tk.GPUAssignment)
+		}
+		if tk.ChargedGPUs == nil || *tk.ChargedGPUs != k {
+			t.Fatalf("%s: charged_gpus %s, want %d", id, ptrStr(tk.ChargedGPUs), k)
+		}
+		seen := map[string]bool{}
+		for _, a := range tk.GPUAssignment {
+			if seen[a.UUID] {
+				t.Fatalf("%s: device %s assigned twice", id, a.UUID)
+			}
+			seen[a.UUID] = true
+			if a.MemMB != mem {
+				t.Fatalf("%s: mem_mb %d on %s, want the declared %d", id, a.MemMB, a.UUID, mem)
+			}
+			if mem == 0 {
+				whole[a.UUID]++
+			} else {
+				shares[a.UUID]++
+				declared[a.UUID] += mem
+			}
+		}
+	}
+	for i, total := range inv {
+		u := fmt.Sprintf("GPU-%d", i)
+		if whole[u] > 1 {
+			t.Fatalf("%s holds %d whole-GPU tasks", u, whole[u])
+		}
+		if whole[u] > 0 && shares[u] > 0 {
+			t.Fatalf("%s holds a whole-GPU task and %d share(s)", u, shares[u])
+		}
+		if shares[u] > 0 && declared[u]+model.GPUShareReserveMB > total {
+			t.Fatalf("%s: declared %d MiB + reserve %d MiB above its total %d MiB", u, declared[u], model.GPUShareReserveMB, total)
+		}
 	}
 }

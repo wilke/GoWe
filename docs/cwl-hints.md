@@ -539,9 +539,16 @@ A task created from a service step is a service task (`is_service`). The server 
   already holds a share first (so empty devices stay free for whole-GPU services), then to the tightest fit, then in
   inventory order; whole devices are the first free ones in inventory order. With `gpu_count` above 1 the service
   gets that many distinct devices with `gpu_memory` on each. A device whose fresh usage report (the worker's
-  heartbeat, at most 2 minutes old) shows less free memory than the declared amount is skipped for shares, so a
-  device held by a process GoWe did not start does not get the same service again and again. The server counts the
-  RUNNING services of this worker and of every other worker row of the same host, online or offline: by their
+  heartbeat, at most 2 minutes old) shows less free memory than the declared amount plus the 1024 MiB reserve is
+  skipped for shares, so a device held by a process GoWe did not start does not get the same service again and
+  again. The two bounds are combined as the smaller one, never added, so this is optimistic: device-level usage
+  cannot tell a declared share that has not loaded yet from memory of a process GoWe did not start, and while a
+  placed share is still loading such foreign memory is hidden behind it, so a further share can still be placed on a
+  device that will not hold it. The worker's check of the free memory right before the launch is the guard for that
+  case. A service-mode worker's heartbeat with `"gpu_share": false` clears a stored `gpu_share` (never sets it).
+  The server counts the
+  RUNNING services of this worker and of every other worker row of the same host, online or offline (and those with a
+  `gpu_assignment` whose worker row was removed): by their
   `gpu_assignment` when they have one; otherwise (started before the upgrade, or by a worker without `gpu_share`) as
   holding whole the devices their worker last reported for them, or, without such a report, every device of their
   worker's inventory. So a worker restarted with `--gpu-share` while kept services run shares nothing until those

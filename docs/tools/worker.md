@@ -460,7 +460,12 @@ devices:
   worker change of the same release) the server accounts per device and
   names the devices, whole or as a share of the declared `gpu_memory`, in
   the task's `gpu_assignment` (see "Shared GPUs" in the `gowe:Service`
-  server behaviour of the CWL hints). No worker reports `gpu_share` until
+  server behaviour of the CWL hints). The server's placement uses declared
+  memory and, when fresh, the reported usage minus a 1024 MiB reserve; it
+  cannot tell a share still loading from memory of a process GoWe did not
+  start, so it can still over-place a device in that case, and the
+  worker's free-memory check before the launch is the guard. No worker
+  reports `gpu_share` until
   the worker change ships, so until then a service with `gpu_memory` waits
   QUEUED.
 - The worker assigns the task that many devices of its inventory, in
