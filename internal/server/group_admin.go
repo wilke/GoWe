@@ -181,6 +181,36 @@ func (s *Server) ListServices(ctx context.Context, actor ui.GroupActor, q ui.Ser
 	return out, nil
 }
 
+// ListActiveTasks implements ui.GroupAdmin: the one rule of who sees which
+// active tasks, by ListServices' rule (admins all; anyone else their own
+// submissions' tasks, child submissions included as they carry their root's
+// submitter, plus the worker tasks of the groups they manage, a service
+// identity never managing one), applied in the store's query so totals count
+// only what the actor may see. Used by GET /api/v1/tasks/active and the
+// /tasks page. Every caller, admins included, gets model.ActiveTaskEntry
+// only (no hints, documents, logs or external id); the full task stays the
+// admin route's (handleListActiveTasks).
+func (s *Server) ListActiveTasks(ctx context.Context, actor ui.GroupActor, q ui.ActiveTaskQuery) (*model.ActiveTaskList, error) {
+	if e := errUnauthenticated(actor); e != nil {
+		return nil, e
+	}
+	if model.ActiveTaskFilterStates(q.State) == nil {
+		return nil, groupErr(ui.GroupErrInvalid, "state must be running, queued or all")
+	}
+	opts := model.ActiveTaskListOptions{State: q.State}
+	if !actor.IsAdmin {
+		opts.Owner = actor.Username
+		if !model.IsServiceUsername(actor.Username) {
+			opts.Groups = s.groupPolicy.ManagedGroups(actor.Username)
+		}
+	}
+	out, err := s.store.ListActiveTasks(ctx, opts)
+	if err != nil {
+		return nil, s.internalErrFor(actor, "", err)
+	}
+	return out, nil
+}
+
 // errRuleNotFound is the 404 of a group without a rule.
 func errRuleNotFound(group string) *ui.GroupError {
 	return groupErr(ui.GroupErrNotFound, model.NewNotFoundError("worker group policy", group).Message)

@@ -68,6 +68,21 @@ type GroupAdmin interface {
 	// and those of the worker groups the actor manages. No user or the
 	// anonymous user is refused (unauthorized).
 	ListServices(ctx context.Context, actor GroupActor, q ServiceQuery) ([]model.ServiceListEntry, error)
+	// ListActiveTasks returns the active tasks (sub-workflow proxies left
+	// out) actor may see, by ListServices' rule: every one for a server
+	// admin; for anyone else signed in (a service identity included), those
+	// of the actor's own submissions (child submissions included) and the
+	// worker tasks of the worker groups the actor manages, with totals over
+	// the same set only. Entries carry hand-picked fields only (no hints,
+	// documents, logs or external id). No user or the anonymous user is
+	// refused (unauthorized).
+	ListActiveTasks(ctx context.Context, actor GroupActor, q ActiveTaskQuery) (*model.ActiveTaskList, error)
+}
+
+// ActiveTaskQuery is what a caller of ListActiveTasks may choose.
+type ActiveTaskQuery struct {
+	// State is a state filter: "" or "all", "running", "queued".
+	State string
 }
 
 // ServiceQuery is what a caller of ListServices may choose; who sees which

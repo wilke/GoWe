@@ -141,6 +141,9 @@ func (m *mockStore) ForceReleaseService(context.Context, string, string, string)
 	return nil, nil
 }
 func (m *mockStore) GetActiveTasks(context.Context) ([]*model.Task, error) { return nil, nil }
+func (m *mockStore) ListActiveTasks(context.Context, model.ActiveTaskListOptions) (*model.ActiveTaskList, error) {
+	return &model.ActiveTaskList{}, nil
+}
 func (m *mockStore) GetTaskSummaries(context.Context, []string) (map[string]model.TaskSummary, error) {
 	return nil, nil
 }
