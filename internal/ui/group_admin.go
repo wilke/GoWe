@@ -73,10 +73,9 @@ type GroupAdmin interface {
 	// admin; for anyone else signed in (a service identity included), those
 	// of the actor's own submissions (child submissions included) and the
 	// worker tasks of the worker groups the actor manages, with totals over
-	// the same set only. Task credentials are scrubbed; for anyone but a
-	// server admin the task's documents (tool, job, inputs, outputs) and
-	// logs are left out. No user or the anonymous user is refused
-	// (unauthorized).
+	// the same set only. Entries carry hand-picked fields only (no hints,
+	// documents, logs or external id). No user or the anonymous user is
+	// refused (unauthorized).
 	ListActiveTasks(ctx context.Context, actor GroupActor, q ActiveTaskQuery) (*model.ActiveTaskList, error)
 }
 

@@ -187,9 +187,9 @@ func (s *Server) ListServices(ctx context.Context, actor ui.GroupActor, q ui.Ser
 // submitter, plus the worker tasks of the groups they manage, a service
 // identity never managing one), applied in the store's query so totals count
 // only what the actor may see. Used by GET /api/v1/tasks/active and the
-// /tasks page. Credentials are scrubbed as on the admin route
-// (sanitizeTaskCredentials); for a non-admin the documents and logs are
-// cleared too.
+// /tasks page. Every caller, admins included, gets model.ActiveTaskEntry
+// only (no hints, documents, logs or external id); the full task stays the
+// admin route's (handleListActiveTasks).
 func (s *Server) ListActiveTasks(ctx context.Context, actor ui.GroupActor, q ui.ActiveTaskQuery) (*model.ActiveTaskList, error) {
 	if e := errUnauthenticated(actor); e != nil {
 		return nil, e
@@ -207,14 +207,6 @@ func (s *Server) ListActiveTasks(ctx context.Context, actor ui.GroupActor, q ui.
 	out, err := s.store.ListActiveTasks(ctx, opts)
 	if err != nil {
 		return nil, s.internalErrFor(actor, "", err)
-	}
-	for i := range out.Tasks {
-		t := sanitizeTaskCredentials(out.Tasks[i].Task)
-		if !actor.IsAdmin {
-			t.Tool, t.Job, t.Inputs, t.Outputs = nil, nil, nil, nil
-			t.Stdout, t.Stderr = "", ""
-		}
-		out.Tasks[i].Task = t
 	}
 	return out, nil
 }

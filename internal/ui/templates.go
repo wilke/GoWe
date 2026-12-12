@@ -3165,10 +3165,11 @@ var templates = map[string]string{
             <tbody class="bg-white divide-y divide-gray-200">
                 {{range .Tasks}}
                 <tr class="hover:bg-gray-50">
-                    <td class="px-4 py-3 text-xs font-mono text-gray-500 truncate" style="max-width: 180px;" title="{{.ID}}">{{.ID}}</td>
+                    <td class="px-4 py-3 text-xs font-mono text-gray-500 truncate" style="max-width: 180px;" title="{{.TaskID}}">{{.TaskID}}</td>
                     <td class="px-4 py-3 text-sm text-gray-900">{{.StepID}}</td>
                     <td class="px-4 py-3">
-                        <a href="{{base}}/submissions/{{.SubmissionID}}" class="text-sm text-indigo-600 hover:text-indigo-800 truncate" style="max-width: 200px;" title="{{.SubmissionID}}">{{if .WorkflowName}}{{.WorkflowName}}{{else}}{{.SubmissionID}}{{end}}</a>
+                        {{if .Linked}}<a href="{{base}}/submissions/{{.SubmissionID}}" class="text-sm text-indigo-600 hover:text-indigo-800 truncate" style="max-width: 200px;" title="{{.SubmissionID}}">{{if .WorkflowName}}{{.WorkflowName}}{{else}}{{.SubmissionID}}{{end}}</a>
+                        {{else}}<span class="text-xs font-mono text-gray-500" title="{{.WorkflowName}}">{{.SubmissionID}}</span>{{end}}
                     </td>
                     {{if $.ShowUser}}<td class="px-4 py-3 text-sm text-gray-500">{{.Owner}}</td>{{end}}
                     <td class="px-4 py-3 text-xs text-gray-500">{{.ExecutorType}}</td>

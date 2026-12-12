@@ -54,6 +54,9 @@ type activeTaskRow struct {
 	// Age is the time since the task started (RUNNING) or was created
 	// (waiting), compact.
 	Age string
+	// Linked: the viewer owns the task's submission or is a server admin,
+	// so the submission is linked (a manager sees other users' ids only).
+	Linked bool
 }
 
 // activeTaskCount is one state's total on the page.
@@ -86,7 +89,8 @@ func (ui *UI) HandleTasks(w http.ResponseWriter, r *http.Request) {
 		if e.State == model.TaskStateRunning && e.StartedAt != nil {
 			since = *e.StartedAt
 		}
-		rows[i] = activeTaskRow{ActiveTaskEntry: e, Age: compactDuration(now.Sub(since))}
+		rows[i] = activeTaskRow{ActiveTaskEntry: e, Age: compactDuration(now.Sub(since)),
+			Linked: actor.IsAdmin || (e.Owner != "" && e.Owner == actor.Username)}
 	}
 	counts := make([]activeTaskCount, len(model.ActiveTaskStates))
 	all := 0
@@ -111,8 +115,13 @@ func (ui *UI) HandleTasks(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleAdminActiveTasks redirects the former admin page to /tasks.
+// HandleAdminActiveTasks redirects the former admin page to /tasks, query
+// string kept.
 // GET /admin/tasks
 func (ui *UI) HandleAdminActiveTasks(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, ui.href("/tasks"), http.StatusSeeOther)
+	target := "/tasks"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, ui.href(target), http.StatusSeeOther)
 }

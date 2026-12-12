@@ -132,15 +132,15 @@ func (fakeGroupAdmin) ListActiveTasks(_ context.Context, actor GroupActor, q Act
 	}
 	if q.State != model.ActiveTaskFilterQueued {
 		out.Tasks = append(out.Tasks, model.ActiveTaskEntry{
-			Task: &model.Task{ID: "task_run", SubmissionID: "sub_run", StepID: "fold", State: model.TaskStateRunning,
-				ExecutorType: model.ExecutorTypeWorker, ExternalID: "wrk_on", CreatedAt: fakeGroupTime, StartedAt: &started},
+			TaskID: "task_run", SubmissionID: "sub_run", StepID: "fold", ScatterIndex: -1, State: model.TaskStateRunning,
+			ExecutorType: model.ExecutorTypeWorker, WorkerGroup: "g", CreatedAt: fakeGroupTime, StartedAt: &started,
 			Owner: actor.Username, WorkflowName: "fold-wf", WorkerName: "on-node",
 		})
 	}
 	if q.State != model.ActiveTaskFilterRunning {
 		out.Tasks = append(out.Tasks, model.ActiveTaskEntry{
-			Task: &model.Task{ID: "task_wait", SubmissionID: "sub_wait", StepID: "align", State: model.TaskStateQueued,
-				ExecutorType: model.ExecutorTypeWorker, CreatedAt: fakeGroupTime},
+			TaskID: "task_wait", SubmissionID: "sub_wait", StepID: "align", ScatterIndex: -1, State: model.TaskStateQueued,
+			ExecutorType: model.ExecutorTypeWorker, WorkerGroup: "g", CreatedAt: fakeGroupTime,
 			Owner: actor.Username, WorkflowName: "align-wf",
 		})
 	}

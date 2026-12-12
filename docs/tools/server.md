@@ -1353,8 +1353,9 @@ at most 500. Sub-workflow proxy tasks (`executor_type` `subworkflow`) are left o
 one place (`ListActiveTasks` in `internal/server/group_admin.go`, also behind the web UI page `/tasks`), by the
 services list's rule: a server admin sees all; any other signed-in caller, a service identity included, sees the tasks
 of their own submissions (child submissions of sub-workflows included) and the worker tasks of the worker groups they
-manage (group from the task's `worker_group` hint, `default` when empty); no user or the anonymous user gets `401`.
-The filter is applied in the query, so `total` and `counts` count only what the caller may see.
+manage (group from the task's `worker_group` hint, `default` when empty or unreadable); a task whose submission row
+is gone is listed to admins only; no user or the anonymous user gets `401`. The filter is applied in the query, and
+the totals and the page are read in one transaction, so `total` and `counts` count exactly what the caller may see.
 
 Query: `state=running|queued|all` (default `all`); another value is `400`.
 
@@ -1362,13 +1363,31 @@ Query: `state=running|queued|all` (default `all`); another value is `400`.
 curl "http://localhost:8080/api/v1/tasks/active?state=queued" -H "Authorization: $TOKEN"
 ```
 
-Response (`data`): `tasks` (each a task, with `owner`, `workflow_name` and, for a `RUNNING` worker task,
-`worker_name`: the worker row whose id is the task's `external_id`), `total` (tasks the state filter selects, before
-the cap), `truncated` (`true` when `tasks` holds fewer than `total`) and `counts` (tasks per active state, whatever the
-filter). Task credentials are scrubbed as on `GET /api/v1/admin/tasks/active`; for anyone but a server admin the
-task's `tool`, `job`, `inputs` and `outputs` are left out too.
+Response (`data`):
 
-`GET /api/v1/admin/tasks/active` (admins only) is unchanged: every active task, proxies included, uncapped.
+```json
+{
+  "tasks": [
+    {
+      "task_id": "task_1a2b", "submission_id": "sub_3c4d", "step_id": "fold", "scatter_index": -1,
+      "state": "RUNNING", "executor_type": "worker", "worker_group": "gpu", "priority": 0,
+      "created_at": "2026-12-12T09:00:00Z", "started_at": "2026-12-12T09:02:00Z",
+      "owner": "alice@bvbrc", "workflow_name": "protein-fold", "worker_name": "gpu01",
+      "charged_cores": 8, "charged_ram_mb": 32768, "charged_gpus": 1
+    }
+  ],
+  "total": 1, "truncated": false,
+  "counts": {"PENDING": 0, "SCHEDULED": 0, "QUEUED": 0, "RUNNING": 1}
+}
+```
+
+Every caller, admins included, gets these fields only: no runtime hints, tool, job, inputs, outputs, logs or
+`external_id`. `worker_name` is the name of the worker row whose id is a `RUNNING` worker task's `external_id` (where
+checkout records the worker); empty otherwise. `total` is the number of tasks the state filter selects, before the
+cap; `truncated` is `true` when `tasks` holds fewer; `counts` gives the tasks per active state whatever the filter.
+
+`GET /api/v1/admin/tasks/active` (admins only) is unchanged: every active task as a full task record (credentials
+scrubbed), proxies included, uncapped.
 
 ---
 

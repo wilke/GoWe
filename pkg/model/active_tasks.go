@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 // The active tasks list (GET /api/v1/tasks/active, the /tasks page): the
 // tasks that are waiting or running, of the submissions a viewer may see.
 
@@ -50,14 +52,34 @@ type ActiveTaskListOptions struct {
 	Limit int
 }
 
-// ActiveTaskEntry is one task of an active tasks list: the task with its
-// submitter, workflow name and, for a RUNNING worker task, the name of the
-// worker row it was checked out by (tasks.external_id).
+// ActiveTaskEntry is one task of an active tasks list (GET
+// /api/v1/tasks/active, the /tasks page), for every caller, admins included.
+// It holds hand-picked fields only: no runtime hints, tool, job, inputs,
+// outputs, logs or external id (the full task is the admin route's,
+// GET /api/v1/admin/tasks/active).
 type ActiveTaskEntry struct {
-	*Task
+	TaskID       string       `json:"task_id"`
+	SubmissionID string       `json:"submission_id"`
+	StepID       string       `json:"step_id"`
+	ScatterIndex int          `json:"scatter_index"` // -1: not a scatter task
+	State        TaskState    `json:"state"`
+	ExecutorType ExecutorType `json:"executor_type"`
+	// WorkerGroup is the task's worker_group hint ("default" when empty or
+	// unreadable).
+	WorkerGroup string     `json:"worker_group"`
+	Priority    int        `json:"priority"`
+	CreatedAt   time.Time  `json:"created_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	// Owner is the submission's submitter ("" when the submission row is
+	// gone, which only an admin sees).
 	Owner        string `json:"owner"`
 	WorkflowName string `json:"workflow_name"`
+	// WorkerName is the name of the worker row a RUNNING worker task was
+	// checked out by (tasks.external_id = workers.id); "" otherwise.
 	WorkerName   string `json:"worker_name,omitempty"`
+	ChargedCores *int   `json:"charged_cores,omitempty"`
+	ChargedRamMB *int64 `json:"charged_ram_mb,omitempty"`
+	ChargedGPUs  *int   `json:"charged_gpus,omitempty"`
 }
 
 // ActiveTaskList is an active tasks list: at most the limit's entries,

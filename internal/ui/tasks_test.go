@@ -17,10 +17,10 @@ import (
 )
 
 // storeTasksGroupAdmin is fakeGroupAdmin whose ListActiveTasks applies the
-// owner rule against the real store (admins all, anyone else their own), so
-// the page is rendered from what the SQL filter returns. The full rule
-// (managed groups, service identities, scrubbing) is tested against the real
-// function in internal/server.
+// rule against the real store (admins all, anyone else their own, and "mgr"
+// manages group g-mgr), so the page is rendered from what the SQL filter
+// returns. The full rule is tested against the real function in
+// internal/server.
 type storeTasksGroupAdmin struct {
 	fakeGroupAdmin
 	st store.Store
@@ -30,11 +30,14 @@ func (g storeTasksGroupAdmin) ListActiveTasks(ctx context.Context, actor GroupAc
 	opts := model.ActiveTaskListOptions{State: q.State}
 	if !actor.IsAdmin {
 		opts.Owner = actor.Username
+		if actor.Username == "mgr" {
+			opts.Groups = []string{"g-mgr"}
+		}
 	}
 	return g.st.ListActiveTasks(ctx, opts)
 }
 
-func seedPageTask(t *testing.T, st store.Store, subID, owner, taskID string, state model.TaskState) {
+func seedPageTask(t *testing.T, st store.Store, subID, owner, taskID, group string, state model.TaskState) {
 	t.Helper()
 	ctx := context.Background()
 	if err := st.CreateSubmission(ctx, &model.Submission{
@@ -47,7 +50,7 @@ func seedPageTask(t *testing.T, st store.Store, subID, owner, taskID string, sta
 		ID: taskID, SubmissionID: subID, StepID: "step-" + owner, State: state, ExecutorType: model.ExecutorTypeWorker,
 		Inputs: map[string]any{"secret_input": "input-value-" + owner}, Outputs: map[string]any{},
 		Job: map[string]any{"job_key": "job-value-" + owner}, ScatterIndex: -1,
-		RuntimeHints: &model.RuntimeHints{WorkerGroup: "hint-group-" + owner}, CreatedAt: time.Now().UTC().Add(-5 * time.Minute),
+		RuntimeHints: &model.RuntimeHints{WorkerGroup: group, Secrets: map[string]string{"HF_TOKEN": "hint-secret-" + owner}}, CreatedAt: time.Now().UTC().Add(-5 * time.Minute),
 	}
 	if err := st.CreateTask(ctx, tk); err != nil {
 		t.Fatal(err)
@@ -60,8 +63,8 @@ func seedPageTask(t *testing.T, st store.Store, subID, owner, taskID string, sta
 func TestTasksPage(t *testing.T) {
 	st := setupTestStore(t)
 	defer st.Close()
-	seedPageTask(t, st, "sub_alice", "alice", "task_alice", model.TaskStateQueued)
-	seedPageTask(t, st, "sub_bob", "bob", "task_bob", model.TaskStateRunning)
+	seedPageTask(t, st, "sub_alice", "alice", "task_alice", "g-alice", model.TaskStateQueued)
+	seedPageTask(t, st, "sub_bob", "bob", "task_bob", "g-mgr", model.TaskStateRunning)
 	u := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), Config{GroupAdmin: storeTasksGroupAdmin{st: st}})
 	r := chi.NewRouter()
 	u.RegisterRoutes(r)
@@ -76,19 +79,23 @@ func TestTasksPage(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		return rec
 	}
-	never := []string{"input-value", "job-value", "hint-group", "secret_input", "job_key"}
+	never := []string{"input-value", "job-value", "hint-secret", "secret_input", "job_key"}
 
 	tests := []struct {
 		name, user, role, path string
 		want, notWant          []string
 	}{
 		{"plain user", "alice", string(model.RoleUser), "/tasks",
-			[]string{`href="/tasks"`, "task_alice", "wf-alice", "1 active task", "waiting 5m"},
+			[]string{`href="/tasks"`, "task_alice", `href="/submissions/sub_alice"`, "wf-alice", "1 active task", "waiting 5m"},
 			[]string{"task_bob", "wf-bob", "step-bob", ">User<", ">bob<"}},
 		{"plain user running filter", "alice", string(model.RoleUser), "/tasks?state=running",
 			[]string{"No active tasks"}, []string{"task_alice", "task_bob"}},
+		{"manager sees another user's group task, unlinked", "mgr", string(model.RoleUser), "/tasks",
+			[]string{"task_bob", ">sub_bob<", "1 active task"},
+			[]string{`href="/submissions/sub_bob"`, "task_alice", ">User<", ">bob<"}},
 		{"admin", "boss", string(model.RoleAdmin), "/tasks",
-			[]string{"task_alice", "task_bob", ">User<", "alice", "bob", "2 active tasks", "running"}, nil},
+			[]string{"task_alice", "task_bob", ">User<", "alice", "bob", "2 active tasks", "running",
+				`href="/submissions/sub_alice"`, `href="/submissions/sub_bob"`}, nil},
 		{"admin queued filter", "boss", string(model.RoleAdmin), "/tasks?state=queued",
 			[]string{"task_alice", "QUEUED 1", "RUNNING 1"}, []string{"task_bob"}},
 	}
@@ -124,6 +131,9 @@ func TestTasksPage(t *testing.T) {
 		rec := get(t, "/admin/tasks", cookie)
 		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/tasks" {
 			t.Errorf("status = %d, Location = %q, want 303 to /tasks", rec.Code, rec.Header().Get("Location"))
+		}
+		if rec := get(t, "/admin/tasks?state=queued", cookie); rec.Header().Get("Location") != "/tasks?state=queued" {
+			t.Errorf("Location = %q, want the query kept", rec.Header().Get("Location"))
 		}
 		if strings.Contains(get(t, "/admin/health", cookie).Body.String(), "/admin/tasks") {
 			t.Error("the admin navigation still links to /admin/tasks")
