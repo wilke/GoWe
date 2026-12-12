@@ -677,6 +677,9 @@ var templates = map[string]string{
                         <a href="{{base}}/workers" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
                             Workers
                         </a>
+                        <a href="{{base}}/tasks" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                            Tasks
+                        </a>
                         <a href="{{base}}/services" class="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
                             Services
                         </a>
@@ -2437,7 +2440,6 @@ var templates = map[string]string{
         <a href="{{base}}/admin/tool-blessings" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Blessings</a>
         <a href="{{base}}/admin/outputs" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Outputs</a>
         <a href="{{base}}/admin/labels" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Labels</a>
-        <a href="{{base}}/admin/tasks" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Tasks</a>
     </div>
     <div class="mb-8">
         <h1 class="text-2xl font-semibold text-gray-900">System Statistics</h1>
@@ -2607,7 +2609,6 @@ var templates = map[string]string{
         <a href="{{base}}/admin/tool-blessings" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Blessings</a>
         <a href="{{base}}/admin/outputs" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Outputs</a>
         <a href="{{base}}/admin/labels" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Labels</a>
-        <a href="{{base}}/admin/tasks" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Tasks</a>
     </div>
     <div class="mb-8">
         <h1 class="text-2xl font-semibold text-gray-900">System Health</h1>
@@ -3028,7 +3029,6 @@ var templates = map[string]string{
         <a href="{{base}}/admin/tool-blessings" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Blessings</a>
         <a href="{{base}}/admin/outputs" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Outputs</a>
         <a href="{{base}}/admin/labels" class="pb-2 text-sm font-medium text-indigo-600 border-b-2 border-indigo-500">Labels</a>
-        <a href="{{base}}/admin/tasks" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Tasks</a>
     </div>
     <div class="mb-8">
         <h1 class="text-2xl font-semibold text-gray-900">Label Vocabulary</h1>
@@ -3127,35 +3127,38 @@ var templates = map[string]string{
 </div>
 {{end}}`,
 
-	"admin/tasks": `{{define "content"}}
+	"tasks": `{{define "content"}}
 <div class="px-4 py-6 sm:px-0">
-    <div class="mb-4 flex space-x-4 border-b border-gray-200">
-        <a href="{{base}}/admin/stats" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Stats</a>
-        <a href="{{base}}/admin/health" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Health</a>
-        <a href="{{base}}/admin/fleet" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Fleet</a>
-        <a href="{{base}}/admin/worker-keys" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Keys</a>
-        <a href="{{base}}/admin/worker-groups" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Worker groups</a>
-        <a href="{{base}}/admin/tool-blessings" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Blessings</a>
-        <a href="{{base}}/admin/outputs" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Outputs</a>
-        <a href="{{base}}/admin/labels" class="pb-2 text-sm font-medium text-gray-500 hover:text-gray-700">Labels</a>
-        <a href="{{base}}/admin/tasks" class="pb-2 text-sm font-medium text-indigo-600 border-b-2 border-indigo-500">Tasks</a>
+    <div class="mb-4 flex items-center justify-between">
+        <div>
+            <h1 class="text-2xl font-semibold text-gray-900">Tasks</h1>
+            <p class="mt-1 text-sm text-gray-500">{{.AllActive}} active task{{if ne .AllActive 1}}s{{end}}{{range .Counts}} &middot; {{.State}} {{.Count}}{{end}}</p>
+        </div>
+        <div class="flex space-x-1">
+            <a href="{{base}}/tasks"
+               class="px-3 py-1 text-sm rounded-full {{if eq .State "all"}}bg-indigo-100 text-indigo-800{{else}}bg-gray-100 text-gray-800 hover:bg-gray-200{{end}}">All</a>
+            <a href="{{base}}/tasks?state=running"
+               class="px-3 py-1 text-sm rounded-full {{if eq .State "running"}}bg-indigo-100 text-indigo-800{{else}}bg-gray-100 text-gray-800 hover:bg-gray-200{{end}}">Running</a>
+            <a href="{{base}}/tasks?state=queued"
+               class="px-3 py-1 text-sm rounded-full {{if eq .State "queued"}}bg-indigo-100 text-indigo-800{{else}}bg-gray-100 text-gray-800 hover:bg-gray-200{{end}}">Queued</a>
+        </div>
     </div>
-    <div class="mb-4">
-        <h1 class="text-2xl font-semibold text-gray-900">Active Tasks</h1>
-        <p class="mt-1 text-sm text-gray-500">{{.Total}} tasks currently queued or running across all submissions</p>
-    </div>
+    {{if .Truncated}}
+    <p class="mb-4 text-sm text-yellow-800 bg-yellow-50 rounded px-3 py-2">Showing the first {{len .Tasks}} of {{.Total}} tasks.</p>
+    {{end}}
 
     {{if .Tasks}}
-    <div class="bg-white shadow overflow-hidden sm:rounded-md">
+    <div class="bg-white shadow overflow-hidden sm:rounded-md table-responsive">
         <table class="min-w-full divide-y divide-gray-200">
             <thead class="bg-gray-50">
                 <tr>
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Task</th>
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Step</th>
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Submission</th>
-                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">User</th>
+                    {{if .ShowUser}}<th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">User</th>{{end}}
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Executor</th>
-                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Created</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Worker</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Waited / Running</th>
                     <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Status</th>
                 </tr>
             </thead>
@@ -3165,17 +3168,12 @@ var templates = map[string]string{
                     <td class="px-4 py-3 text-xs font-mono text-gray-500 truncate" style="max-width: 180px;" title="{{.ID}}">{{.ID}}</td>
                     <td class="px-4 py-3 text-sm text-gray-900">{{.StepID}}</td>
                     <td class="px-4 py-3">
-                        {{with index $.Submissions .SubmissionID}}
-                        <a href="{{base}}/submissions/{{.ID}}" class="text-sm text-indigo-600 hover:text-indigo-800 truncate" style="max-width: 200px;" title="{{.WorkflowName}}">{{.WorkflowName}}</a>
-                        {{else}}
-                        <span class="text-xs font-mono text-gray-400">{{.SubmissionID}}</span>
-                        {{end}}
+                        <a href="{{base}}/submissions/{{.SubmissionID}}" class="text-sm text-indigo-600 hover:text-indigo-800 truncate" style="max-width: 200px;" title="{{.SubmissionID}}">{{if .WorkflowName}}{{.WorkflowName}}{{else}}{{.SubmissionID}}{{end}}</a>
                     </td>
-                    <td class="px-4 py-3 text-sm text-gray-500">
-                        {{with index $.Submissions .SubmissionID}}{{.SubmittedBy}}{{end}}
-                    </td>
+                    {{if $.ShowUser}}<td class="px-4 py-3 text-sm text-gray-500">{{.Owner}}</td>{{end}}
                     <td class="px-4 py-3 text-xs text-gray-500">{{.ExecutorType}}</td>
-                    <td class="px-4 py-3 text-xs text-gray-500">{{formatTime .CreatedAt}}</td>
+                    <td class="px-4 py-3 text-xs text-gray-500">{{.WorkerName}}</td>
+                    <td class="px-4 py-3 text-xs text-gray-500" title="created {{formatTime .CreatedAt}}">{{if eq .State.String "RUNNING"}}running {{else}}waiting {{end}}{{.Age}}</td>
                     <td class="px-4 py-3 text-right">
                         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium
                             {{if eq (stateColor .State.String) "blue"}}bg-blue-100 text-blue-800{{end}}

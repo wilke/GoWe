@@ -118,3 +118,32 @@ func (fakeGroupAdmin) MayChangeWorkflow(context.Context, GroupActor, *model.Work
 func (fakeGroupAdmin) RemoveGroupWorker(_ context.Context, _ GroupActor, _ string, id string) error {
 	return &GroupError{Kind: GroupErrConflict, Message: "worker " + id + " is online: stop it first"}
 }
+
+// ListActiveTasks answers one RUNNING task of the actor's own (on worker
+// "on-node") and one QUEUED task to every signed-in actor; a real filter is
+// in storeTasksGroupAdmin (tasks_test.go).
+func (fakeGroupAdmin) ListActiveTasks(_ context.Context, actor GroupActor, q ActiveTaskQuery) (*model.ActiveTaskList, error) {
+	if actor.Username == "" {
+		return nil, &GroupError{Kind: GroupErrUnauthorized, Message: "authentication required"}
+	}
+	started := time.Now().UTC().Add(-90 * time.Second)
+	out := &model.ActiveTaskList{
+		Counts: map[model.TaskState]int{model.TaskStateRunning: 1, model.TaskStateQueued: 1},
+	}
+	if q.State != model.ActiveTaskFilterQueued {
+		out.Tasks = append(out.Tasks, model.ActiveTaskEntry{
+			Task: &model.Task{ID: "task_run", SubmissionID: "sub_run", StepID: "fold", State: model.TaskStateRunning,
+				ExecutorType: model.ExecutorTypeWorker, ExternalID: "wrk_on", CreatedAt: fakeGroupTime, StartedAt: &started},
+			Owner: actor.Username, WorkflowName: "fold-wf", WorkerName: "on-node",
+		})
+	}
+	if q.State != model.ActiveTaskFilterRunning {
+		out.Tasks = append(out.Tasks, model.ActiveTaskEntry{
+			Task: &model.Task{ID: "task_wait", SubmissionID: "sub_wait", StepID: "align", State: model.TaskStateQueued,
+				ExecutorType: model.ExecutorTypeWorker, CreatedAt: fakeGroupTime},
+			Owner: actor.Username, WorkflowName: "align-wf",
+		})
+	}
+	out.Total = len(out.Tasks)
+	return out, nil
+}

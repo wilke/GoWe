@@ -179,9 +179,10 @@ End-to-end CGA → CodonTree + cgMLST + WG-SNP pipeline. Verified working on H37
 - `ORDER BY priority DESC, created_at` in checkout
 
 #### Admin UI
-- Active tasks page (`/admin/tasks`) — all PENDING/SCHEDULED/QUEUED/RUNNING tasks
-- `GET /api/v1/admin/tasks/active` API endpoint
-- Tasks tab in admin navigation
+- Tasks page (`/tasks`, main navigation, every signed-in user) — PENDING/SCHEDULED/QUEUED/RUNNING tasks the viewer may
+  see (admins all; others their own submissions' and their managed groups' worker tasks), with worker, waited/running
+  time and a state filter; `/admin/tasks` redirects to it
+- `GET /api/v1/tasks/active` (same visibility) and `GET /api/v1/admin/tasks/active` (admins, all tasks)
 
 #### Workflow Labels
 - `PATCH /api/v1/workflows/{id}/labels` — merge labels endpoint

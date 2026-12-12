@@ -527,6 +527,9 @@ func (s *Server) routes() {
 			// Services (gowe:Service tasks) the caller may see: own
 			// submissions, managed groups, all for admins (ListServices).
 			r.Get("/services", s.handleListServices)
+			// Active tasks the caller may see, by the same rule
+			// (ListActiveTasks).
+			r.Get("/tasks/active", s.handleListVisibleActiveTasks)
 
 			// Apps (BV-BRC proxy)
 			r.Route("/apps", func(r chi.Router) {

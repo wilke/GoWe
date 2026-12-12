@@ -148,6 +148,11 @@ type Store interface {
 	UpdateTaskPriority(ctx context.Context, id string, priority int) error
 	GetTasksByState(ctx context.Context, state model.TaskState) ([]*model.Task, error)
 	GetActiveTasks(ctx context.Context) ([]*model.Task, error)
+	// ListActiveTasks lists the active tasks (sub-workflow proxies left
+	// out) filtered by opts (see model.ActiveTaskListOptions), highest
+	// priority then oldest first, with the totals per state. Who may see
+	// which is the caller's check.
+	ListActiveTasks(ctx context.Context, opts model.ActiveTaskListOptions) (*model.ActiveTaskList, error)
 	GetTaskSummaries(ctx context.Context, submissionIDs []string) (map[string]model.TaskSummary, error)
 	// CancelNonTerminalTasks SKIPs a submission's non-terminal tasks EXCEPT
 	// sub-workflow proxies: those are cancelled by the scheduler's per-tick

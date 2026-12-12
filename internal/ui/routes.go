@@ -37,6 +37,12 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 		// LiveRoleMiddleware gives it the user's current role).
 		r.With(ui.LiveRoleMiddleware).Get("/services", ui.HandleServices)
 
+		// Active tasks the user may see (GroupAdmin.ListActiveTasks decides
+		// which, by the services list's rule).
+		r.With(ui.LiveRoleMiddleware).Get("/tasks", ui.HandleTasks)
+		// The former admin-only page: a redirect for every signed-in user.
+		r.Get("/admin/tasks", ui.HandleAdminActiveTasks)
+
 		// Workflows
 		r.Route("/workflows", func(r chi.Router) {
 			r.Get("/", ui.HandleWorkflowList)
@@ -100,7 +106,6 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 			r.Get("/", ui.HandleAdminStats)
 			r.Get("/stats", ui.HandleAdminStats)
 			r.Get("/health", ui.HandleAdminHealth)
-			r.Get("/tasks", ui.HandleAdminActiveTasks)
 			r.Get("/labels", ui.HandleAdminLabels)
 			r.Post("/labels", ui.HandleAdminLabelCreate)
 			r.Delete("/labels/{id}", ui.HandleAdminLabelDelete)
