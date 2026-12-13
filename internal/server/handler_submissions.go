@@ -348,6 +348,19 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Server host executor fast-fail: only admins (and the anonymous user,
+	// as --anonymous-executors allows) may run steps on the server host.
+	// Dispatch re-checks authoritatively, including nested sub-workflows.
+	if err := s.CheckHostExecutors(userCtx.User.Username, wf); err != nil {
+		s.logger.Warn("submission refused: server host executor not allowed",
+			"user", userCtx.User.Username, "workflow_id", wf.ID)
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code:    model.ErrForbidden,
+			Message: err.Error(),
+		})
+		return
+	}
+
 	// Provider-token policy fast-fail (SPECIFICATION.md §13.5): every step
 	// whose tool requests the user's token must be admin-blessed, byte for
 	// byte as it will run. Dispatch re-checks authoritatively.

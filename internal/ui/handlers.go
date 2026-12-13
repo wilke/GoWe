@@ -98,6 +98,20 @@ type UI struct {
 	// credentials re-attaches a task's credentials before resume/recompute
 	// re-queue it (nil: re-queued without, as before).
 	credentials RequeueCredentials
+	// hostExecutors decides who may use a server host executor (nil:
+	// everyone, as before).
+	hostExecutors HostExecutors
+}
+
+// HostExecutors is the server host executor policy (only admins, and the
+// anonymous user as --anonymous-executors allows, may run steps on the
+// server host). Implemented by *server.Server.
+type HostExecutors interface {
+	// CheckHostExecutors refuses a workflow with a step that would use a
+	// server host executor username may not use.
+	CheckHostExecutors(username string, wf *model.Workflow) error
+	// HostExecutorAllowed reports whether username may use executor t.
+	HostExecutorAllowed(username string, t model.ExecutorType) bool
 }
 
 // RequeueCredentials re-runs the scheduler's credential policy on a FAILED
@@ -167,6 +181,10 @@ type Config struct {
 	// recompute re-queue it (the server passes its scheduler). nil: tasks are
 	// re-queued without credentials.
 	Credentials RequeueCredentials
+	// HostExecutors refuses submissions and re-queues that would run a step
+	// on a server host executor the user may not use (the server passes
+	// itself). nil allows every executor.
+	HostExecutors HostExecutors
 }
 
 // DefaultUploadMaxSize is the workspace upload cap when none is configured.
@@ -208,6 +226,7 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 		groups:              cfg.GroupAdmin,
 		workerTimeout:       workerTimeout,
 		credentials:         cfg.Credentials,
+		hostExecutors:       cfg.HostExecutors,
 	}
 }
 
@@ -963,6 +982,16 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Server host executor fast-fail (same check as the REST API): the
+	// scheduler would otherwise fail the step at dispatch.
+	if ui.hostExecutors != nil {
+		if err := ui.hostExecutors.CheckHostExecutors(username, wf); err != nil {
+			ui.logger.Warn("submission refused: server host executor not allowed", "user", username, "workflow_id", wf.ID)
+			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrForbidden)+": "+err.Error())), http.StatusSeeOther)
+			return
+		}
+	}
+
 	// Provider-token policy fast-fail (same check as the REST API): a step
 	// whose tool requests the user's token must be admin-blessed. Without
 	// this the user would only see a pre-dispatch task failure.
@@ -1388,13 +1417,17 @@ func (e *requeueRefusal) Error() string { return e.reason }
 // the group stored on the task (nil hints or "" = the default group) and the
 // submission's submitter. A BV-BRC task of a service identity is refused
 // too, as the scheduler's retry refuses it, and so is a service task
-// (gowe:Service), which is never re-run.
+// (gowe:Service), which is never re-run, and a server host executor task of
+// a submitter who may not use that executor (model.HostExecutorDenied).
 func (ui *UI) requeueGroupDenied(sub *model.Submission, task *model.Task) string {
 	if task.IsService || (task.RuntimeHints != nil && task.RuntimeHints.Service != nil) {
 		return model.ServiceNotRerun
 	}
 	if task.ExecutorType == model.ExecutorTypeBVBRC && model.IsServiceUsername(sub.SubmittedBy) {
 		return model.ServiceBVBRCDenied
+	}
+	if ui.hostExecutors != nil && !ui.hostExecutors.HostExecutorAllowed(sub.SubmittedBy, task.ExecutorType) {
+		return model.HostExecutorDenied
 	}
 	if task.ExecutorType != model.ExecutorTypeWorker {
 		return ""

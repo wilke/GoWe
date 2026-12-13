@@ -26,7 +26,7 @@ gowe-server [flags]
 |------|---------|-------------|
 | `--addr` | `:8080` | Listen address (host:port) |
 | `--db` | `~/.gowe/gowe.db` | SQLite database path (`:memory:` for testing), or a `postgres://` / `postgresql://` URL without a password to use PostgreSQL (see [Database](#database)) |
-| `--default-executor` | `""` | Default executor type: `local`, `container`, `worker`, `bvbrc` (empty = hint-based) |
+| `--default-executor` | `""` | Default executor type: `local`, `container`, `worker`, `bvbrc` (empty = hint-based). Server host executors (every type except `worker`, `bvbrc`; also the `local` fall-through) are for server admins only, and for the anonymous user as `--anonymous-executors` allows: anyone else gets `403` at submission and the step fails at dispatch. A personal server with a signed-in user needs that user in `--admins` to run steps on the host |
 | `--image-dir` | `""` | Base directory for resolving relative `.sif` image paths in `DockerRequirement` |
 | `--config` | `""` | Path to the server config file (JSON): `admins` and the PostgreSQL `database` block (see [Database](#database)); any other top-level key is a start-up error. The worker group access policy is stored in the database, not here (see [Worker Group Access](#worker-group-access)) |
 | `--scheduler-poll` | `2s` | Scheduler poll interval |

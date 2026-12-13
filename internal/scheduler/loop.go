@@ -209,12 +209,36 @@ type Loop struct {
 	// Checked in dispatchStep before any worker task is created, and in
 	// resubmitRetrying before a FAILED worker task is re-queued.
 	groupPolicy *groupacl.Policy
+
+	// hostExecutorAllowed decides whether a submitter may use a server host
+	// executor (model.IsServerHostExecutor). nil allows everything. Checked
+	// in dispatchStep before any task is created, in resubmitRetrying and
+	// in AttachRequeueCredentials. Set by server.New before Start.
+	hostExecutorAllowed func(username string, t model.ExecutorType) bool
 }
 
 // SetGroupPolicy wires the worker-group access policy (#261) into the
 // scheduler. Not setting it (nil) allows every submitter every group.
 func (l *Loop) SetGroupPolicy(p *groupacl.Policy) {
 	l.groupPolicy = p
+}
+
+// SetHostExecutorPolicy wires the decision which submitters may use a server
+// host executor (model.IsServerHostExecutor). allowed is asked only for host
+// executor types. Not setting it (nil) allows every submitter every
+// executor. Must be called before Start.
+func (l *Loop) SetHostExecutorPolicy(allowed func(username string, t model.ExecutorType) bool) {
+	l.hostExecutorAllowed = allowed
+}
+
+// HostExecutorAllowed reports whether username may use executor type t:
+// always for a type that does not run on the server host, else as the
+// policy of SetHostExecutorPolicy decides (no policy: allowed).
+func (l *Loop) HostExecutorAllowed(username string, t model.ExecutorType) bool {
+	if !model.IsServerHostExecutor(t) || l.hostExecutorAllowed == nil {
+		return true
+	}
+	return l.hostExecutorAllowed(username, t)
 }
 
 // SetMetrics wires the Prometheus metrics registry into the scheduler. Not
@@ -955,6 +979,19 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		execType = model.ExecutorTypeWorker
 	}
 
+	// A server host executor (local, container, apptainer, unknown types)
+	// runs the step as a process of the server account: only admins, and
+	// the anonymous user for the types --anonymous-executors lists, may use
+	// one. Authoritative, before any task row exists (scatter steps
+	// included: they share execType); the step fails like a worker-group
+	// denial. Sub-workflow proxies (their child submission's own steps pass
+	// through here) and ExpressionTools (evaluated inline by the scheduler)
+	// are not refused.
+	if model.IsServerHostExecutor(execType) && !isSubWorkflow(tmpTask.Tool) && !isExpressionTool(tmpTask.Tool) &&
+		!l.HostExecutorAllowed(sub.SubmittedBy, execType) {
+		return l.failStepHostExecutor(ctx, si, sub, execType)
+	}
+
 	// A service identity has no BV-BRC token and may never use the BV-BRC
 	// executor (never the server's own account). Authoritative, before any
 	// task row exists: the step fails like a worker-group denial, so no task
@@ -1184,6 +1221,22 @@ func (l *Loop) failStepServiceBVBRC(ctx context.Context, si *model.StepInstance,
 	si.CompletedAt = &now
 	l.logger.Warn("step failed: service identities cannot use the BV-BRC executor",
 		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID, "user", sub.SubmittedBy)
+	return l.updateStepInstance(ctx, si)
+}
+
+// failStepHostExecutor fails si because its submitter may not use the
+// server host executor execType (HostExecutorAllowed). Same mechanism as
+// failStepGroupDenied: FAILED with model.HostExecutorDenied, no task
+// created; finalize then FAILs the submission with the step's reason.
+func (l *Loop) failStepHostExecutor(ctx context.Context, si *model.StepInstance, sub *model.Submission, execType model.ExecutorType) error {
+	delete(l.deferredSteps, si.ID)
+	now := time.Now().UTC()
+	si.State = model.StepStateFailed
+	si.Error = model.HostExecutorDenied
+	si.CompletedAt = &now
+	l.logger.Warn("step failed: server host executor not allowed for submitter",
+		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID,
+		"user", sub.SubmittedBy, "executor", execType)
 	return l.updateStepInstance(ctx, si)
 }
 
@@ -2693,6 +2746,17 @@ func (l *Loop) resubmitRetrying(ctx context.Context, affected map[string]bool) e
 			continue
 		}
 
+		// A server host executor task is resubmitted only while its
+		// submitter may still use that executor. Permanent, like the group
+		// denial above.
+		if l.retryHostExecutorDenied(ctx, task) {
+			l.logger.Warn("retry refused: server host executor not allowed for submitter",
+				"task_id", task.ID, "submission_id", task.SubmissionID, "executor", task.ExecutorType)
+			l.failRetryingTaskNow(ctx, task, model.HostExecutorDenied)
+			affected[task.SubmissionID] = true
+			continue
+		}
+
 		// A BV-BRC task of a service identity is never resubmitted (a task
 		// created before this check existed, or by any other path). Permanent,
 		// like the group denial above.
@@ -2795,6 +2859,21 @@ func (l *Loop) retryGroupDenied(ctx context.Context, task *model.Task) (string, 
 		return "", false
 	}
 	return groupacl.DeniedReason(sub.SubmittedBy, group), true
+}
+
+// retryHostExecutorDenied reports whether task runs on a server host
+// executor its submitter may not use (HostExecutorAllowed). With a policy
+// set, a submission that cannot be loaded counts as denied (fail closed:
+// reattachCredentialsForRetry does not load it for such tasks).
+func (l *Loop) retryHostExecutorDenied(ctx context.Context, task *model.Task) bool {
+	if l.hostExecutorAllowed == nil || !model.IsServerHostExecutor(task.ExecutorType) {
+		return false
+	}
+	sub, err := l.cache.getSubmission(ctx, l.store, task.SubmissionID)
+	if err != nil || sub == nil {
+		return true
+	}
+	return !l.HostExecutorAllowed(sub.SubmittedBy, task.ExecutorType)
 }
 
 // retryServiceBVBRCDenied reports whether task is a BV-BRC task of a

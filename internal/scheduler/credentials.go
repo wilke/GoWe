@@ -114,6 +114,11 @@ func (l *Loop) attachCredentials(ctx context.Context, task *model.Task, step *mo
 // classification (OutputExpiration) is kept as dispatched. Safe to call from
 // an HTTP handler goroutine.
 func (l *Loop) AttachRequeueCredentials(ctx context.Context, task *model.Task, sub *model.Submission) error {
+	// A server host executor task goes back in the queue only while its
+	// submitter may still use that executor (as the scheduler's retry).
+	if !l.HostExecutorAllowed(sub.SubmittedBy, task.ExecutorType) {
+		return errors.New(model.HostExecutorDenied)
+	}
 	// The tasks the retry re-attaches (reattachCredentialsForRetry).
 	expects := task.ExecutorType == model.ExecutorTypeBVBRC || task.ExecutorType == model.ExecutorTypeWorker
 	if h := task.RuntimeHints; h != nil &&

@@ -21,6 +21,22 @@ import (
 // helper in this package).
 const secretsTestToken = "un=secrets-tester|tokenid=t-secrets|expiry=4102444800|sig=s"
 
+// secretsTestServer is testServer with "secrets-tester" as a server admin:
+// the test workflow's steps resolve to the local executor, which only admins
+// (and the anonymous user) may use.
+func secretsTestServer(opts ...Option) *Server {
+	srv, _ := secretsTestServerWithStore(opts...)
+	return srv
+}
+
+// secretsTestServerWithStore is testServerWithStore with "secrets-tester" as
+// a server admin (see secretsTestServer).
+func secretsTestServerWithStore(opts ...Option) (*Server, store.Store) {
+	adminCfg := NewAdminConfig(nil, "GOWE_TEST_ADMINS_UNSET_VAR", "")
+	adminCfg.WithCLIAdmins([]string{"secrets-tester"})
+	return testServerWithStore(append([]Option{WithAdminConfig(adminCfg)}, opts...)...)
+}
+
 func doPostAs(t *testing.T, srv *Server, path, body, token string) (*httptest.ResponseRecorder, envelope) {
 	t.Helper()
 	req := httptest.NewRequest("POST", path, strings.NewReader(body))
@@ -91,7 +107,7 @@ func forceSubmissionTerminal(t *testing.T, st store.Store, id string, state mode
 }
 
 func TestCreateSubmission_SecretsNeverEchoed(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -168,7 +184,7 @@ func TestCreateSubmission_SecretsNeverEchoed(t *testing.T) {
 }
 
 func TestCreateSubmission_NoSecrets_StateNone(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	_, subID := createTestSubmission(t, srv)
 
 	env := doGet(t, srv, "/api/v1/submissions/"+subID)
@@ -180,7 +196,7 @@ func TestCreateSubmission_NoSecrets_StateNone(t *testing.T) {
 }
 
 func TestCreateSubmission_InvalidSecretName(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -201,7 +217,7 @@ func TestCreateSubmission_InvalidSecretName(t *testing.T) {
 }
 
 func TestCreateSubmission_InvalidSecretsRetention(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -220,7 +236,7 @@ func TestCreateSubmission_InvalidSecretsRetention(t *testing.T) {
 
 func TestCreateSubmission_SecretsRetentionDefaultsToServerPolicy(t *testing.T) {
 	policy, _ := model.ParseSecretsRetention("ttl:1h")
-	srv := testServer(WithSecretsRetention(policy))
+	srv := secretsTestServer(WithSecretsRetention(policy))
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -280,7 +296,7 @@ func registerSecretInputWorkflow(t *testing.T, srv *Server) string {
 }
 
 func TestCreateSubmission_CwltoolSecretsStripped(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerSecretInputWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -404,7 +420,7 @@ outputs:
 // round trip), asserting the stripping happens exactly as in the
 // in-memory-workflow variant above.
 func TestCreateSubmission_CwltoolSecretsStripped_ViaCWLRegistration(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 
 	wfBody, _ := json.Marshal(map[string]any{"cwl": cwltoolSecretsCWL})
 	wfW, wfEnv := doPostAs(t, srv, "/api/v1/workflows/", string(wfBody), secretsTestToken)
@@ -460,7 +476,7 @@ func TestCreateSubmission_CwltoolSecretsStripped_ViaCWLRegistration(t *testing.T
 }
 
 func TestCreateSubmission_CwltoolSecretsNonStringRejected(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerSecretInputWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -511,7 +527,7 @@ func registerCollidingSecretInputsWorkflow(t *testing.T, srv *Server) string {
 // must be rejected with 400 instead of silently overwriting one another in
 // the submission's secrets map.
 func TestCreateSubmission_CwltoolSecretsCollidingInputsRejected(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerCollidingSecretInputsWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -543,7 +559,7 @@ func TestCreateSubmission_CwltoolSecretsCollidingInputsRejected(t *testing.T) {
 // in "secrets" must be rejected with 400 instead of one silently clobbering
 // the other.
 func TestCreateSubmission_CwltoolSecretsCollidesWithSuppliedSecret(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerSecretInputWorkflow(t, srv) // declares "password" -> derives INPUT_PASSWORD
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -570,7 +586,7 @@ func TestCreateSubmission_CwltoolSecretsCollidesWithSuppliedSecret(t *testing.T)
 }
 
 func TestCreateSubmission_CwltoolSecretsOptionalInputAbsent(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerSecretInputWorkflow(t, srv)
 
 	// "password" declared secret but not supplied: must not error.
@@ -588,7 +604,7 @@ func TestCreateSubmission_CwltoolSecretsOptionalInputAbsent(t *testing.T) {
 // behavior (no Authorization header) resolving to the anonymous user under
 // testServer()'s default AnonymousConfig — see server_test.go.
 func TestCreateSubmission_AnonymousSecretsRefused(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -609,7 +625,7 @@ func TestCreateSubmission_AnonymousSecretsRefused(t *testing.T) {
 // cwltool:Secrets-declared-input path (as opposed to explicit "secrets"),
 // which must be refused for the same reason.
 func TestCreateSubmission_AnonymousCwltoolSecretsRefused(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := registerSecretInputWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -626,7 +642,7 @@ func TestCreateSubmission_AnonymousCwltoolSecretsRefused(t *testing.T) {
 }
 
 func TestRetrySubmission_PurgedSecretsRefused(t *testing.T) {
-	srv, st := testServerWithStore()
+	srv, st := secretsTestServerWithStore()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -664,7 +680,7 @@ func TestRetrySubmission_PurgedSecretsRefused(t *testing.T) {
 }
 
 func TestDeleteSubmissionSecrets_PurgesAndReturns404WhenNone(t *testing.T) {
-	srv, st := testServerWithStore()
+	srv, st := secretsTestServerWithStore()
 
 	// No secrets at all: 404.
 	wfID, subID := createTestSubmission(t, srv)
@@ -715,7 +731,7 @@ func TestDeleteSubmissionSecrets_PurgesAndReturns404WhenNone(t *testing.T) {
 }
 
 func TestDeleteSubmissionSecrets_CascadesToChildSubmissions(t *testing.T) {
-	srv, st := testServerWithStore()
+	srv, st := secretsTestServerWithStore()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -784,7 +800,7 @@ func TestDeleteSubmissionSecrets_CascadesToChildSubmissions(t *testing.T) {
 // guard: purging a submission that is still non-terminal is refused with
 // 409 rather than deleting secrets a running task may still depend on.
 func TestDeleteSubmissionSecrets_NonTerminalRefused(t *testing.T) {
-	srv := testServer()
+	srv := secretsTestServer()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{
@@ -821,7 +837,7 @@ func TestDeleteSubmissionSecrets_NonTerminalRefused(t *testing.T) {
 // submissions row), for both the submission itself and every cascaded
 // child.
 func TestDeleteSubmissionSecrets_ScrubsTaskRows(t *testing.T) {
-	srv, st := testServerWithStore()
+	srv, st := secretsTestServerWithStore()
 	wfID := createTestWorkflow(t, srv)
 
 	bodyJSON, _ := json.Marshal(map[string]any{

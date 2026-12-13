@@ -396,6 +396,13 @@ The scheduler MUST select a Task's backend in this order:
    online, else `local`.
 6. Default ⇒ `local`.
 
+A server host executor (`model.IsServerHostExecutor`: every type except `worker`, `bvbrc`
+and `subworkflow`, unknown names included) MUST be used only by a server admin, or by the
+anonymous user for the types `--anonymous-executors` lists: anyone else is refused at
+submission (`403`), the scheduler fails the step at dispatch before any task exists
+(ExpressionTools and sub-workflow proxies excepted), and a failed task is not re-queued. A
+personal server with a signed-in user needs that user among the admins.
+
 ### 8.3 Container image resolution
 
 Both `docker` and `apptainer` backends consume a single image string (from
