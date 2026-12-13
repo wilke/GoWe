@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -45,6 +46,9 @@ func TestHostExecutorPolicy(t *testing.T) {
 		{"anonymous, unlisted type", admins, anonLocal, "anonymous", model.ExecutorTypeApptainer, false},
 		{"anonymous, access disabled", admins, anonOff, "anonymous", model.ExecutorTypeLocal, false},
 		{"anonymous, no anonymous config", admins, nil, "anonymous", model.ExecutorTypeLocal, false},
+		{"anonymous, empty list (allows everything elsewhere): refused", admins, &AnonymousConfig{Enabled: true}, "anonymous", model.ExecutorTypeLocal, false},
+		{"anonymous, list without the type: refused", admins, &AnonymousConfig{Enabled: true, AllowedExecutors: []model.ExecutorType{model.ExecutorTypeWorker}}, "anonymous", model.ExecutorTypeLocal, false},
+		{"anonymous, empty list, worker: allowed (not a host executor)", admins, &AnonymousConfig{Enabled: true}, "anonymous", model.ExecutorTypeWorker, true},
 		{"no admin config: nobody is admin", nil, anonLocal, "admin", model.ExecutorTypeLocal, false},
 	}
 	for _, tt := range tests {
@@ -78,6 +82,61 @@ func TestNew_WiresHostExecutorPolicyIntoScheduler(t *testing.T) {
 	}
 	if !loop.HostExecutorAllowed("tester", model.ExecutorTypeWorker) {
 		t.Error("after New, a plain user may not use the worker executor")
+	}
+}
+
+// noHostPolicyScheduler is a scheduler without SetHostExecutorPolicy.
+type noHostPolicyScheduler struct{}
+
+func (noHostPolicyScheduler) Start(context.Context) error { return nil }
+func (noHostPolicyScheduler) Stop() error                 { return nil }
+func (noHostPolicyScheduler) Tick(context.Context) error  { return nil }
+func (noHostPolicyScheduler) State() string               { return scheduler.StateNotStarted }
+
+// New refuses to build a server whose scheduler cannot enforce the rule at
+// dispatch; no scheduler at all (handler tests) is fine.
+func TestNew_RefusesSchedulerWithoutHostExecutorPolicy(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	_, st := testServerWithStore()
+	t.Run("scheduler without the setter: start-up fails", func(t *testing.T) {
+		defer func() {
+			r := recover()
+			err, ok := r.(error)
+			if !ok || err != errScheduleWithoutHostExecutorPolicy {
+				t.Fatalf("recovered %v, want %v", r, errScheduleWithoutHostExecutorPolicy)
+			}
+		}()
+		New(config.DefaultServerConfig(), st, noHostPolicyScheduler{}, logger)
+		t.Fatal("New returned")
+	})
+	t.Run("no scheduler: allowed", func(t *testing.T) {
+		if New(config.DefaultServerConfig(), st, nil, logger) == nil {
+			t.Fatal("New returned nil")
+		}
+	})
+}
+
+// An admin by stored role (users.role = admin), listed nowhere else, may use
+// a server host executor; a stored plain user may not.
+func TestHostExecutorPolicy_AdminByDatabaseRole(t *testing.T) {
+	ctx := context.Background()
+	st := testAuthStore(t)
+	for name, role := range map[string]model.UserRole{"dbadmin": model.RoleAdmin, "dbuser": model.RoleUser} {
+		u, err := st.GetOrCreateUser(ctx, name, model.ProviderBVBRC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Role = role
+		if err := st.UpdateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allowed := hostExecutorPolicy(NewAdminConfig(st, "GOWE_TEST_ADMINS_UNSET_VAR", ""), nil)
+	if !allowed("dbadmin", model.ExecutorTypeLocal) {
+		t.Error("admin by database role refused the local executor")
+	}
+	if allowed("dbuser", model.ExecutorTypeLocal) {
+		t.Error("plain stored user allowed the local executor")
 	}
 }
 

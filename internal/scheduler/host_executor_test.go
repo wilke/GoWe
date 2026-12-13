@@ -298,6 +298,76 @@ func TestDispatchStep_HostExecutorPolicy_InlineAndSubworkflowNotRefused(t *testi
 	})
 }
 
+// hostSubwfLocalCWL is hostSubwfCWL with no executor hint on the inner step:
+// with no default executor it resolves to local in the child submission.
+var hostSubwfLocalCWL = strings.Replace(hostSubwfCWL, `        hints:
+          "gowe:Execution":
+            executor: worker
+`, "", 1)
+
+// A child submission's step is checked like any other: a non-admin's inner
+// step on a server host executor fails, no host task exists, and the parent
+// ends FAILED.
+func TestDispatchStep_HostExecutorPolicy_ChildSubmission(t *testing.T) {
+	if hostSubwfLocalCWL == hostSubwfCWL {
+		t.Fatal("setup: the inner step's hint was not removed")
+	}
+	ctx := context.Background()
+	sched, st := testSetup(t)
+	sched.SetHostExecutorPolicy(testHostPolicy)
+	subID := registerGraphWorkflowAs(t, st, hostSubwfLocalCWL, nil, "mallory")
+
+	parent := runToTerminal(t, sched, st, subID, 10)
+	if parent.State != model.SubmissionStateFailed {
+		t.Fatalf("parent state = %s, want FAILED", parent.State)
+	}
+	proxies := hintsByStep(t, sched, subID)["s"]
+	if len(proxies) != 1 || proxies[0].ExecutorType != model.ExecutorTypeSubworkflow {
+		t.Fatalf("proxy tasks = %+v, want one subworkflow proxy", proxies)
+	}
+	children, err := st.GetChildSubmissions(ctx, proxies[0].ID)
+	if err != nil || len(children) != 1 {
+		t.Fatalf("child submissions = %v, %v; want one", children, err)
+	}
+	inner := getStepInstancesByStep(t, st, children[0].ID)["inner"]
+	if inner == nil || inner.State != model.StepStateFailed || inner.Error != model.HostExecutorDenied {
+		t.Errorf("child step = %+v, want FAILED %q", inner, model.HostExecutorDenied)
+	}
+	if tasks := hintsByStep(t, sched, children[0].ID)["inner"]; len(tasks) != 0 {
+		t.Errorf("no host task may be created in the child, got %+v", tasks)
+	}
+}
+
+// --force-executor local does not bypass the rule.
+func TestDispatchStep_HostExecutorPolicy_ForceExecutor(t *testing.T) {
+	sched, st := testSetup(t)
+	sched.config.ForceExecutor = string(model.ExecutorTypeLocal)
+	sched.SetHostExecutorPolicy(testHostPolicy)
+	subID := registerGraphWorkflowAs(t, st, hostToolCWL(hostExecHint("worker")), nil, "mallory")
+	assertStepHostDenied(t, sched, subID)
+}
+
+// With a policy set, a host executor task whose submission cannot be loaded
+// is not re-queued (fail closed); without a policy nothing is refused.
+func TestRetryHostExecutorDenied_SubmissionUnavailable(t *testing.T) {
+	ctx := context.Background()
+	task := &model.Task{ID: "task_orphan", SubmissionID: "sub_does_not_exist", ExecutorType: model.ExecutorTypeLocal}
+
+	sched, _ := testSetup(t)
+	sched.cache = newTickCache() // as Tick sets it before resubmitRetrying
+	if sched.retryHostExecutorDenied(ctx, task) {
+		t.Error("no policy: refused")
+	}
+	sched.SetHostExecutorPolicy(testHostPolicy)
+	if !sched.retryHostExecutorDenied(ctx, task) {
+		t.Error("policy set, submission missing: not refused")
+	}
+	worker := &model.Task{ID: "task_orphan_w", SubmissionID: "sub_does_not_exist", ExecutorType: model.ExecutorTypeWorker}
+	if sched.retryHostExecutorDenied(ctx, worker) {
+		t.Error("worker task refused by the host executor rule")
+	}
+}
+
 // A FAILED server host executor task is not queued again by the retry phase
 // once its submitter may not use the executor: it fails permanently with the
 // reason.

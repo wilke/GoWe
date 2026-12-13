@@ -177,10 +177,10 @@ rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 
 # Provider-token encryption key. Since #138 the server fails closed on a
-# token-carrying submission when no key is set; the conformance CLI forwards a
-# real provider token from the environment, so a key is required. Fixed
-# throwaway key over a disposable test DB — never a real secret. Also exercises
-# the at-rest encryption round-trip.
+# token-carrying submission when no key is set. The client below runs without
+# any user token (anonymous: server host executors are for admins and the
+# anonymous user only), so the key is a safeguard, not a need. Fixed
+# throwaway key over a disposable test DB — never a real secret.
 export GOWE_TOKEN_KEY="$(printf '%s' 'gowe-conformance-test-key-32byte' | base64)"
 
 # Database and config file: optional overrides from the environment (see
@@ -231,11 +231,24 @@ fi
 # Print configuration
 log_info "Server: ${SERVER_URL} (default-executor: local)"
 
-# Create a wrapper script for cwltest (it expects a single executable)
+# Create a wrapper script for cwltest (it expects a single executable).
+# The client submits anonymously: the server runs the steps with the local
+# executor, which only admins and (as --anonymous-executors allows) the
+# anonymous user may use. gowe takes a token only from --token-file (not
+# passed) and from $HOME/.gowe/credentials.json, so the wrapper gives it an
+# empty throwaway HOME and also drops the provider-token environment
+# variables other BV-BRC tooling reads. Only the gowe process gets the new
+# HOME: cwltest (possibly in the caller's ~/.local) keeps the caller's HOME
+# and PATH; PYTHONUSERBASE is set anyway in case anything Python runs under
+# the wrapper.
+CLIENT_HOME="$WORK_DIR/client-home"
+mkdir -p "$CLIENT_HOME"
 WRAPPER_SCRIPT=$(mktemp)
 cat > "$WRAPPER_SCRIPT" << EOF
 #!/bin/bash
-exec "$PROJECT_DIR/bin/gowe" run --server ${SERVER_URL} --no-upload --quiet "\$@"
+exec env -u BVBRC_TOKEN -u P3_AUTH_TOKEN -u KB_AUTH_TOKEN \\
+    HOME="$CLIENT_HOME" PYTHONUSERBASE="\${PYTHONUSERBASE:-$HOME/.local}" \\
+    "$PROJECT_DIR/bin/gowe" run --server ${SERVER_URL} --no-upload --quiet "\$@"
 EOF
 chmod +x "$WRAPPER_SCRIPT"
 

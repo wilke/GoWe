@@ -286,12 +286,14 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 	// Server host executors (local, container, apptainer, ...) are for
 	// admins and, as --anonymous-executors allows, the anonymous user. The
 	// scheduler gets the same decision here, from the same options, so its
-	// authoritative dispatch and retry checks cannot be left unwired.
+	// authoritative dispatch and retry checks cannot be left unwired: a
+	// scheduler that cannot take the decision stops start-up (New has no
+	// error return; this is a programming error, not a runtime condition).
 	s.hostExecutorAllowed = hostExecutorPolicy(s.adminConfig, s.anonConfig)
 	if hs, ok := sched.(hostExecutorSetter); ok {
 		hs.SetHostExecutorPolicy(s.hostExecutorAllowed)
 	} else if sched != nil {
-		s.logger.Warn("the scheduler does not enforce the server host executor policy (no SetHostExecutorPolicy)")
+		panic(errScheduleWithoutHostExecutorPolicy)
 	}
 
 	// UI resume/recompute re-queue a FAILED task through the scheduler's

@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/pkg/model"
@@ -13,7 +14,8 @@ import (
 // (model.IsServerHostExecutor) is always allowed. A host executor is allowed
 // to a server admin (admins.IsAdmin, the rule the admin routes apply; a
 // service identity never is one) and to the anonymous user while anonymous
-// access is enabled and --anonymous-executors allows the type. Everyone else
+// access is enabled and --anonymous-executors names the type (an empty list
+// names none). Everyone else
 // is refused; with no admin configuration there are no admins.
 func hostExecutorPolicy(admins *AdminConfig, anon *AnonymousConfig) func(username string, t model.ExecutorType) bool {
 	return func(username string, t model.ExecutorType) bool {
@@ -21,7 +23,9 @@ func hostExecutorPolicy(admins *AdminConfig, anon *AnonymousConfig) func(usernam
 			return true
 		}
 		if username == model.AnonymousUser.Username {
-			return anon != nil && anon.Enabled && anon.IsExecutorAllowed(t)
+			// The type must be named: unlike IsExecutorAllowed, an empty
+			// --anonymous-executors list allows no host executor.
+			return anon != nil && anon.Enabled && slices.Contains(anon.AllowedExecutors, t)
 		}
 		return admins != nil && admins.IsAdmin(username)
 	}
@@ -34,6 +38,11 @@ type hostExecutorSetter interface {
 }
 
 var _ hostExecutorSetter = (*scheduler.Loop)(nil)
+
+// errScheduleWithoutHostExecutorPolicy is New's panic value for a scheduler
+// that does not implement hostExecutorSetter: the server never comes up with
+// the server host executor rule unenforced at dispatch.
+var errScheduleWithoutHostExecutorPolicy = errors.New("server: the scheduler does not implement SetHostExecutorPolicy; refusing to start with the server host executor policy unenforced")
 
 // HostExecutorAllowed reports whether username may use executor type t
 // (hostExecutorPolicy). Used by the web UI's requeue check (ui.Config).
