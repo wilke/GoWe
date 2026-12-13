@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.0](https://github.com/wilke/GoWe/compare/v0.39.0...v0.40.0) (2026-12-12)
+
+
+### Features
+
+* **ui:** tasks page for all users with per-viewer visibility ([#420](https://github.com/wilke/GoWe/issues/420)) ([5454bb3](https://github.com/wilke/GoWe/commit/5454bb3c32d164b3277d9d99c04614beee31f255))
+
 ## [0.39.0](https://github.com/wilke/GoWe/compare/v0.38.0...v0.39.0) (2026-12-11)
 
 
