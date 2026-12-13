@@ -100,20 +100,22 @@ func TestServiceToken_BVBRCSubmissionRefused(t *testing.T) {
 		t.Errorf("service + bvbrc dry run: %d, want 403", w.Code)
 	}
 	if w, _ := svcSubmit(t, srv, raw, plainWF); w.Code != http.StatusCreated {
-		t.Errorf("service + local workflow: %d %s, want 201", w.Code, w.Body.String())
+		t.Errorf("service + worker workflow: %d %s, want 201", w.Code, w.Body.String())
 	}
 	if w, _ := svcSubmit(t, srv, userAuthToken, bvbrcWF); w.Code != http.StatusCreated {
 		t.Errorf("normal user + bvbrc workflow: %d %s, want 201", w.Code, w.Body.String())
 	}
-	// Only the local workflow was stored for the service.
+	// Only the worker workflow was stored for the service.
 	w, env = doGetAs(t, srv, "/api/v1/submissions/", raw)
 	if w.Code != http.StatusOK || env.Pagination == nil || env.Pagination.Total != 1 {
 		t.Errorf("service submissions: %d %s, want exactly one", w.Code, w.Body.String())
 	}
 
-	// A server whose default executor is bvbrc refuses every step of it.
+	// A server whose default executor is bvbrc refuses every step of it
+	// that names no executor.
+	noHintWF := svcRegister(t, srv, raw, "svc-nohint", strings.Replace(gpDoc(""), gpWorkerToolHint, "", 1))
 	srv.config.DefaultExecutor = string(model.ExecutorTypeBVBRC)
-	if w, env := svcSubmit(t, srv, raw, plainWF); w.Code != http.StatusForbidden || env.Error == nil || env.Error.Message != model.ServiceBVBRCDenied {
+	if w, env := svcSubmit(t, srv, raw, noHintWF); w.Code != http.StatusForbidden || env.Error == nil || env.Error.Message != model.ServiceBVBRCDenied {
 		t.Errorf("service, default executor bvbrc: %d %s, want 403", w.Code, w.Body.String())
 	}
 }

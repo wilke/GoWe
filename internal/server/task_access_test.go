@@ -18,6 +18,10 @@ func TestTaskRead_SubmissionChecked(t *testing.T) {
 	adminCfg := NewAdminConfig(nil, "GOWE_TEST_ADMINS_UNSET_VAR", "")
 	adminCfg.WithCLIAdmins([]string{"admin"})
 	srv, st := testServerWithStore(WithAdminConfig(adminCfg))
+	// The test workflow's steps (executor: local) then run on the worker
+	// executor, which the non-admin submitters may use (a server host
+	// executor is admin-only).
+	srv.config.ForceExecutor = "worker"
 
 	wfID := createTestWorkflow(t, srv)
 	ownerSub := createSubmissionAs(t, srv, wfID, userAuthToken) // user "tester"

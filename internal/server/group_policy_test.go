@@ -12,13 +12,21 @@ import (
 
 // Worker-group access fast-fail at submission (#261).
 
+// gpWorkerToolHint routes gpDoc's tool to the worker executor: the one
+// routed by worker group, and usable by any submitter (a server host
+// executor is for admins only).
+const gpWorkerToolHint = `    hints:
+      gowe:Execution:
+        executor: worker
+`
+
 func gpDoc(stepHints string) string {
 	return `cwlVersion: v1.2
 $graph:
   - id: echo-tool
     class: CommandLineTool
     baseCommand: [echo]
-    inputs: {}
+` + gpWorkerToolHint + `    inputs: {}
     outputs:
       out:
         type: string

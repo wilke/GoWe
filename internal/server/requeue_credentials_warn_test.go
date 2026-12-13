@@ -21,6 +21,9 @@ func (plainScheduler) Stop() error                 { return nil }
 func (plainScheduler) Tick(context.Context) error  { return nil }
 func (plainScheduler) State() string               { return scheduler.StateNotStarted }
 
+// SetHostExecutorPolicy: New refuses a scheduler without it.
+func (plainScheduler) SetHostExecutorPolicy(func(string, model.ExecutorType) bool) {}
+
 // requeueScheduler has the policy.
 type requeueScheduler struct{ plainScheduler }
 

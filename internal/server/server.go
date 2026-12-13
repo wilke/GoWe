@@ -58,6 +58,10 @@ type Server struct {
 	tokenBlessing         string                       // --token-blessing mode: "enforce" (default) or "dev" (see WithTokenBlessingMode)
 	groupPolicy           *groupacl.Policy             // optional; live worker-group access policy (#261), reloaded by the admin API; nil allows every group
 
+	// hostExecutorAllowed decides who may use a server host executor
+	// (hostExecutorPolicy); built in New from adminConfig and anonConfig.
+	hostExecutorAllowed func(string, model.ExecutorType) bool
+
 	// groupPolicyMu serialises "store write + reload" of the worker-group
 	// admin and manager handlers, and their reload + read on GET.
 	groupPolicyMu sync.Mutex
@@ -279,6 +283,19 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 	// DB-backed per-worker keys managed via the admin API.
 	s.workerAuth = NewWorkerKeyAuthenticator(s.workerKeyConfig, st, s.logger)
 
+	// Server host executors (local, container, apptainer, ...) are for
+	// admins and, as --anonymous-executors allows, the anonymous user. The
+	// scheduler gets the same decision here, from the same options, so its
+	// authoritative dispatch and retry checks cannot be left unwired: a
+	// scheduler that cannot take the decision stops start-up (New has no
+	// error return; this is a programming error, not a runtime condition).
+	s.hostExecutorAllowed = hostExecutorPolicy(s.adminConfig, s.anonConfig)
+	if hs, ok := sched.(hostExecutorSetter); ok {
+		hs.SetHostExecutorPolicy(s.hostExecutorAllowed)
+	} else if sched != nil {
+		panic(errScheduleWithoutHostExecutorPolicy)
+	}
+
 	// UI resume/recompute re-queue a FAILED task through the scheduler's
 	// credential policy (scheduler.Loop.AttachRequeueCredentials). A
 	// scheduler without it is reported once: a requeued task then gets no
@@ -305,6 +322,7 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 		GroupAdmin:          s, // the worker group pages use the REST routes' operations (group_admin.go)
 		WorkerTimeout:       defaultWorkerTimeout,
 		Credentials:         requeueCreds,
+		HostExecutors:       s,
 	})
 	if s.bvbrcCaller != nil {
 		s.ui.WithBVBRCCaller(s.bvbrcCaller)

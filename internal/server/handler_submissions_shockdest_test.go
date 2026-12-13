@@ -27,7 +27,7 @@ func TestHandleCreateSubmission_ShockOutputDestination(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.dest, func(t *testing.T) {
-			srv := testServer()
+			srv := secretsTestServer()
 			wfID := createTestWorkflow(t, srv)
 			bodyJSON, _ := json.Marshal(map[string]any{
 				"workflow_id":        wfID,
@@ -67,7 +67,7 @@ func TestHandleCreateSubmission_ShockDestinationNeedsToken(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := testServer()
+			srv := secretsTestServer()
 			wfID := createTestWorkflow(t, srv)
 			bodyJSON, _ := json.Marshal(map[string]any{
 				"workflow_id":        wfID,
