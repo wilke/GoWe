@@ -3016,9 +3016,20 @@ func findFileDirective(v any) string {
 	return ""
 }
 
+// maxImportDepth bounds how deeply $import directives may nest.
+const maxImportDepth = 64
+
 // resolveImports recursively resolves $import directives in a CWL document.
 // It loads referenced files and replaces the $import directive with the file contents.
+// A file imported again while it is being resolved (a cycle) and nesting
+// deeper than maxImportDepth are errors.
 func resolveImports(v any, baseDir string) (any, error) {
+	return resolveImportsFrom(v, baseDir, nil)
+}
+
+// resolveImportsFrom resolves v relative to baseDir; chain holds the files
+// on the current import path.
+func resolveImportsFrom(v any, baseDir string, chain []string) (any, error) {
 	switch val := v.(type) {
 	case map[string]any:
 		// Check if this is an $import directive.
@@ -3027,6 +3038,17 @@ func resolveImports(v any, baseDir string) (any, error) {
 			fullPath := importPath
 			if !filepath.IsAbs(importPath) {
 				fullPath = filepath.Join(baseDir, importPath)
+			}
+			if abs, err := filepath.Abs(fullPath); err == nil {
+				fullPath = abs
+			}
+			for _, p := range chain {
+				if p == fullPath {
+					return nil, fmt.Errorf("import %q: import cycle: %s", importPath, strings.Join(append(chain[:len(chain):len(chain)], fullPath), " -> "))
+				}
+			}
+			if len(chain) >= maxImportDepth {
+				return nil, fmt.Errorf("import %q: more than %d nested imports", importPath, maxImportDepth)
 			}
 
 			// Read and parse the imported file.
@@ -3042,13 +3064,13 @@ func resolveImports(v any, baseDir string) (any, error) {
 
 			// Recursively resolve imports in the imported content.
 			importDir := filepath.Dir(fullPath)
-			return resolveImports(imported, importDir)
+			return resolveImportsFrom(imported, importDir, append(chain[:len(chain):len(chain)], fullPath))
 		}
 
 		// Recursively process all values in the map.
 		result := make(map[string]any)
 		for k, v := range val {
-			resolved, err := resolveImports(v, baseDir)
+			resolved, err := resolveImportsFrom(v, baseDir, chain)
 			if err != nil {
 				return nil, err
 			}
@@ -3060,7 +3082,7 @@ func resolveImports(v any, baseDir string) (any, error) {
 		// Recursively process all elements in the array.
 		result := make([]any, len(val))
 		for i, item := range val {
-			resolved, err := resolveImports(item, baseDir)
+			resolved, err := resolveImportsFrom(item, baseDir, chain)
 			if err != nil {
 				return nil, err
 			}

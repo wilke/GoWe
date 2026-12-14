@@ -2,9 +2,11 @@ package bundle
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/me/gowe/internal/parser"
@@ -197,4 +199,80 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// An $import cycle (a file importing itself, the top document imported
+// back, a cycle inside a tool the bundler inlines) and too deep a nesting
+// are errors, not unbounded recursion. A file imported twice, not on its own
+// import path, is fine.
+func TestBundle_ImportCycles(t *testing.T) {
+	wf := func(req string) string {
+		return `cwlVersion: v1.2
+class: Workflow
+requirements:
+  - $import: ` + req + `
+inputs: []
+outputs: []
+steps:
+  s:
+    run: tool.cwl
+    in: []
+    out: []
+`
+	}
+	tool := func(req string) string {
+		return `cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: echo
+requirements:
+  - $import: ` + req + `
+inputs: []
+outputs: []
+`
+	}
+	const ok = "class: InlineJavascriptRequirement\n"
+	deep := map[string]string{"wf.cwl": wf("d0.yml"), "tool.cwl": tool("ok.yml"), "ok.yml": ok}
+	for i := 0; i < maxImportDepth+2; i++ {
+		deep[fmt.Sprintf("d%d.yml", i)] = fmt.Sprintf("$import: d%d.yml\n", i+1)
+	}
+	deep[fmt.Sprintf("d%d.yml", maxImportDepth+2)] = ok
+	tests := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{"self", map[string]string{"wf.cwl": wf("a.yml"), "tool.cwl": tool("ok.yml"), "ok.yml": ok,
+			"a.yml": "$import: a.yml\n"}, "cycle"},
+		{"top document", map[string]string{"wf.cwl": wf("b.yml"), "tool.cwl": tool("ok.yml"), "ok.yml": ok,
+			"b.yml": "$import: wf.cwl\n"}, "cycle"},
+		{"inlined tool", map[string]string{"wf.cwl": wf("ok.yml"), "tool.cwl": tool("t.yml"), "ok.yml": ok,
+			"t.yml": "$import: sub/../tool.cwl\n"}, "cycle"},
+		{"too deep", deep, "nested"},
+		{"imported twice", map[string]string{"wf.cwl": wf("two.yml"), "tool.cwl": tool("ok.yml"), "ok.yml": ok,
+			"two.yml": "class: SchemaDefRequirement\ntypes:\n  - $import: ty.yml\n  - $import: ty.yml\n",
+			"ty.yml":  "name: T\ntype: enum\nsymbols: [a]\n"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Bundle(filepath.Join(dir, "wf.cwl"))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one naming %q", err, tt.wantErr)
+			}
+		})
+	}
 }

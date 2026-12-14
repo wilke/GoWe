@@ -2,6 +2,8 @@ package parser
 
 import (
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,5 +58,34 @@ func TestParser_LocalFileReferences(t *testing.T) {
 	}
 	if !strings.Contains(ErrLocalReference.Error(), "self-contained") {
 		t.Errorf("message %q should say what to submit instead", ErrLocalReference)
+	}
+}
+
+// With local files, an $import cycle and too deep a nesting are errors.
+func TestParser_ImportCycles(t *testing.T) {
+	doc := []byte("cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\nrequirements:\n  - $import: a.yml\ninputs: {}\noutputs: {}\n")
+	for name, files := range map[string]map[string]string{
+		"cycle": {"a.yml": "$import: b.yml\n", "b.yml": "$import: a.yml\n"},
+		"nested": func() map[string]string {
+			m := map[string]string{"a.yml": "$import: d0.yml\n"}
+			for i := 0; i <= maxImportDepth; i++ {
+				m[fmt.Sprintf("d%d.yml", i)] = fmt.Sprintf("$import: d%d.yml\n", i+1)
+			}
+			m[fmt.Sprintf("d%d.yml", maxImportDepth+1)] = "class: InlineJavascriptRequirement\n"
+			return m
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for f, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, f), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := New(slog.Default()).WithLocalFiles().ParseGraphWithBase(doc, dir)
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("err = %v, want one naming %q", err, name)
+			}
+		})
 	}
 }
