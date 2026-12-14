@@ -191,11 +191,17 @@ func containerEntryPath(entryname string) (string, error) {
 	return p, nil
 }
 
-// mountStagePath returns a fresh path inside workDir, in a directory of its
-// own, for the host side of a mount at containerPath, so that entries with
-// the same base name never share a staged copy.
+// mountStagePath returns a fresh path, in a directory of its own, for the
+// host side of a mount at containerPath, so that entries with the same base
+// name never share a staged copy. It lies in the task's "<workDir>_tmp"
+// sibling, outside the working directory, so it is never collected as a
+// tool output.
 func mountStagePath(workDir, containerPath string) (string, error) {
-	dir, err := os.MkdirTemp(workDir, "_mount_")
+	base := workDir + "_tmp"
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return "", fmt.Errorf("create mount staging dir: %w", err)
+	}
+	dir, err := os.MkdirTemp(base, "_mount_")
 	if err != nil {
 		return "", fmt.Errorf("create mount staging dir: %w", err)
 	}

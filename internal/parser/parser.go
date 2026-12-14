@@ -62,8 +62,36 @@ func (p *Parser) ParseGraph(data []byte) (*cwl.GraphDocument, error) {
 	return p.parseGraphFromRaw(raw)
 }
 
+// checkFiniteNumbers refuses a NaN or infinite number anywhere in a decoded
+// document (YAML .nan / .inf): JSON cannot represent one, so such a tool
+// could be registered but never dispatched.
+func checkFiniteNumbers(v any, path string) error {
+	switch val := v.(type) {
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("%s: number %v is not finite", path, val)
+		}
+	case map[string]any:
+		for k, nested := range val {
+			if err := checkFiniteNumbers(nested, path+"."+k); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, item := range val {
+			if err := checkFiniteNumbers(item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // parseGraphFromRaw parses an already-unmarshaled CWL document.
 func (p *Parser) parseGraphFromRaw(raw map[string]any) (*cwl.GraphDocument, error) {
+	if err := checkFiniteNumbers(raw, "$"); err != nil {
+		return nil, err
+	}
 	version := stringField(raw, "cwlVersion")
 
 	// Parse $namespaces for prefix resolution.
@@ -440,6 +468,9 @@ func (p *Parser) parseBareWorkflow(raw map[string]any, version string, defs *sch
 
 			var toolRaw map[string]any
 			if err := yaml.Unmarshal(toolData, &toolRaw); err != nil {
+				return nil, fmt.Errorf("parse external tool %s: %w", step.Run, err)
+			}
+			if err := checkFiniteNumbers(toolRaw, step.Run); err != nil {
 				return nil, fmt.Errorf("parse external tool %s: %w", step.Run, err)
 			}
 

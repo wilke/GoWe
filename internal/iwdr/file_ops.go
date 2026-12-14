@@ -3,7 +3,6 @@ package iwdr
 import (
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,9 +54,16 @@ func writeIWDFileWithMounts(workDir, name, content string, copyForContainer bool
 }
 
 // copyFile copies a regular file from src to dst with write permissions.
-// src is opened without blocking and must be a regular file (a FIFO, socket
-// or device is refused). A symlink at dst is replaced, never written through.
+// src (a symlink is followed) must be a regular file: anything else (FIFO,
+// socket, device) is refused before it is opened, and the open is
+// non-blocking as a second guard. A symlink at dst is replaced, never
+// written through.
 func copyFile(src, dst string) error {
+	if fi, err := os.Stat(src); err != nil {
+		return fmt.Errorf("read %s: %w", src, err)
+	} else if !fi.Mode().IsRegular() {
+		return fmt.Errorf("read %s: not a regular file", src)
+	}
 	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", src, err)
@@ -85,20 +91,21 @@ func copyFile(src, dst string) error {
 }
 
 // copyDir recursively copies a directory tree with write permissions,
-// reading nothing outside it (copyTree without followOutside).
+// reading nothing outside it (copyTree, not trusted).
 func copyDir(src, dst string) error {
 	return copyTree(src, dst, false)
 }
 
 // copyTree recursively copies the directory src to dst with write
-// permissions. Only regular files, directories and symlinks are copied;
-// other entries (FIFOs, sockets, devices) are skipped with a WARN. A symlink
-// whose target lies inside src is resolved: a file target is copied, a
-// directory target is recreated as a relative link. A symlink to a target
-// outside src, or a dangling one, is skipped with a WARN, unless
-// followOutside is set (the standalone runner's own files): then a regular
-// file target is copied.
-func copyTree(src, dst string, followOutside bool) error {
+// permissions. src itself may be a symlink (a staged input): the tree is its
+// target. Regular files and directories are copied. A symlink whose target
+// lies inside the tree is resolved: a file target is copied, a directory
+// target is recreated as a relative link. Any other entry fails the copy
+// with an error naming it relative to src: a dangling symlink, a FIFO,
+// socket or device, and a symlink to a target outside the tree, except with
+// trust (the standalone runner's own files), where such a link to a regular
+// file is followed and the file copied.
+func copyTree(src, dst string, trust bool) error {
 	root, err := filepath.EvalSymlinks(src)
 	if err != nil {
 		return err
@@ -116,32 +123,50 @@ func copyTree(src, dst string, followOutside bool) error {
 	if err := os.MkdirAll(dst, srcInfo.Mode()|0755); err != nil {
 		return err
 	}
-	return copyTreeEntries(root, root, dst, followOutside)
+	c := &treeCopy{root: root, trust: trust}
+	return c.entries(root, dst, "")
 }
 
-// copyTreeEntries copies the entries of dir, a real directory inside root,
-// into dst.
-func copyTreeEntries(root, dir, dst string, followOutside bool) error {
-	entries, err := os.ReadDir(dir)
+// CopyDirContents copies the contents of src directory into dst directory.
+// Unlike copyDir, this does not create a subdirectory with the source name.
+// src must be a real directory, not a symlink, and nothing outside it is
+// read (copyTree's rules without trust).
+func CopyDirContents(src, dst string) error {
+	fi, err := os.Lstat(src)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", src)
+	}
+	root, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
+	c := &treeCopy{root: root}
+	return c.entries(root, dst, "")
+}
+
+// treeCopy is one copyTree / CopyDirContents run.
+type treeCopy struct {
+	root  string // real path of the copied tree
+	trust bool   // follow links to regular files outside root
+}
+
+// entries copies the entries of the real directory dir into dst; rel is
+// dir's path relative to the copied tree, for error messages.
+func (c *treeCopy) entries(dir, dst, rel string) error {
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range list {
 		srcPath := filepath.Join(dir, entry.Name())
 		dstPath := filepath.Join(dst, entry.Name())
+		entryRel := filepath.Join(rel, entry.Name())
 		switch t := entry.Type(); {
 		case t.IsDir():
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if err := removeSymlink(dstPath); err != nil {
-				return err
-			}
-			if err := os.MkdirAll(dstPath, info.Mode()|0755); err != nil {
-				return err
-			}
-			if err := copyTreeEntries(root, srcPath, dstPath, followOutside); err != nil {
+			if err := c.dir(srcPath, dstPath, entryRel); err != nil {
 				return err
 			}
 		case t.IsRegular():
@@ -149,59 +174,64 @@ func copyTreeEntries(root, dir, dst string, followOutside bool) error {
 				return err
 			}
 		case t&os.ModeSymlink != 0:
-			if err := copyTreeLink(root, srcPath, dstPath, followOutside); err != nil {
+			if err := c.link(srcPath, dstPath, entryRel); err != nil {
 				return err
 			}
 		default:
-			slog.Warn("skipping special file while copying a directory", "path", srcPath, "type", t.String())
+			return fmt.Errorf("copy directory: %q is not a regular file, directory or symlink", entryRel)
 		}
 	}
 	return nil
 }
 
-// copyTreeLink copies the symlink link, found inside root, to dst.
-func copyTreeLink(root, link, dst string, followOutside bool) error {
+// dir copies the real directory src to dst.
+func (c *treeCopy) dir(src, dst, rel string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := removeSymlink(dst); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, info.Mode()|0755); err != nil {
+		return err
+	}
+	return c.entries(src, dst, rel)
+}
+
+// link copies the symlink at link to dst.
+func (c *treeCopy) link(link, dst, rel string) error {
 	target, err := filepath.EvalSymlinks(link)
 	if err != nil {
-		slog.Warn("skipping dangling symlink while copying a directory", "path", link)
-		return nil
-	}
-	inside := withinAny([]string{root}, target)
-	if !inside && !followOutside {
-		slog.Warn("skipping symlink to a target outside the copied directory", "path", link)
-		return nil
+		return fmt.Errorf("copy directory: %q is a dangling symlink", rel)
 	}
 	fi, err := os.Stat(target)
 	if err != nil {
 		return err
 	}
+	inside := withinAny([]string{c.root}, target)
 	switch {
+	case !inside && !c.trust:
+		return fmt.Errorf("copy directory: symlink %q points outside the copied directory", rel)
 	case fi.IsDir() && inside:
-		rel, err := filepath.Rel(filepath.Dir(link), target)
+		relTarget, err := filepath.Rel(filepath.Dir(link), target)
 		if err != nil {
 			return err
 		}
 		if err := removeSymlink(dst); err != nil {
 			return err
 		}
-		return os.Symlink(rel, dst)
+		return os.Symlink(relTarget, dst)
+	case fi.IsDir():
+		// Trusted, outside the tree: not followed (as before, a linked
+		// directory outside could pull in any tree, the destination's own
+		// ancestors included).
+		return fmt.Errorf("copy directory: symlink %q points to a directory outside the copied directory", rel)
 	case fi.Mode().IsRegular():
 		return copyFile(target, dst)
 	default:
-		slog.Warn("skipping symlink to a special file or to a directory outside the copied directory", "path", link)
-		return nil
+		return fmt.Errorf("copy directory: symlink %q points to a special file", rel)
 	}
-}
-
-// CopyDirContents copies the contents of src directory into dst directory.
-// Unlike copyDir, this does not create a subdirectory with the source name.
-// As with copyDir, nothing outside src is read.
-func CopyDirContents(src, dst string) error {
-	root, err := filepath.EvalSymlinks(src)
-	if err != nil {
-		return err
-	}
-	return copyTreeEntries(root, root, dst, false)
 }
 
 // removeSymlink removes path when it is a symlink, so that a copy never

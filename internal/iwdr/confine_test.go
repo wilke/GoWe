@@ -218,8 +218,8 @@ func TestStageAbsoluteEntrynameAllowedSources(t *testing.T) {
 		if len(m) != 1 || m[0].ReadOnly {
 			t.Fatalf("mounts = %+v", m)
 		}
-		if !strings.HasPrefix(m[0].HostPath, workDir+string(filepath.Separator)) {
-			t.Errorf("writable entry not copied into the task dir: %q", m[0].HostPath)
+		if !strings.HasPrefix(m[0].HostPath, workDir+"_tmp"+string(filepath.Separator)) {
+			t.Errorf("writable entry not copied into the task's tmp dir: %q", m[0].HostPath)
 		}
 		if data, _ := os.ReadFile(m[0].HostPath); string(data) != "data" {
 			t.Errorf("copy = %q", data)

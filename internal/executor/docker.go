@@ -129,11 +129,11 @@ func (e *DockerExecutor) Submit(ctx context.Context, task *model.Task) (string, 
 			scheme, path := cwl.ParseLocationScheme(loc)
 			switch scheme {
 			case cwl.SchemeFile, "":
-				if err := os.MkdirAll(path, 0o755); err != nil {
-					return "", fmt.Errorf("task %s: mkdir for Directory input %q: %w", task.ID, k, err)
-				}
 				if err := checkBindPair(path, "/work/"+k); err != nil {
 					return "", fmt.Errorf("task %s: Directory input %q: %w", task.ID, k, err)
+				}
+				if err := os.MkdirAll(path, 0o755); err != nil {
+					return "", fmt.Errorf("task %s: mkdir for Directory input %q: %w", task.ID, k, err)
 				}
 				volumeArgs = append(volumeArgs, "-v", path+":/work/"+k)
 			default:

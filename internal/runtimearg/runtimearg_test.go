@@ -1,6 +1,9 @@
 package runtimearg
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMountAndBindValue(t *testing.T) {
 	tests := []struct {
@@ -32,6 +35,18 @@ func TestImage(t *testing.T) {
 	for ref, ok := range map[string]bool{"alpine": true, "/x/y.sif": true, "docker://a": true, "": false, "--privileged": false, "-v": false} {
 		if got := Image(ref) == nil; got != ok {
 			t.Errorf("Image(%q) accepted = %v, want %v", ref, got, ok)
+		}
+	}
+}
+
+func TestApptainerEnvErrorNamesOnlyTheVariable(t *testing.T) {
+	for _, kv := range []string{`TOKEN="s3cret-value"`, "TOKEN=s3cret-value\x00"} {
+		_, err := ApptainerEnv(kv)
+		if err == nil {
+			t.Fatalf("ApptainerEnv(%q): expected an error", kv)
+		}
+		if strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "TOKEN") {
+			t.Errorf("error %q must name the variable and not its value", err)
 		}
 	}
 }

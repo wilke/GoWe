@@ -54,14 +54,15 @@ func Image(ref string) error {
 // start another variable. Such a kv containing ",", '"' or a line break is
 // written as one quoted CSV field (checked against apptainer 1.6). A kv
 // with one "=" that starts or ends with a double quote cannot be expressed
-// and is refused.
+// and is refused. Errors name only the variable, never its value.
 func ApptainerEnv(kv string) (string, error) {
+	name, _, _ := strings.Cut(kv, "=")
 	if strings.ContainsRune(kv, 0) {
-		return "", fmt.Errorf("environment entry contains a NUL byte")
+		return "", fmt.Errorf("environment variable %q contains a NUL byte", name)
 	}
 	if strings.Count(kv, "=") <= 1 {
 		if strings.HasPrefix(kv, `"`) || strings.HasSuffix(kv, `"`) {
-			return "", fmt.Errorf("environment entry %q starts or ends with '\"', which apptainer would drop", kv)
+			return "", fmt.Errorf("environment variable %q: a value starting or ending with '\"' cannot be passed to apptainer", name)
 		}
 		return kv, nil
 	}

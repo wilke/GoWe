@@ -33,7 +33,7 @@ func retentionTestWorkflow(id string) *model.Workflow {
 		ID:         id,
 		Name:       "retention-e2e",
 		CWLVersion: "v1.2",
-		RawCWL:     "test",
+		RawCWL:     "", // no CWL document: legacy _base_command steps
 		Steps: []model.Step{
 			{
 				ID:      "step1",
