@@ -22,11 +22,32 @@ import (
 type Parser struct {
 	logger  *slog.Logger
 	baseDir string // Base directory for resolving relative file references
+
+	// localFiles lets the parser read run: and $import references from the
+	// local file system (WithLocalFiles). Off, a document must be
+	// self-contained (a packed $graph, as the CLI's bundler produces);
+	// anything referring to a local file is an error (ErrLocalReference).
+	localFiles bool
 }
 
-// New creates a Parser with the given logger.
+// ErrLocalReference is returned by a parser without local file access
+// (New) for a document that refers to another file: a run: path, $import,
+// $include or $mixin.
+var ErrLocalReference = errors.New("the document refers to another file; submit a self-contained (packed) document or use gowe:// references")
+
+// New creates a Parser with the given logger. It never reads the local file
+// system: the server and the scheduler parse documents submitted to them.
 func New(logger *slog.Logger) *Parser {
 	return &Parser{logger: logger.With("component", "parser")}
+}
+
+// WithLocalFiles lets p read run: and $import references from the local
+// file system, resolved against the base directory (ParseGraphWithBase).
+// Only for processes working on their own user's files: the standalone
+// cwl-runner and the CLI. Returns p.
+func (p *Parser) WithLocalFiles() *Parser {
+	p.localFiles = true
+	return p
 }
 
 // ParseGraphWithBase parses a CWL document and resolves $import directives.
@@ -38,11 +59,13 @@ func (p *Parser) ParseGraphWithBase(data []byte, baseDir string) (*cwl.GraphDocu
 	}
 
 	// Resolve $import directives.
-	resolved, err := resolveImports(raw, baseDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve imports: %w", err)
+	if p.localFiles {
+		resolved, err := resolveImports(raw, baseDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve imports: %w", err)
+		}
+		raw = resolved.(map[string]any)
 	}
-	raw = resolved.(map[string]any)
 
 	// Store base directory for resolving external tool references.
 	p.baseDir = baseDir
@@ -102,6 +125,11 @@ func checkFiniteNumbers(v any, path string) error {
 func (p *Parser) parseGraphFromRaw(raw map[string]any) (*cwl.GraphDocument, error) {
 	if err := checkFiniteNumbers(raw, "$"); err != nil {
 		return nil, err
+	}
+	if !p.localFiles {
+		if key := findFileDirective(raw); key != "" {
+			return nil, fmt.Errorf("%s: %w", key, ErrLocalReference)
+		}
 	}
 	version := stringField(raw, "cwlVersion")
 
@@ -450,6 +478,9 @@ func (p *Parser) parseBareWorkflow(raw map[string]any, version string, defs *sch
 		}
 		// Check if this is an external file reference (ends with .cwl).
 		if strings.HasSuffix(step.Run, ".cwl") {
+			if !p.localFiles {
+				return nil, fmt.Errorf("step %s: run %q: %w", stepID, step.Run, ErrLocalReference)
+			}
 			toolPath := step.Run
 			if !filepath.IsAbs(toolPath) && p.baseDir != "" {
 				toolPath = filepath.Join(p.baseDir, toolPath)
@@ -514,7 +545,7 @@ func (p *Parser) parseBareWorkflow(raw map[string]any, version string, defs *sch
 
 			case "Workflow":
 				// Recursively parse the subworkflow.
-				subParser := &Parser{logger: p.logger, baseDir: toolBaseDir}
+				subParser := &Parser{logger: p.logger, baseDir: toolBaseDir, localFiles: p.localFiles}
 				subGraph, err := subParser.parseBareWorkflow(toolRaw, stringField(toolRaw, "cwlVersion"), wfDefs)
 				if err != nil {
 					return nil, fmt.Errorf("parse external workflow %s: %w", step.Run, err)
@@ -2958,6 +2989,31 @@ func parseNamespaces(raw map[string]any) map[string]string {
 		}
 	}
 	return result
+}
+
+// findFileDirective returns the first $import, $include or $mixin key found
+// anywhere in v, or "".
+func findFileDirective(v any) string {
+	switch val := v.(type) {
+	case map[string]any:
+		for _, key := range []string{"$import", "$include", "$mixin"} {
+			if _, ok := val[key]; ok {
+				return key
+			}
+		}
+		for _, item := range val {
+			if key := findFileDirective(item); key != "" {
+				return key
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if key := findFileDirective(item); key != "" {
+				return key
+			}
+		}
+	}
+	return ""
 }
 
 // resolveImports recursively resolves $import directives in a CWL document.

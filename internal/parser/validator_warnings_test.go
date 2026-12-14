@@ -73,7 +73,7 @@ func TestValidatorWarnings_UndeclaredStepInputs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			graph, err := testParser().ParseGraphWithBase([]byte(wf), dir)
+			graph, err := testParser().WithLocalFiles().ParseGraphWithBase([]byte(wf), dir)
 			if err != nil {
 				t.Fatalf("ParseGraphWithBase: %v", err)
 			}
@@ -104,7 +104,7 @@ func TestValidatorWarnings_ConformancePassUnconnected(t *testing.T) {
 	if err != nil {
 		t.Skipf("conformance test data not present: %v", err)
 	}
-	graph, err := testParser().ParseGraphWithBase(data, dir)
+	graph, err := testParser().WithLocalFiles().ParseGraphWithBase(data, dir)
 	if err != nil {
 		t.Fatalf("ParseGraphWithBase: %v", err)
 	}

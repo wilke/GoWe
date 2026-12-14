@@ -99,7 +99,7 @@ type Runner struct {
 func NewRunner(logger *slog.Logger) *Runner {
 	return &Runner{
 		logger:          logger,
-		parser:          parser.New(logger),
+		parser:          parser.New(logger).WithLocalFiles(), // the user's own files
 		OutDir:          "./cwl-output",
 		OutputFormat:    "json",
 		Parallel:        DefaultParallelConfig(),

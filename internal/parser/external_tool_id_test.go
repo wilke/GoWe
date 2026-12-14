@@ -114,7 +114,7 @@ outputs:
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeFiles(t, dir, tt.files)
-			graph, err := testParser().ParseGraphWithBase([]byte(tt.files["wf.cwl"]), dir)
+			graph, err := testParser().WithLocalFiles().ParseGraphWithBase([]byte(tt.files["wf.cwl"]), dir)
 			if err != nil {
 				t.Fatalf("ParseGraphWithBase: %v", err)
 			}
@@ -180,7 +180,7 @@ func TestParseGraphWithBase_EsvirituToolIDs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			graph, err := testParser().ParseGraphWithBase(wf, dir)
+			graph, err := testParser().WithLocalFiles().ParseGraphWithBase(wf, dir)
 			if err != nil {
 				t.Fatalf("ParseGraphWithBase: %v", err)
 			}

@@ -130,7 +130,7 @@ func runCWL(cwlPath string, inputs map[string]any, outDir string, quiet bool, no
 		// types where record field secondaryFiles aren't on the workflow input).
 		// Do NOT resolve tool-level patterns for real workflows — that would
 		// incorrectly pass secondary files the workflow intentionally omits.
-		p := parser.New(slog.Default())
+		p := parser.New(slog.Default()).WithLocalFiles() // client side: the user's own files
 		if graph, err := p.ParseGraphWithBase(packedCWL, cwlDir); err == nil {
 			if graph.Workflow != nil {
 				inputs = secondaryfiles.ResolveForInputDefs(graph.Workflow.Inputs, inputs, cwlDir)
@@ -967,7 +967,7 @@ func fileLocationToPath(obj map[string]any) string {
 // in workflow input definitions. When no job inputs are provided, the workflow
 // defaults are used and their secondary files must be resolved on disk before upload.
 func resolvePackedDefaultSecondaryFiles(packedCWL []byte, cwlDir string) []byte {
-	p := parser.New(slog.Default())
+	p := parser.New(slog.Default()).WithLocalFiles() // client side: the user's own files
 	graph, err := p.ParseGraphWithBase(packedCWL, cwlDir)
 	if err != nil || graph.Workflow == nil {
 		return packedCWL
