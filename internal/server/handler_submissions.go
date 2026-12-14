@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/cancelseq"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/tokencheck"
@@ -537,7 +538,7 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		WorkflowID:        wf.ID,
 		WorkflowName:      wf.Name,
 		State:             model.SubmissionStatePending,
-		Inputs:            req.Inputs,
+		Inputs:            loadcontents.StripUnavailableMap(req.Inputs), // a mark is never taken from a client
 		Outputs:           map[string]any{},
 		Labels:            req.Labels,
 		SubmittedBy:       userCtx.User.Username,

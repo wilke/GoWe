@@ -18,6 +18,12 @@ type Context struct {
 	// InOutputEval indicates if we're in an outputEval context.
 	// When true, runtime.exitCode is included in the runtime object.
 	InOutputEval bool
+
+	// Unavailable is set by a caller whose Inputs or Self may hold Files
+	// marked loadcontents.UnavailableKey (see unavailable.go). Only then are
+	// they looked at: without it nothing is walked or wrapped, and such a
+	// File simply has no contents.
+	Unavailable bool
 }
 
 // RuntimeContext provides runtime information available to CWL expressions.
@@ -61,6 +67,7 @@ func (c *Context) WithSelf(self any) *Context {
 		Self:         self,
 		Runtime:      c.Runtime,
 		InOutputEval: c.InOutputEval,
+		Unavailable:  c.Unavailable,
 	}
 }
 
@@ -71,6 +78,7 @@ func (c *Context) WithRuntime(rt *RuntimeContext) *Context {
 		Self:         c.Self,
 		Runtime:      rt,
 		InOutputEval: c.InOutputEval,
+		Unavailable:  c.Unavailable,
 	}
 }
 
@@ -82,7 +90,15 @@ func (c *Context) WithOutputEval() *Context {
 		Self:         c.Self,
 		Runtime:      c.Runtime,
 		InOutputEval: true,
+		Unavailable:  c.Unavailable,
 	}
+}
+
+// WithUnavailable returns a new context with Unavailable set to marked.
+func (c *Context) WithUnavailable(marked bool) *Context {
+	n := *c
+	n.Unavailable = marked
+	return &n
 }
 
 // DefaultRuntimeContext returns a RuntimeContext with sensible defaults.

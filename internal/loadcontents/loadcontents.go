@@ -110,7 +110,9 @@ func processFile(files *serverfs.Policy, fileObj map[string]any, cwlDir string) 
 	// Create a copy of the map with contents added.
 	result := make(map[string]any)
 	for k, val := range fileObj {
-		result[k] = val
+		if k != UnavailableKey {
+			result[k] = val
+		}
 	}
 	result["contents"] = string(content)
 	return result, nil
@@ -137,14 +139,15 @@ func IsUnavailable(m map[string]any) bool {
 }
 
 // ApplyOrMark applies loadContents to every File in val (a File or an
-// array of Files) as files allows. A File that already has contents or is
-// already marked is kept. A File the server cannot load for any reason
+// array of Files) as files allows. A File that already has contents is
+// kept; a File already marked is judged again (a mark is never trusted, the
+// file may be one files allows). A File the server cannot load for any reason
 // but not existing or being over the limit (both errors, as in
 // ProcessWith) is returned marked UnavailableKey, without contents.
 func ApplyOrMark(files *serverfs.Policy, val any, cwlDir string) (any, error) {
 	switch v := val.(type) {
 	case map[string]any:
-		if class, _ := v["class"].(string); class != "File" || HasContents(v) || IsUnavailable(v) {
+		if class, _ := v["class"].(string); class != "File" || HasContents(v) {
 			return val, nil
 		}
 		loaded, err := processFile(files, v, cwlDir)
@@ -153,6 +156,9 @@ func ApplyOrMark(files *serverfs.Policy, val any, cwlDir string) (any, error) {
 		}
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrTooLarge) {
 			return nil, err
+		}
+		if IsUnavailable(v) {
+			return val, nil
 		}
 		marked := make(map[string]any, len(v)+1)
 		for k, x := range v {
@@ -199,27 +205,71 @@ func HasUnavailable(v any) bool {
 }
 
 // StripUnavailable returns v without UnavailableKey marks, copying only
-// what changes.
+// what changes (one pass).
 func StripUnavailable(v any) any {
-	if !HasUnavailable(v) {
-		return v
+	out, _ := strip(v)
+	return out
+}
+
+// StripUnavailableChanged is StripUnavailable that also reports whether a
+// mark was removed.
+func StripUnavailableChanged(v any) (any, bool) {
+	return strip(v)
+}
+
+// StripUnavailableMap is StripUnavailable for a map (nil stays nil).
+func StripUnavailableMap(m map[string]any) map[string]any {
+	out, _ := strip(m)
+	if r, ok := out.(map[string]any); ok {
+		return r
 	}
+	return m
+}
+
+// strip returns v without marks and whether anything was removed; v itself
+// is never changed.
+func strip(v any) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(x))
+		var out map[string]any
 		for k, item := range x {
-			if k == UnavailableKey {
+			s, changed := strip(item)
+			if !changed && k != UnavailableKey {
 				continue
 			}
-			out[k] = StripUnavailable(item)
+			if out == nil {
+				out = make(map[string]any, len(x))
+				for k2, item2 := range x {
+					out[k2] = item2
+				}
+			}
+			if k == UnavailableKey {
+				delete(out, k)
+			} else {
+				out[k] = s
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case []any:
-		out := make([]any, len(x))
+		var out []any
 		for i, item := range x {
-			out[i] = StripUnavailable(item)
+			s, changed := strip(item)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = make([]any, len(x))
+				copy(out, x)
+			}
+			out[i] = s
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	}
-	return v
+	return v, false
 }

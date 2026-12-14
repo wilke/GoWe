@@ -29,6 +29,11 @@ type ExecuteOptions struct {
 	// loadcontents.UnavailableKey: the expression fails only if it reads
 	// that File's contents (cwlexpr.ErrContentsUnavailable).
 	Files *serverfs.Policy
+
+	// Unavailable is set by a caller whose inputs may hold Files marked
+	// loadcontents.UnavailableKey (decided once per step); a mark made by
+	// this tool's own loadContents is seen without it.
+	Unavailable bool
 }
 
 // Execute evaluates a CWL ExpressionTool and returns its outputs.
@@ -59,6 +64,7 @@ func Execute(tool *cwl.ExpressionTool, inputs map[string]any, opts ExecuteOption
 	}
 
 	// Apply loadContents for inputs that have it enabled.
+	marked := opts.Unavailable
 	for inputID, inputDef := range tool.Inputs {
 		if inputDef.LoadContents {
 			if val, exists := processedInputs[inputID]; exists && val != nil {
@@ -67,12 +73,13 @@ func Execute(tool *cwl.ExpressionTool, inputs map[string]any, opts ExecuteOption
 					return nil, fmt.Errorf("input %s: %w", inputID, err)
 				}
 				processedInputs[inputID] = loaded
+				marked = marked || loadcontents.HasUnavailable(loaded)
 			}
 		}
 	}
 
 	// Create expression context with processed inputs.
-	ctx := cwlexpr.NewContext(processedInputs)
+	ctx := cwlexpr.NewContext(processedInputs).WithUnavailable(marked)
 	evaluator := cwlexpr.NewEvaluator(opts.ExpressionLib)
 
 	// Evaluate the expression.
@@ -108,7 +115,8 @@ func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			} else if p, ok := v["location"].(string); ok {
 				path = p
 			}
-			if path == "" || loadcontents.IsUnavailable(v) {
+			// A marked File is judged again (the mark is never trusted).
+			if path == "" {
 				return value, nil
 			}
 
@@ -131,7 +139,7 @@ func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 				data, err = loadcontents.Read(files, path)
 			}
 			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) || loadcontents.HasContents(v) {
+				if errors.Is(err, fs.ErrNotExist) || loadcontents.HasContents(v) || loadcontents.IsUnavailable(v) {
 					return value, nil // Return unchanged if it does not exist.
 				}
 				marked := make(map[string]any, len(v)+1)
@@ -148,7 +156,9 @@ func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			// Create a new map with contents field.
 			result := make(map[string]any, len(v)+1)
 			for k, val := range v {
-				result[k] = val
+				if k != loadcontents.UnavailableKey {
+					result[k] = val
+				}
 			}
 			result["contents"] = string(data)
 			return result, nil

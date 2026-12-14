@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
@@ -1329,7 +1330,7 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 		task.MaxRetries = task.RetryCount
 	}
 	if req.Outputs != nil {
-		task.Outputs = req.Outputs
+		task.Outputs = loadcontents.StripUnavailableMap(req.Outputs) // never recorded with a mark
 	}
 	// nil on an old worker (version skew: the field is simply absent from its
 	// JSON body) leaves the columns NULL, same as a worker attempt that never

@@ -56,10 +56,16 @@ func ResolveTaskInputs(
 	}
 
 	// Use shared resolution logic.
-	resolved, err := stepinput.ResolveInputs(inputs, submissionInputs, stepOutputs, stepinput.Options{
+	opts := stepinput.Options{
 		ExpressionLib: expressionLib,
 		Files:         files,
-	})
+	}
+	if task.SubmissionID != "" {
+		// File literals of step defaults go to the submission's private
+		// directory (literalDir).
+		opts.LiteralDir = func() (string, error) { return literalDir(task.SubmissionID) }
+	}
+	resolved, err := stepinput.ResolveInputs(inputs, submissionInputs, stepOutputs, opts)
 	if err != nil {
 		return fmt.Errorf("resolve inputs for task %s: %w", task.ID, err)
 	}
@@ -307,16 +313,26 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 // only from the files the policy allows (nil: none). A File the server
 // cannot load (not allowed, not a local file) is passed on marked
 // loadcontents.UnavailableKey (loadcontents.ApplyOrMark); a missing or too
-// large file leaves the input unchanged, as before.
-func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
-	if wf == nil || wf.RawCWL == "" {
-		return inputs
+// large file leaves the input unchanged, as before. inherited names inputs
+// treated as having loadContents (those a parent step listed for a child
+// submission). The second result holds every input loadContents applies to.
+func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy, inherited []string) (map[string]any, map[string]bool) {
+	withContents := make(map[string]bool)
+	for _, id := range inherited {
+		withContents[id] = true
 	}
-
-	p := parser.New(slog.Default())
-	graphDoc, err := p.ParseGraph([]byte(wf.RawCWL))
-	if err != nil || graphDoc.Workflow == nil {
-		return inputs
+	if wf != nil && wf.RawCWL != "" {
+		p := parser.New(slog.Default())
+		if graphDoc, err := p.ParseGraph([]byte(wf.RawCWL)); err == nil && graphDoc.Workflow != nil {
+			for inputID, inputDef := range graphDoc.Workflow.Inputs {
+				if inputDef.LoadContents {
+					withContents[inputID] = true
+				}
+			}
+		}
+	}
+	if len(withContents) == 0 {
+		return inputs, withContents
 	}
 
 	result := make(map[string]any)
@@ -324,10 +340,7 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		result[k] = v
 	}
 
-	for inputID, inputDef := range graphDoc.Workflow.Inputs {
-		if !inputDef.LoadContents {
-			continue
-		}
+	for inputID := range withContents {
 		val, exists := result[inputID]
 		if !exists || val == nil {
 			continue
@@ -343,5 +356,5 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		result[inputID] = processed
 	}
 
-	return result
+	return result, withContents
 }

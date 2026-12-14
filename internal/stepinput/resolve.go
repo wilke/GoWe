@@ -120,7 +120,8 @@ func ResolveInputs(
 
 		// Apply default if source resolved to nil.
 		if value == nil && inp.Default != nil {
-			value = resolveDefaultValueIn(inp.Default, opts.CWLDir, opts.LiteralDir)
+			// A mark in a default is never trusted.
+			value = resolveDefaultValueIn(loadcontents.StripUnavailable(inp.Default), opts.CWLDir, opts.LiteralDir)
 		}
 
 		resolved[inp.ID] = value
@@ -300,7 +301,8 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			if p, ok := v["location"].(string); ok && p != "" {
 				candidates = append(candidates, p)
 			}
-			if len(candidates) == 0 || loadcontents.IsUnavailable(v) {
+			// A marked File is judged again (the mark is never trusted).
+			if len(candidates) == 0 {
 				return value, nil
 			}
 
@@ -325,7 +327,7 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 				}
 			}
 			if err != nil {
-				if unreadable && !loadcontents.HasContents(v) {
+				if unreadable && !loadcontents.HasContents(v) && !loadcontents.IsUnavailable(v) {
 					marked := make(map[string]any, len(v)+1)
 					for k, val := range v {
 						marked[k] = val
@@ -342,6 +344,9 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			// Create a new map with contents field.
 			result := make(map[string]any, len(v)+1)
 			for k, val := range v {
+				if k == loadcontents.UnavailableKey {
+					continue
+				}
 				result[k] = val
 			}
 			result["contents"] = string(data)
@@ -402,13 +407,17 @@ func evaluateValueFromExpressions(
 		inputsCtx[k] = v
 	}
 
+	// Files whose loadContents the server did not apply are looked for
+	// once for all the step's expressions.
+	marked := loadcontents.HasUnavailable(inputsCtx)
+
 	// Evaluate each valueFrom expression.
 	for _, inp := range inputs {
 		if inp.ValueFrom == "" {
 			continue
 		}
 		self := resolved[inp.ID]
-		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self)
+		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self).WithUnavailable(marked)
 		evaluated, err := evaluator.Evaluate(inp.ValueFrom, ctx)
 		if err != nil {
 			return fmt.Errorf("input %s valueFrom: %w", inp.ID, err)
