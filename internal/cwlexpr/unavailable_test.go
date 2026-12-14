@@ -37,6 +37,22 @@ func TestEvaluate_UnavailableContents(t *testing.T) {
 		{"$(Object.assign({}, inputs.f).basename)", true, nil},
 		{"${ var c = {...inputs.f}; return c.basename; }", true, nil},
 		{"${ var r = []; for (var k in inputs.f) { r.push(inputs.f[k]); } return r.length; }", true, nil},
+		{"$(Object.entries(inputs.f).length)", true, nil},
+		{"$(Object.values(inputs.f).length)", true, nil},
+		{"$(Object.getOwnPropertyDescriptor(inputs.f, 'contents') !== undefined)", true, nil},
+		{"$(inputs.f.contents.length)", true, nil},
+		{"${ var f = inputs.f; return f['cont' + 'ents']; }", true, nil},
+		{"${ inputs.f.contents = 'x'; inputs.f['" + loadcontents.UnavailableKey + "'] = false; return Object.keys(inputs.f).sort().join(','); }", false, func(v any) bool { return v == "basename,class,contents" }},
+		{"${ inputs.f['" + loadcontents.UnavailableKey + "'] = false; delete inputs.f['" + loadcontents.UnavailableKey + "']; return inputs.f; }", false, isMarked},
+		{"${ inputs.f.basename = 'b.txt'; return inputs.f; }", false, func(v any) bool {
+			m, _ := v.(map[string]any)
+			return isMarked(v) && m["basename"] == "b.txt" && len(m) == 3
+		}},
+		{"${ inputs.list[0].basename = 'b.txt'; return inputs.list; }", false, func(v any) bool {
+			l, _ := v.([]any)
+			return len(l) == 1 && isMarked(l[0])
+		}},
+		{"$(inputs['" + loadcontents.UnavailableKey + "'] === undefined && inputs.f['" + loadcontents.UnavailableKey + "'] === undefined)", false, func(v any) bool { return v == true }},
 		{"$(inputs.f.basename)", false, func(v any) bool { return v == "a.txt" }},
 		{"$(inputs.n + 1)", false, func(v any) bool { return v == int64(3) }},
 		{"$('contents' in inputs.f)", false, func(v any) bool { return v == true }},
@@ -117,7 +133,8 @@ func TestEvaluate_UnavailableInterpolation(t *testing.T) {
 	}
 }
 
-// Writes through the guard reach the Go values, as without it.
+// Writes under the guard behave as without it: seen by the script and in
+// its result.
 func TestEvaluate_UnavailableWrites(t *testing.T) {
 	inputs := map[string]any{"rec": map[string]any{"a": 1}, "list": []any{"x"}}
 	got, err := NewEvaluator(nil).Evaluate("${ inputs.list.push('y'); inputs.rec.b = inputs.list; return inputs.rec; }",
@@ -186,3 +203,18 @@ func benchmarkEvaluate(b *testing.B, marked bool) {
 
 func BenchmarkEvaluate_10kFiles_NoMark(b *testing.B)  { benchmarkEvaluate(b, false) }
 func BenchmarkEvaluate_10kFiles_OneMark(b *testing.B) { benchmarkEvaluate(b, true) }
+
+func benchmarkMapPaths(b *testing.B, marked bool) {
+	inputs := bigInputs(10000, marked)
+	ev := NewEvaluator(nil)
+	ctx := NewContext(inputs).WithUnavailable(marked)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ev.Evaluate("$(inputs.files.map(function(f) { return f.path; }))", ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEvaluate_10kFilesMapPath_NoMark(b *testing.B)  { benchmarkMapPaths(b, false) }
+func BenchmarkEvaluate_10kFilesMapPath_OneMark(b *testing.B) { benchmarkMapPaths(b, true) }

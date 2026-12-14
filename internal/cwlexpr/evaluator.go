@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/dop251/goja"
+	"github.com/me/gowe/internal/loadcontents"
 )
 
 // Evaluator evaluates CWL expressions using a JavaScript runtime.
@@ -30,7 +31,7 @@ func NewEvaluator(expressionLib []string) *Evaluator {
 }
 
 // setupVM creates and initializes a new JavaScript VM with the expression library.
-func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
+func (e *Evaluator) setupVM(ctx *Context, g *unavailableGuard) (*goja.Runtime, error) {
 	vm := goja.New()
 	vm.SetMaxCallStackSize(MaxCallStackSize)
 
@@ -44,7 +45,12 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 	// Set up context variables as lazy views that keep script writes in the
 	// VM (see jsBridge).
 	b := newJSBridge(vm)
-	if err := vm.Set("inputs", b.value(ctx.Inputs)); err != nil {
+	b.guard = g
+	inputs := b.value(ctx.Inputs)
+	if g != nil {
+		g.setInputs(inputs)
+	}
+	if err := vm.Set("inputs", inputs); err != nil {
 		return nil, fmt.Errorf("set inputs: %w", err)
 	}
 	if err := vm.Set("self", b.value(ctx.Self)); err != nil {
@@ -79,7 +85,22 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 //
 // Returns the evaluated value. A result that is cyclic, nested deeper than
 // MaxResultDepth or larger than MaxResultNodes is refused with an error.
-func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) {
+// With Context.Unavailable, a read of the contents of a File whose contents
+// the server did not load fails the evaluation (ContentsUnavailableError),
+// also when the expression caught the exception.
+func (e *Evaluator) Evaluate(expr string, ctx *Context) (any, error) {
+	if ctx == nil || !ctx.Unavailable {
+		return e.evaluate(expr, ctx, nil)
+	}
+	g := &unavailableGuard{}
+	result, err := e.evaluate(expr, ctx, g)
+	if gerr := g.err(); gerr != nil {
+		return nil, gerr
+	}
+	return result, err
+}
+
+func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (result any, err error) {
 	// goja reports a JavaScript exception raised outside RunString (a getter
 	// called while the result is exported) as a Go panic.
 	defer func() {
@@ -107,7 +128,7 @@ func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) 
 		return unescapeString(expr), nil
 	}
 
-	vm, err := e.setupVM(ctx)
+	vm, err := e.setupVM(ctx, g)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +171,11 @@ func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) 
 			if err != nil {
 				return nil, err
 			}
-			return toString(result) + remaining, nil
+			text, err := textOf(result)
+			if err != nil {
+				return nil, err
+			}
+			return text + remaining, nil
 		}
 	}
 
@@ -283,9 +308,15 @@ func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, er
 					if backslashStart == 0 && j == len(expr) && result.Len() == 0 {
 						isSole = true
 						soleValue = exported
+						i = j
+						continue
 					}
 
-					result.WriteString(toString(exported))
+					text, err := textOf(exported)
+					if err != nil {
+						return nil, err
+					}
+					result.WriteString(text)
 					i = j
 				} else {
 					// Code block ${...} - handled by Evaluate() before this
@@ -364,7 +395,7 @@ func (e *Evaluator) EvaluateString(expr string, ctx *Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return toString(val), nil
+	return textOf(val)
 }
 
 // EvaluateInt evaluates an expression that should return an integer.
@@ -596,6 +627,16 @@ func IsSoleExpression(s string) bool {
 		return false
 	}
 	return false
+}
+
+// textOf is toString for a value an expression turns into text: a File
+// whose contents the server did not load cannot be, as JSON.stringify of it
+// fails in the expression.
+func textOf(v any) (string, error) {
+	if loadcontents.HasUnavailable(v) {
+		return "", &ContentsUnavailableError{}
+	}
+	return toString(v), nil
 }
 
 // toString converts any value to a string representation.

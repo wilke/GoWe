@@ -446,6 +446,85 @@ func TestMarks_ScatterValueFrom(t *testing.T) {
 	})
 }
 
+// A cyclic expression result fails the step, also with a File whose
+// contents the server did not load in the step (the evaluations then run
+// guarded and the results are searched for marks): a valueFrom, a scatter
+// valueFrom and an ExpressionTool.
+func TestMarks_CyclicResultFailsStep(t *testing.T) {
+	root, inside, outside := lcFiles(t)
+	const cyclic = `'${ var o = {}; o.s = o; o.f = inputs.f; return o; }'`
+	doc := func(scatter bool, run string) string {
+		sc, xType := "", "Any?"
+		fIn, fType := "f", "File"
+		if scatter {
+			sc = "\n        scatter: f"
+			fType = "File[]"
+		}
+		return `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: ScatterFeatureRequirement
+      - class: StepInputExpressionRequirement
+      - class: InlineJavascriptRequirement
+    inputs:
+      f:
+        type: ` + fType + `
+        loadContents: true
+    outputs: []
+    steps:
+      s:
+        run: "#` + run + `"` + sc + `
+        in:
+          f: ` + fIn + `
+          x:
+            valueFrom: ` + cyclic + `
+        out: []
+  - id: tool
+    class: CommandLineTool
+    baseCommand: cat
+    inputs:
+      f: File
+      x: ` + xType + `
+    outputs: []
+  - id: expr
+    class: ExpressionTool
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs:
+      f: File
+      x: Any?
+    outputs:
+      out: Any
+    expression: ` + strings.Replace(cyclic, "return o;", `return {"out": o};`, 1) + `
+`
+	}
+	for _, tc := range []struct {
+		name    string
+		doc     string
+		inputs  map[string]any
+		fromVal bool
+	}{
+		{"valueFrom", doc(false, "tool"), map[string]any{"f": lcFile(outside)}, true},
+		{"scatter valueFrom", doc(true, "tool"), map[string]any{"f": []any{lcFile(inside), lcFile(outside)}}, true},
+		{"expression tool", strings.Replace(doc(false, "expr"), "valueFrom: "+cyclic, "valueFrom: $(1)", 1), map[string]any{"f": lcFile(outside)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := lcSched(t, root)
+			queueOnlyWorkerExecutor(sched, sched.store)
+			subID := registerGraphWorkflowInputsAs(t, sched.store, tc.doc, tc.inputs, nil, "mallory")
+			got := runToTerminal(t, sched, sched.store, subID, 5)
+			si := getStepInstancesByStep(t, sched.store, subID)["s"]
+			if got.State != model.SubmissionStateFailed || si.State != model.StepStateFailed || !strings.Contains(si.Error, "cyclic") {
+				t.Errorf("submission %s, step %s %q; want both FAILED naming the cycle", got.State, si.State, si.Error)
+			}
+			assertNoSecret(t, sched, subID)
+		})
+	}
+}
+
 // ResolveTaskInputs writes a step default's file literal into the
 // submission's private literal directory, not a shared one.
 func TestResolveTaskInputs_DefaultLiteralPrivateDir(t *testing.T) {

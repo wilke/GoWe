@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/dop251/goja"
+	"github.com/me/gowe/internal/loadcontents"
 )
 
 // jsBridge hands the caller's Go data (inputs, self, runtime) to the VM.
@@ -30,6 +31,9 @@ type jsBridge struct {
 	// every new write).
 	written map[goKey]struct{}
 	reach   map[goKey]bool
+	// guard is set when Context.Unavailable is: views of Files marked
+	// loadcontents.UnavailableKey then guard their contents (unavailable.go).
+	guard *unavailableGuard
 }
 
 // goKey identifies a Go map or non-empty slice. A map's pointer is unique
@@ -135,6 +139,9 @@ func (b *jsBridge) value(v any) goja.Value {
 	if rv.Kind() == reflect.Map {
 		lo := &lazyObject{viewBase: base}
 		lo.m, lo.fast = v.(map[string]any)
+		if b.guard != nil && lo.fast {
+			lo.marked = loadcontents.IsUnavailable(lo.m)
+		}
 		o = b.vm.NewDynamicObject(lo)
 	} else {
 		la := &lazyArray{viewBase: base, n: rv.Len(), origLen: rv.Len()}
@@ -319,6 +326,7 @@ type lazyObject struct {
 	viewBase
 	m       map[string]any // the source, when it is a map[string]any
 	fast    bool
+	marked  bool                  // under a guard: a File marked loadcontents.UnavailableKey
 	vals    map[string]goja.Value // views read and values written
 	deleted map[string]bool
 }
@@ -339,6 +347,11 @@ func (o *lazyObject) origGet(key string) (any, bool) {
 }
 
 func (o *lazyObject) Get(key string) goja.Value {
+	if o.marked {
+		if v, handled := o.guardGet(key); handled {
+			return v
+		}
+	}
 	if v, ok := o.vals[key]; ok {
 		return v
 	}
@@ -359,6 +372,9 @@ func (o *lazyObject) Get(key string) goja.Value {
 }
 
 func (o *lazyObject) Set(key string, val goja.Value) bool {
+	if o.marked && guardedKey(key) {
+		return false
+	}
 	if o.vals == nil {
 		o.vals = make(map[string]goja.Value)
 	}
@@ -369,6 +385,9 @@ func (o *lazyObject) Set(key string, val goja.Value) bool {
 }
 
 func (o *lazyObject) Has(key string) bool {
+	if o.marked && guardedKey(key) {
+		return key == "contents"
+	}
 	if _, ok := o.vals[key]; ok {
 		return true
 	}
@@ -377,6 +396,9 @@ func (o *lazyObject) Has(key string) bool {
 }
 
 func (o *lazyObject) Delete(key string) bool {
+	if o.marked && guardedKey(key) {
+		return key != "contents"
+	}
 	delete(o.vals, key)
 	if o.deleted == nil {
 		o.deleted = make(map[string]bool)
@@ -405,6 +427,9 @@ func (o *lazyObject) Keys() []string {
 		if _, inOrig := o.origGet(k); !inOrig {
 			keys = append(keys, k)
 		}
+	}
+	if o.marked {
+		keys = guardKeys(keys)
 	}
 	sort.Strings(keys)
 	return keys
