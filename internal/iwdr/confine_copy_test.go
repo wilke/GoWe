@@ -209,7 +209,7 @@ func TestStageFileLiteralBasenameNotPlain(t *testing.T) {
 			_, _ = Stage(iwdTool(false, item), map[string]any{"f": lit()}, workDir, opts)
 			if _, err := os.Lstat(escaped); err == nil {
 				_ = os.Remove(escaped)
-				t.Skip("TODO: a file literal's non-plain basename is refused by internal/fileliteral on another branch; remove this skip once it is merged")
+				t.Errorf("%v: a file literal with a non-plain basename was written outside the task directories", entry)
 			}
 		}
 	})
