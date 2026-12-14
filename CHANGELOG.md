@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.40.2](https://github.com/wilke/GoWe/compare/v0.40.1...v0.40.2) (2026-12-14)
+
+
+### Security
+
+* confine InitialWorkDirRequirement entries and container arguments ([#426](https://github.com/wilke/GoWe/issues/426)) ([54890ad](https://github.com/wilke/GoWe/commit/54890addb36ca18868b2018484ae06b3d31bb007))
+* confine stage-in to the task directory ([#424](https://github.com/wilke/GoWe/issues/424)) ([81536c2](https://github.com/wilke/GoWe/commit/81536c2b1ba992c135e3e262d28b95e6f61537f3))
+* write expression outputs only inside their output directory ([#427](https://github.com/wilke/GoWe/issues/427)) ([881798a](https://github.com/wilke/GoWe/commit/881798a12ece4c47f0fc4c96cebeccfd8d17b391))
+
 ## [0.40.1](https://github.com/wilke/GoWe/compare/v0.40.0...v0.40.1) (2026-12-13)
 
 
