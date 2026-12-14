@@ -917,6 +917,16 @@ func resolveStepRuns(steps map[string]any, baseDir string, graph *[]any, toolIDs
 		if err := yaml.Unmarshal(toolData, &toolDoc); err != nil {
 			return fmt.Errorf("step %q: parse tool %q: %w", stepName, runRef, err)
 		}
+		// Resolve the tool's own $import/$include directives, relative to
+		// the tool file: the server parses only self-contained documents.
+		resolvedTool, err := resolveImports(toolDoc, filepath.Dir(toolPath))
+		if err != nil {
+			return fmt.Errorf("step %q: resolve imports in %q: %w", stepName, runRef, err)
+		}
+		toolDoc, ok = resolvedTool.(map[string]any)
+		if !ok {
+			return fmt.Errorf("step %q: tool %q is not a mapping", stepName, runRef)
+		}
 
 		// Assign an ID to the tool (use filename without extension).
 		toolID := strings.TrimSuffix(filepath.Base(runRef), filepath.Ext(runRef))
