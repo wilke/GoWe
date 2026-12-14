@@ -38,10 +38,16 @@ type wsStagerInterface interface {
 	WithToken(token string) *staging.WorkspaceStager
 }
 
+// wsStageParent holds one directory per submission for its pre-staged
+// ws:// inputs; it is created private to the server (ensurePrivateDir).
+func wsStageParent() string {
+	return filepath.Join(os.TempDir(), "gowe-ws-stage")
+}
+
 // wsStageDir is the directory prestageWorkspaceInputs stages a submission's
 // ws:// inputs into.
 func wsStageDir(subID string) string {
-	return filepath.Join(os.TempDir(), "gowe-ws-stage", subID)
+	return filepath.Join(wsStageParent(), subID)
 }
 
 // SetWorkspaceStager configures server-side workspace staging.
@@ -117,9 +123,20 @@ func (l *Loop) prestageWorkspaceInputs(ctx context.Context, affected map[string]
 		}
 
 		// Create a per-submission staging directory.
+		// Its parent must be a directory private to the server account
+		// (checkPrivateDir); otherwise the pre-stage fails like a failed
+		// download, bounded by prestageFailThreshold.
 		stageDir := wsStageDir(sub.ID)
-		if err := os.MkdirAll(stageDir, 0o755); err != nil {
-			l.logger.Error("create ws stage dir", "submission_id", sub.ID, "error", err)
+		dirErr := ensurePrivateDir(wsStageParent())
+		if dirErr == nil {
+			dirErr = os.MkdirAll(stageDir, 0o700)
+		}
+		if dirErr != nil {
+			l.logger.Error("create ws stage dir", "submission_id", sub.ID, "error", dirErr)
+			l.prestageFailures[sub.ID]++
+			if attempts := l.prestageFailures[sub.ID]; attempts >= prestageFailThreshold {
+				l.failPrestage(ctx, sub, wsLocations[0], fmt.Errorf("stage directory: %w", dirErr), attempts)
+			}
 			continue
 		}
 

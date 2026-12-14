@@ -8,13 +8,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 )
 
 // The scheduler applies loadContents to the files of a submitter who may not
 // use a server host executor only below the roots it was given
-// (SetLoadContentsRoots) and the submission's workspace stage directories.
+// (SetServerFileRoots) and the submission's workspace stage directories.
 
 const lcSecret = "lc-outside-secret-7f3a"
 
@@ -45,7 +45,7 @@ func lcSched(t *testing.T, roots ...string) *Loop {
 	sched, _ := testSetup(t)
 	sched.config.MaxRetries = 0
 	sched.SetHostExecutorPolicy(testHostPolicy)
-	sched.SetLoadContentsRoots(roots)
+	sched.SetServerFileRoots(roots)
 	return sched
 }
 
@@ -139,8 +139,8 @@ func TestLoadContents_ExpressionToolInput(t *testing.T) {
 			runToTerminal(t, sched, sched.store, subID, 5)
 			si := getStepInstancesByStep(t, sched.store, subID)["s"]
 			if tt.wantOut == "" {
-				if si.State != model.StepStateFailed || !strings.Contains(si.Error, loadcontents.ErrNotPermitted.Error()) {
-					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, loadcontents.ErrNotPermitted)
+				if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
 				}
 			} else if si.State != model.StepStateCompleted || si.Outputs["out"] != tt.wantOut {
 				t.Errorf("step = %s %q outputs %v, want COMPLETED out=%q", si.State, si.Error, si.Outputs, tt.wantOut)
@@ -262,8 +262,8 @@ func TestLoadContents_StepInputValueFrom(t *testing.T) {
 			t.Fatal(err)
 		}
 		si := getStepInstancesByStep(t, sched.store, subID)["s"]
-		if si.State != model.StepStateFailed || !strings.Contains(si.Error, loadcontents.ErrNotPermitted.Error()) {
-			t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, loadcontents.ErrNotPermitted)
+		if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+			t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
 		}
 		if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
 			t.Errorf("tasks = %d, want none", len(tasks))
@@ -348,8 +348,8 @@ func TestLoadContents_StepOutputFile(t *testing.T) {
 			runToTerminal(t, sched, sched.store, subID, 6)
 			si := getStepInstancesByStep(t, sched.store, subID)["s"]
 			if tc.wantOut == "" {
-				if si.State != model.StepStateFailed || !strings.Contains(si.Error, loadcontents.ErrNotPermitted.Error()) {
-					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, loadcontents.ErrNotPermitted)
+				if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
 				}
 			} else if si.State != model.StepStateCompleted || si.Outputs["out"] != tc.wantOut {
 				t.Errorf("step = %s %q outputs %v, want COMPLETED out=%q", si.State, si.Error, si.Outputs, tc.wantOut)
@@ -378,6 +378,10 @@ func TestLoadContentsPolicy_WorkspaceStageRoots(t *testing.T) {
 	}
 	child := &model.Submission{ID: "sub_lc_child", SubmittedBy: "mallory", ParentTaskID: proxy.ID}
 
+	t.Setenv("TMPDIR", t.TempDir())
+	if err := ensurePrivateDir(wsStageParent()); err != nil {
+		t.Fatal(err)
+	}
 	write := func(subID string) string {
 		dir := wsStageDir(subID)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -394,16 +398,153 @@ func TestLoadContentsPolicy_WorkspaceStageRoots(t *testing.T) {
 	childFile := write(child.ID)
 	otherFile := write("sub_lc_other")
 
-	files := sched.loadContentsPolicy(ctx, child)
+	files := sched.serverFilePolicy(ctx, child)
 	for _, p := range []string{parentFile, childFile} {
-		if _, err := files.Read(p); err != nil {
+		if _, err := files.ReadLimited(p, 100); err != nil {
 			t.Errorf("Read(%s) = %v, want allowed", p, err)
 		}
 	}
-	if _, err := files.Read(otherFile); err == nil {
+	if _, err := files.ReadLimited(otherFile, 100); err == nil {
 		t.Errorf("another submission's stage directory must not be readable")
 	}
-	if _, err := sched.loadContentsPolicy(ctx, parent).Read(childFile); err == nil {
+	if _, err := sched.serverFilePolicy(ctx, parent).ReadLimited(childFile, 100); err == nil {
 		t.Errorf("a child's stage directory must not be readable for its parent")
+	}
+}
+
+// A stage or output parent directory that is not the server's own private
+// directory is never used: not as a root, not to write into.
+func TestCheckPrivateDir(t *testing.T) {
+	base := t.TempDir()
+	open := filepath.Join(base, "open")
+	if err := os.Mkdir(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateDir(open); err != nil {
+		t.Fatalf("own directory: %v", err)
+	}
+	if info, _ := os.Stat(open); info.Mode().Perm() != 0o700 {
+		t.Errorf("mode = %v, want 0700", info.Mode().Perm())
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(open, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, file, filepath.Join(base, "missing")} {
+		if err := checkPrivateDir(p); err == nil {
+			t.Errorf("checkPrivateDir(%s) = nil, want refusal", p)
+		}
+	}
+	if err := ensurePrivateDir(link); err == nil {
+		t.Error("ensurePrivateDir(symlink) = nil, want refusal")
+	}
+	if os.Geteuid() != 0 {
+		// A directory of another account (only root can create one here):
+		// "/" stands in for it.
+		if err := checkPrivateDir("/"); err == nil {
+			t.Error("checkPrivateDir(/) = nil, want refusal (not owned by this account)")
+		}
+	}
+}
+
+// Pre-staging refuses a stage parent that is a symlink (pre-created by
+// someone else): nothing is written through it and the pre-stage fails;
+// such a parent is not a root either.
+func TestPrestage_RefusesForeignStageParent(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(tmp, "gowe-ws-stage")); err != nil {
+		t.Fatal(err)
+	}
+	l, st := testSetup(t)
+	l.SetHostExecutorPolicy(testHostPolicy)
+	l.SetWorkspaceStager(unreachableStager())
+	ctx := context.Background()
+	subID := wsInputSubmission(t, st)
+	for i := 0; i < prestageFailThreshold; i++ {
+		if err := l.prestageWorkspaceInputs(ctx, map[string]bool{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.GetSubmission(ctx, subID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != model.SubmissionStateFailed || got.Error == nil || !strings.Contains(got.Error.Message, "stage directory") {
+		t.Errorf("submission = %s %+v, want FAILED naming the stage directory", got.State, got.Error)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Errorf("files were written through the foreign parent: %v", entries)
+	}
+	p := l.serverFilePolicy(ctx, got)
+	staged := filepath.Join(elsewhere, subID, "x")
+	if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ReadLimited(filepath.Join(wsStageDir(subID), "x"), 10); err != serverfs.ErrNotPermitted {
+		t.Errorf("read through a foreign stage parent = %v, want ErrNotPermitted", err)
+	}
+}
+
+// A refusal reaches the user as one fixed text, whatever the reason; a file
+// below a root that does not exist is not a refusal.
+func TestLoadContents_RefusalTextIsFixed(t *testing.T) {
+	root, _, outside := lcFiles(t)
+	dead := filepath.Join(root, "dead")
+	if err := os.Symlink(filepath.Join(filepath.Dir(outside), "no-such-file"), dead); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{outside, dead, filepath.Join(filepath.Dir(outside), "no-such-file")} {
+		sched := lcSched(t, root)
+		subID := registerGraphWorkflowInputsAs(t, sched.store, lcExprCWL,
+			map[string]any{"f": lcFile(path)}, nil, "mallory")
+		runToTerminal(t, sched, sched.store, subID, 5)
+		si := getStepInstancesByStep(t, sched.store, subID)["s"]
+		want := "expression tool: input f: " + serverfs.ErrNotPermitted.Error()
+		if si.Error != want {
+			t.Errorf("%s: step error = %q, want %q", path, si.Error, want)
+		}
+	}
+	sched := lcSched(t, root)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcExprCWL,
+		map[string]any{"f": lcFile(filepath.Join(root, "missing.txt"))}, nil, "mallory")
+	runToTerminal(t, sched, sched.store, subID, 5)
+	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+		t.Errorf("missing file below a root: step error = %q, want no refusal", si.Error)
+	}
+}
+
+// An ExpressionTool output naming a file outside the roots gets no size or
+// checksum (no content oracle); one below a root does.
+func TestExpressionToolOutput_FileMetadata(t *testing.T) {
+	root, inside, outside := lcFiles(t)
+	for _, tc := range []struct {
+		name, path string
+		wantMeta   bool
+	}{
+		{"outside a root", outside, false},
+		{"below a root", inside, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := lcSched(t, root)
+			subID := registerGraphWorkflowInputsAs(t, sched.store, lcStepOutputCWL,
+				map[string]any{"p": tc.path}, nil, "mallory")
+			runToTerminal(t, sched, sched.store, subID, 6)
+			si := getStepInstancesByStep(t, sched.store, subID)["mk"]
+			o, _ := si.Outputs["o"].(map[string]any)
+			_, hasSum := o["checksum"]
+			_, hasSize := o["size"]
+			if o == nil || hasSum != tc.wantMeta || hasSize != tc.wantMeta {
+				t.Errorf("mk output = %v (step %s %q), want metadata %v", si.Outputs, si.State, si.Error, tc.wantMeta)
+			}
+		})
 	}
 }

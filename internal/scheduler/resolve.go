@@ -9,6 +9,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/secondaryfiles"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/stepinput"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
@@ -30,7 +31,7 @@ func ResolveTaskInputs(
 	submissionInputs map[string]any,
 	tasksByStepID map[string]*model.Task,
 	expressionLib []string,
-	files *loadcontents.Policy,
+	files *serverfs.Policy,
 ) error {
 	// Build stepOutputs from completed upstream tasks.
 	stepOutputs := make(map[string]map[string]any)
@@ -305,7 +306,7 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 // This reads file contents into the File object's "contents" field (64KB limit per CWL spec),
 // only from the files the policy allows (nil: none). An input with a File it does
 // not allow is passed on without contents.
-func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *loadcontents.Policy) map[string]any {
+func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
 	if wf == nil || wf.RawCWL == "" {
 		return inputs
 	}
@@ -329,8 +330,8 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		if !exists || val == nil {
 			continue
 		}
-		processed, err := files.Process(val, cwlDir)
-		if errors.Is(err, loadcontents.ErrNotPermitted) {
+		processed, err := loadcontents.ProcessWith(files, val, cwlDir)
+		if errors.Is(err, serverfs.ErrNotPermitted) {
 			slog.Default().Warn("loadContents not applied on the server: the file is not one the server staged", "input_id", inputID)
 			continue
 		}

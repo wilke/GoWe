@@ -11,6 +11,7 @@ import (
 
 	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/cwl"
 )
 
@@ -24,7 +25,7 @@ type ExecuteOptions struct {
 
 	// Files decides which local files loadContents reads (nil: none). An
 	// input whose File it may not read fails the evaluation.
-	Files *loadcontents.Policy
+	Files *serverfs.Policy
 }
 
 // Execute evaluates a CWL ExpressionTool and returns its outputs.
@@ -90,8 +91,8 @@ func Execute(tool *cwl.ExpressionTool, inputs map[string]any, opts ExecuteOption
 // reading only the files the policy allows. This implements CWL's loadContents
 // feature for File objects. A File that cannot be read is left unchanged; a
 // File the policy does not allow, and that carries no contents yet, is an
-// error wrapping loadcontents.ErrNotPermitted.
-func applyLoadContents(value any, cwlDir string, files *loadcontents.Policy) (any, error) {
+// error wrapping serverfs.ErrNotPermitted.
+func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		// Check if this is a File object.
@@ -118,9 +119,9 @@ func applyLoadContents(value any, cwlDir string, files *loadcontents.Policy) (an
 			}
 
 			// Read up to 64 KiB of the file.
-			data, err := files.Read(path)
+			data, err := loadcontents.Read(files, path)
 			if err != nil {
-				if errors.Is(err, loadcontents.ErrNotPermitted) && !loadcontents.HasContents(v) {
+				if errors.Is(err, serverfs.ErrNotPermitted) && !loadcontents.HasContents(v) {
 					return nil, err
 				}
 				return value, nil // Return unchanged if we can't read.

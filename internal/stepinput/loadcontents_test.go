@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 )
 
 // A step input's loadContents reads only the files the policy allows. A File
@@ -23,7 +23,7 @@ func TestResolveInputs_LoadContentsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := func(p string) map[string]any { return map[string]any{"class": "File", "path": p} }
-	files := loadcontents.Confined(root)
+	files := serverfs.Confined(root)
 
 	tests := []struct {
 		name         string
@@ -51,7 +51,7 @@ func TestResolveInputs_LoadContentsPolicy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := ResolveInputs([]InputDef{tt.inp}, tt.wfInputs, tt.stepOutputs, Options{Files: files, ContentsNeeded: tt.needed})
 			if tt.wantErr {
-				if !errors.Is(err, loadcontents.ErrNotPermitted) {
+				if !errors.Is(err, serverfs.ErrNotPermitted) {
 					t.Fatalf("err = %v, want ErrNotPermitted", err)
 				}
 				return

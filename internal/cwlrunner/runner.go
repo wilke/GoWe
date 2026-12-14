@@ -25,6 +25,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/secondaryfiles"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
@@ -882,14 +883,14 @@ func (r *Runner) executeExpressionTool(tool *cwl.ExpressionTool, inputs map[stri
 	outputs, err := exprtool.Execute(tool, inputs, exprtool.ExecuteOptions{
 		ExpressionLib: expressionLib,
 		CWLDir:        r.cwlDir,
-		Files:         loadcontents.Unrestricted(),
+		Files:         serverfs.Unrestricted(),
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	// Materialize file/directory literals in outputs.
-	return fileliteral.MaterializeOutputs(outputs, r.OutDir)
+	return fileliteral.MaterializeOutputs(outputs, r.OutDir, serverfs.Unrestricted())
 }
 
 // executeSubWorkflow executes a nested workflow and returns its outputs.

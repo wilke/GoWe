@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 )
 
 func TestResolveSource_WorkflowInput(t *testing.T) {
@@ -257,7 +257,7 @@ func TestApplyLoadContents(t *testing.T) {
 		"class": "File",
 		"path":  testFile,
 	}
-	files := loadcontents.Confined(tmpDir)
+	files := serverfs.Confined(tmpDir)
 	result, _ := ApplyLoadContents(fileObj, "", files)
 	resultMap, ok := result.(map[string]any)
 	if !ok {
@@ -384,7 +384,7 @@ func TestResolveInputs_LoadContentsBeforeValueFrom(t *testing.T) {
 
 	resolved, err := ResolveInputs(inputs, workflowInputs, stepOutputs, Options{
 		CWLDir: tmpDir,
-		Files:  loadcontents.Confined(tmpDir),
+		Files:  serverfs.Confined(tmpDir),
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

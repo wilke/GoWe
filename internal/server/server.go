@@ -298,10 +298,10 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 
 	// The scheduler applies loadContents to the files of a submitter who
 	// may not use a server host executor only below the directories the
-	// server writes or already serves (loadContentsRoots). Without this
+	// server writes or already serves (serverFileRoots). Without this
 	// call it applies it to none of them.
-	if ls, ok := sched.(loadContentsRootsSetter); ok {
-		ls.SetLoadContentsRoots(s.loadContentsRoots())
+	if ls, ok := sched.(serverFileRootsSetter); ok {
+		ls.SetServerFileRoots(s.serverFileRoots())
 	}
 
 	// UI resume/recompute re-queue a FAILED task through the scheduler's

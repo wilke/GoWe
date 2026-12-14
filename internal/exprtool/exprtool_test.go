@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/cwl"
 )
 
@@ -26,22 +26,22 @@ func TestExecute_LoadContentsPolicy(t *testing.T) {
 		Inputs:     map[string]cwl.ToolInputParam{"f": {Type: "File", LoadContents: true}},
 		Expression: "${return {'out': inputs.f.contents};}",
 	}
-	run := func(path string, files *loadcontents.Policy) (map[string]any, error) {
+	run := func(path string, files *serverfs.Policy) (map[string]any, error) {
 		return Execute(tool, map[string]any{"f": map[string]any{"class": "File", "path": path}},
 			ExecuteOptions{Files: files})
 	}
 
-	if out, err := run(inside, loadcontents.Confined(root)); err != nil || out["out"] != "inside-ok" {
+	if out, err := run(inside, serverfs.Confined(root)); err != nil || out["out"] != "inside-ok" {
 		t.Errorf("below the root: %v, %v; want inside-ok", out, err)
 	}
-	out, err := run(outside, loadcontents.Confined(root))
-	if !errors.Is(err, loadcontents.ErrNotPermitted) {
+	out, err := run(outside, serverfs.Confined(root))
+	if !errors.Is(err, serverfs.ErrNotPermitted) {
 		t.Errorf("outside the root: %v, %v; want ErrNotPermitted", out, err)
 	}
-	if _, err := run(outside, nil); !errors.Is(err, loadcontents.ErrNotPermitted) {
+	if _, err := run(outside, nil); !errors.Is(err, serverfs.ErrNotPermitted) {
 		t.Errorf("no policy: %v, want ErrNotPermitted", err)
 	}
-	if out, err := run(outside, loadcontents.Unrestricted()); err != nil || out["out"] != "secret" {
+	if out, err := run(outside, serverfs.Unrestricted()); err != nil || out["out"] != "secret" {
 		t.Errorf("unrestricted (standalone runner): %v, %v; want secret", out, err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/me/gowe/internal/cwloutput"
 	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 )
 
 // InputDef represents a step input definition with all CWL semantics.
@@ -36,7 +37,7 @@ type Options struct {
 	SkipAllValueFrom bool     // Skip all valueFrom evaluation (used for scatter steps)
 
 	// Files decides which local files loadContents reads (nil: none).
-	Files *loadcontents.Policy
+	Files *serverfs.Policy
 	// ContentsNeeded: the step's tool is evaluated where it cannot load
 	// contents itself (an ExpressionTool), so a File loadContents may not
 	// read fails the resolution, as it does for an input with valueFrom.
@@ -270,9 +271,9 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 //
 // A File that cannot be read is left unchanged. A File the policy does not
 // allow, and that carries no contents yet, is also left unchanged and
-// reported with an error wrapping loadcontents.ErrNotPermitted; the returned
+// reported with an error wrapping serverfs.ErrNotPermitted; the returned
 // value then holds every other File processed.
-func ApplyLoadContents(value any, cwlDir string, files *loadcontents.Policy) (any, error) {
+func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		// Check if this is a File object.
@@ -302,16 +303,16 @@ func ApplyLoadContents(value any, cwlDir string, files *loadcontents.Policy) (an
 				if !filepath.IsAbs(path) && cwlDir != "" {
 					path = filepath.Join(cwlDir, path)
 				}
-				if data, err = files.Read(path); err == nil {
+				if data, err = loadcontents.Read(files, path); err == nil {
 					break
 				}
-				if errors.Is(err, loadcontents.ErrNotPermitted) {
+				if errors.Is(err, serverfs.ErrNotPermitted) {
 					denied = true
 				}
 			}
 			if err != nil {
 				if denied && !loadcontents.HasContents(v) {
-					return value, loadcontents.ErrNotPermitted
+					return value, serverfs.ErrNotPermitted
 				}
 				return value, nil // Return unchanged if we can't read.
 			}

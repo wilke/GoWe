@@ -427,18 +427,18 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, reqID string, dirP
 	respondOK(w, reqID, listing)
 }
 
-// loadContentsRootsSetter is the scheduler side of the loadContents roots
-// wiring (scheduler.Loop.SetLoadContentsRoots).
-type loadContentsRootsSetter interface {
-	SetLoadContentsRoots(roots []string)
+// serverFileRootsSetter is the scheduler side of the loadContents roots
+// wiring (scheduler.Loop.SetServerFileRoots).
+type serverFileRootsSetter interface {
+	SetServerFileRoots(roots []string)
 }
 
-// loadContentsRoots returns the directories below which the scheduler may
+// serverFileRoots returns the directories below which the scheduler may
 // apply loadContents to a submitter's files: with the file proxy enabled,
 // the local upload directory (files clients uploaded, e.g. by gowe run) and
 // the download directories (files any client may already download, such as
 // worker stage-out directories). None otherwise.
-func (s *Server) loadContentsRoots() []string {
+func (s *Server) serverFileRoots() []string {
 	cfg := s.fileUploadConfig
 	if cfg == nil || !cfg.Enabled {
 		return nil
