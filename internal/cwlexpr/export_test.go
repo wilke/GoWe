@@ -36,7 +36,7 @@ func TestEvaluate_RefusesUnwalkableResults(t *testing.T) {
 		{"100000 levels deep", `${ var a = []; for (var i = 0; i < 100000; i++) { a = [a]; } return a; }`, "deeper than"},
 		{"getter returning new objects forever", `${ ` + getterChain + ` return mk(); }`, "deeper than"},
 		{"getter chain in parameter reference", `$((function() { ` + getterChain + ` return mk(); })())`, "deeper than"},
-		{"getter chain before length", `$((function() { ` + getterChain + ` return mk(); })().length)`, "without 'length' field"},
+		{"getter chain before length", `$((function() { ` + getterChain + ` return mk(); })().length)`, "returned undefined"},
 		{"throwing getter", `${ var o = {}; Object.defineProperty(o, 'x', {enumerable: true, get: function() { throw new Error("boom"); }}); return o; }`, "boom"},
 		{"exponential DAG", `${ var o = {}; for (var i = 0; i < 60; i++) { o = {a: o, b: o}; } return o; }`, "more than"},
 		{"huge sparse array", `${ var a = []; a.length = 4000000000; return a; }`, "more than"},
@@ -171,8 +171,8 @@ func TestEvaluate_ScriptWritesStayInVM(t *testing.T) {
 	if _, err := eval.Evaluate(`${ Object.defineProperty(inputs, 'x', {get: function() { return 1; }}); return 1; }`, ctx); err == nil {
 		t.Error("accessor on inputs accepted")
 	}
-	// A nil inputs map reads as an empty object.
-	if got, err := eval.Evaluate(`$(inputs.x === undefined)`, NewContext(nil)); err != nil || got != true {
+	// A nil inputs map or self is null, as goja shows a nil map.
+	if got, err := eval.Evaluate(`$(inputs === null && self === null)`, NewContext(nil).WithSelf(map[string]any(nil))); err != nil || got != true {
 		t.Errorf("nil inputs: %v, %v", got, err)
 	}
 

@@ -21,16 +21,19 @@ const MaxResultDepth = 512
 // they appear, i.e. as a later recursive walker or the JSON encoder sees
 // it. It keeps a result whose shared parts expand exponentially
 // (o1 = {a: o0, b: o0}, o2 = {a: o1, b: o1}, ...) from hanging later
-// walkers. Caller data returned unchanged counts as one value the first time
-// it appears and with its full size every further time.
+// walkers. Caller data returned unchanged counts as one value when it is
+// free (see callerRef) and with its full size otherwise, so later walkers
+// see at most MaxResultNodes values plus the caller data's own size.
 const MaxResultNodes = 4_000_000
 
 // MaxCallStackSize bounds the JavaScript call depth (goja counts native
 // calls such as Array.prototype.map too), so that runaway recursion ends in
 // an error instead of growing memory and, through native calls, the Go
-// stack. Recursion through native calls costs time quadratic in depth in
-// goja (about 0.7 s to reach this limit, 4.4 s for 10,000), hence not more.
-const MaxCallStackSize = 4096
+// stack. A level of callback recursion (f calling [x].map(g), g calling f)
+// takes three frames, so this allows about 2,000 such levels. Recursion
+// through native calls costs time quadratic in depth in goja: about 1.7 s
+// to reach this limit, 3.0 s for 8,192 and 6.7 s for 12,288, hence not more.
+const MaxCallStackSize = 6144
 
 var (
 	reflectTypeMap        = reflect.TypeOf(map[string]any(nil))
@@ -54,10 +57,18 @@ type resultExporter struct {
 	path map[*goja.Object]struct{}
 	// done holds the objects already exported, for sharing.
 	done map[*goja.Object]exported
-	// refSeen holds the caller containers already returned once; sizes
-	// memoises their full sizes.
+	// refSeen holds the caller containers already returned; sizes memoises
+	// their full sizes.
 	refSeen map[goKey]bool
 	sizes   map[goKey]int
+	// Free caller references (see callerRef): the first one is kept in
+	// pending until a second appears; inside maps every container of the
+	// marked free ones to its free root.
+	anyFree    bool
+	pending    any
+	pendingKey goKey
+	inside     map[goKey]goKey
+	found      map[goKey]struct{} // markFree scratch, reused
 }
 
 type exported struct {
@@ -143,8 +154,16 @@ func (x *resultExporter) chargeRefs(r *refNode) error {
 	return nil
 }
 
-// callerRef exports caller data the script left unchanged: returned as is
-// without a walk the first time, charged with its full size after that.
+// callerRef exports caller data the script left unchanged, returned as is.
+//
+// A reference is free (one value) when it overlaps no other free one: it is
+// neither inside one nor contains one. Free references are thus disjoint
+// parts of the caller data and add at most its size to what later walkers
+// see; every other reference (the same value again, a part of a free one,
+// a value containing one) is charged with its full size. The first
+// reference costs nothing to check; the walks that decide overlap start
+// with the second distinct one and visit each caller container a bounded
+// number of times.
 func (x *resultExporter) callerRef(src any) (exported, error) {
 	if err := x.countNodes(1); err != nil {
 		return exported{}, err
@@ -154,9 +173,20 @@ func (x *resultExporter) callerRef(src any) (exported, error) {
 		return exported{val: src, size: 1}, nil
 	}
 	e := exported{val: src, size: 1, refs: &refNode{src: src}}
-	if !x.refSeen[key] {
-		x.refSeen[key] = true
-		return e, nil
+	seen := x.refSeen[key]
+	x.refSeen[key] = true
+	if !seen {
+		if !x.anyFree {
+			x.anyFree, x.pending, x.pendingKey = true, src, key
+			return e, nil
+		}
+		if x.pending != nil {
+			x.markFree(x.pendingKey, x.pending)
+			x.pending = nil
+		}
+		if _, in := x.inside[key]; !in && x.markFree(key, src) {
+			return e, nil
+		}
 	}
 	s, err := x.goSize(src)
 	if err != nil {
@@ -166,6 +196,73 @@ func (x *resultExporter) callerRef(src any) (exported, error) {
 		return exported{}, err
 	}
 	return e, nil
+}
+
+// markFree records every container of src as inside the free reference
+// root, unless one of them already is inside another free reference (then
+// nothing is recorded and it returns false).
+func (x *resultExporter) markFree(root goKey, src any) bool {
+	if x.inside == nil {
+		x.inside = make(map[goKey]goKey)
+	}
+	if x.found == nil {
+		x.found = make(map[goKey]struct{})
+	}
+	disjoint := x.markWalk(src)
+	if disjoint {
+		for k := range x.found {
+			x.inside[k] = root
+		}
+	}
+	// Clearing costs the map's capacity: drop a big one instead.
+	if len(x.found) > 1024 {
+		x.found = nil
+	} else {
+		clear(x.found)
+	}
+	return disjoint
+}
+
+// markWalk collects the containers of v into x.found, returning false as
+// soon as one is inside a free reference.
+func (x *resultExporter) markWalk(v any) bool {
+	switch v.(type) {
+	case nil, string, bool, int, int64, float64:
+		return true
+	}
+	key, ok := containerKey(reflect.ValueOf(v))
+	if !ok {
+		return true
+	}
+	if _, in := x.inside[key]; in {
+		return false
+	}
+	if _, done := x.found[key]; done {
+		return true
+	}
+	x.found[key] = struct{}{}
+	switch t := v.(type) {
+	case map[string]any:
+		for _, c := range t {
+			if !x.markWalk(c) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		for _, c := range t {
+			if !x.markWalk(c) {
+				return false
+			}
+		}
+		return true
+	}
+	disjoint := true
+	forEachChild(v, func(c any) bool {
+		disjoint = x.markWalk(c)
+		return disjoint
+	})
+	return disjoint
 }
 
 // goSize returns the number of values in caller data v, stopping as soon as

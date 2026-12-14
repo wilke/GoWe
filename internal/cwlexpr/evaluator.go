@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -83,11 +84,17 @@ func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) 
 	// called while the result is exported) as a Go panic.
 	defer func() {
 		if r := recover(); r != nil {
-			result, err = nil, fmt.Errorf("expression evaluation failed: %v", r)
+			result = nil
+			if rErr, ok := r.(error); ok {
+				err = fmt.Errorf("expression evaluation failed: %w", rErr)
+			} else {
+				err = fmt.Errorf("expression evaluation failed: %v", r)
+			}
 		}
+		// goja's overflow error has no message of its own.
 		var so *goja.StackOverflowError
 		if errors.As(err, &so) {
-			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d: %w", MaxCallStackSize, err)
+			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d", MaxCallStackSize)
 		}
 	}()
 	if expr == "" {
@@ -379,6 +386,10 @@ func (e *Evaluator) EvaluateInt(expr string, ctx *Context) (int64, error) {
 	}
 }
 
+// plainReference matches a property path such as inputs.files,
+// self[0].listing or inputs["a-b"].
+var plainReference = regexp.MustCompile(`^\s*[A-Za-z_$][\w$]*(\s*(\.\s*[A-Za-z_$][\w$]*|\[\s*(\d+|'[^'\\]*'|"[^"\\]*")\s*\]))*\s*$`)
+
 // validateLengthAccess validates that .length is only accessed on arrays, strings,
 // or objects with a 'length' property. CWL spec requires accessing .length on
 // other types to be an error, unlike JavaScript which silently returns undefined.
@@ -391,6 +402,13 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 	// Extract the base expression (everything before .length)
 	baseExpr := strings.TrimSuffix(exprCode, ".length")
 	if baseExpr == "" {
+		return nil
+	}
+
+	// The base is evaluated a second time here, so only a plain reference
+	// (no calls, no side effects) is checked; any other base whose value has
+	// no length still fails, as an expression returning undefined.
+	if !plainReference.MatchString(baseExpr) {
 		return nil
 	}
 

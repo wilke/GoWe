@@ -120,6 +120,9 @@ func (b *jsBridge) value(v any) goja.Value {
 	if !isContainer(rv) {
 		return b.vm.ToValue(v)
 	}
+	if rv.Kind() == reflect.Map && rv.IsNil() {
+		return goja.Null() // as goja shows a nil map
+	}
 	key, keyed := containerKey(rv)
 	if keyed {
 		if o, ok := b.seen[key]; ok {
@@ -169,12 +172,43 @@ func (b *jsBridge) clean(v *viewBase) bool {
 	if v.written || v.dirtyBelow {
 		return false
 	}
-	if len(b.written) == 0 {
+	if len(b.written) == 0 || v.writtenAreAncestors() {
 		return true
 	}
 	// A written view may sit below v's Go data without having been reached
 	// through v (self is inputs.f, the same map under two keys).
 	return !b.reachesWritten(v.src, make(map[goKey]bool))
+}
+
+// writtenAreAncestors reports whether every written view is one v was read
+// from (directly or further up). Such a view cannot also lie below v, as
+// caller data has no cycles (shared parts are fine), so no walk is needed:
+// the common case of a script writing to inputs and returning an input.
+func (v *viewBase) writtenAreAncestors() bool {
+	const maxChecked = 8
+	if len(v.b.written) > maxChecked {
+		return false
+	}
+	ancestors := make(map[goKey]bool)
+	var up func(*viewBase)
+	up = func(a *viewBase) {
+		for _, p := range append([]*viewBase{a.parent}, a.parents...) {
+			if p == nil || ancestors[p.key] {
+				continue
+			}
+			if p.keyed {
+				ancestors[p.key] = true
+			}
+			up(p)
+		}
+	}
+	up(v)
+	for k := range v.b.written {
+		if !ancestors[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *jsBridge) reachesWritten(v any, path map[goKey]bool) bool {
@@ -194,6 +228,10 @@ func (b *jsBridge) reachesWritten(v any, path map[goKey]bool) bool {
 	path[key] = true
 	r := false
 	forEachChild(v, func(c any) bool {
+		switch c.(type) {
+		case nil, string, bool, int, int64, float64:
+			return true
+		}
 		r = b.reachesWritten(c, path)
 		return !r
 	})
@@ -374,12 +412,20 @@ func (o *lazyObject) Keys() []string {
 // lazyArray is a view of a Go slice.
 type lazyArray struct {
 	viewBase
-	s       []any // the source, when it is a []any
-	fast    bool
-	items   []goja.Value // views read and values written; nil = from orig
-	n       int          // current length
-	origLen int          // leading elements still taken from orig
+	s    []any // the source, when it is a []any
+	fast bool
+	// items holds views read and values written, densely for the original
+	// elements and what was appended after them; nil = not set (from orig
+	// below origLen, else a hole). sparse holds values written further out,
+	// so a write far past the end allocates nothing for the gap.
+	items   []goja.Value
+	sparse  map[int]goja.Value
+	n       int // current length
+	origLen int // leading elements still taken from orig
 }
+
+// maxArrayLength is the JavaScript array length limit (2^32 - 1).
+const maxArrayLength = 1<<32 - 1
 
 func (a *lazyArray) origAt(idx int) any {
 	if a.fast {
@@ -390,54 +436,80 @@ func (a *lazyArray) origAt(idx int) any {
 
 func (a *lazyArray) Len() int { return a.n }
 
+// stored returns the value set or cached at idx, or nil.
+func (a *lazyArray) stored(idx int) goja.Value {
+	if idx < len(a.items) {
+		return a.items[idx]
+	}
+	return a.sparse[idx]
+}
+
 func (a *lazyArray) Get(idx int) goja.Value {
 	if idx < 0 || idx >= a.n {
 		return nil
 	}
-	if idx < len(a.items) && a.items[idx] != nil {
-		return a.items[idx]
+	if v := a.stored(idx); v != nil {
+		return v
 	}
 	if idx >= a.origLen {
 		return nil
 	}
 	v, isView := a.b.child(&a.viewBase, a.origAt(idx))
 	if isView {
-		a.grow(a.n)
+		a.growToOrig()
 		a.items[idx] = v
 	}
 	return v
 }
 
-func (a *lazyArray) grow(n int) {
-	if len(a.items) < n {
-		items := make([]goja.Value, n)
+// growToOrig makes items cover the original elements still in use.
+func (a *lazyArray) growToOrig() {
+	if len(a.items) < a.origLen {
+		items := make([]goja.Value, a.origLen)
 		copy(items, a.items)
 		a.items = items
 	}
 }
 
 func (a *lazyArray) Set(idx int, val goja.Value) bool {
-	// The view stores elements densely: refuse an index no result could
-	// hold rather than allocate for it.
-	if idx < 0 || idx >= MaxResultNodes {
+	if idx < 0 || idx >= maxArrayLength {
 		return false
 	}
 	if idx >= a.n {
 		a.n = idx + 1
 	}
-	a.grow(a.n)
-	a.items[idx] = val
+	if idx < a.origLen {
+		a.growToOrig()
+	}
+	switch {
+	case idx < len(a.items):
+		a.items[idx] = val
+	case idx == max(len(a.items), a.origLen):
+		a.growToOrig()
+		a.items = append(a.items, val)
+		delete(a.sparse, idx)
+	default:
+		if a.sparse == nil {
+			a.sparse = make(map[int]goja.Value)
+		}
+		a.sparse[idx] = val
+	}
 	a.markWritten()
 	return true
 }
 
 func (a *lazyArray) SetLen(n int) bool {
-	if n < 0 || n > MaxResultNodes {
+	if n < 0 || n > maxArrayLength {
 		return false
 	}
 	if n < len(a.items) {
 		clear(a.items[n:])
 		a.items = a.items[:n]
+	}
+	for k := range a.sparse {
+		if k >= n {
+			delete(a.sparse, k)
+		}
 	}
 	if n < a.origLen {
 		a.origLen = n
@@ -450,8 +522,8 @@ func (a *lazyArray) SetLen(n int) bool {
 // element returns the view's element idx as either a JavaScript value or,
 // when it is still the caller's Go value, that value (fromGo true).
 func (a *lazyArray) element(idx int) (v goja.Value, g any, fromGo bool) {
-	if idx < len(a.items) && a.items[idx] != nil {
-		return a.items[idx], nil, false
+	if v := a.stored(idx); v != nil {
+		return v, nil, false
 	}
 	if idx < a.origLen {
 		return nil, a.origAt(idx), true
