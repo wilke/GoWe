@@ -4,7 +4,10 @@ package cwlexpr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +32,7 @@ func NewEvaluator(expressionLib []string) *Evaluator {
 // setupVM creates and initializes a new JavaScript VM with the expression library.
 func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 	vm := goja.New()
+	vm.SetMaxCallStackSize(MaxCallStackSize)
 
 	// Load expression library
 	for i, lib := range e.expressionLib {
@@ -37,11 +41,13 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 		}
 	}
 
-	// Set up context variables
-	if err := vm.Set("inputs", ctx.Inputs); err != nil {
+	// Set up context variables as lazy views that keep script writes in the
+	// VM (see jsBridge).
+	b := newJSBridge(vm)
+	if err := vm.Set("inputs", b.value(ctx.Inputs)); err != nil {
 		return nil, fmt.Errorf("set inputs: %w", err)
 	}
-	if err := vm.Set("self", ctx.Self); err != nil {
+	if err := vm.Set("self", b.value(ctx.Self)); err != nil {
 		return nil, fmt.Errorf("set self: %w", err)
 	}
 
@@ -58,7 +64,7 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 	if ctx.InOutputEval {
 		runtimeMap["exitCode"] = ctx.Runtime.ExitCode
 	}
-	if err := vm.Set("runtime", runtimeMap); err != nil {
+	if err := vm.Set("runtime", b.value(runtimeMap)); err != nil {
 		return nil, fmt.Errorf("set runtime: %w", err)
 	}
 
@@ -71,8 +77,26 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 //   - Simple expressions: $(inputs.count * 2)
 //   - JavaScript code blocks: ${ return inputs.x + 1; }
 //
-// Returns the evaluated value.
-func (e *Evaluator) Evaluate(expr string, ctx *Context) (any, error) {
+// Returns the evaluated value. A result that is cyclic, nested deeper than
+// MaxResultDepth or larger than MaxResultNodes is refused with an error.
+func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) {
+	// goja reports a JavaScript exception raised outside RunString (a getter
+	// called while the result is exported) as a Go panic.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			if rErr, ok := r.(error); ok {
+				err = fmt.Errorf("expression evaluation failed: %w", rErr)
+			} else {
+				err = fmt.Errorf("expression evaluation failed: %v", r)
+			}
+		}
+		// goja's overflow error has no message of its own.
+		var so *goja.StackOverflowError
+		if errors.As(err, &so) {
+			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d", MaxCallStackSize)
+		}
+	}()
 	if expr == "" {
 		return "", nil
 	}
@@ -148,7 +172,7 @@ func (e *Evaluator) evaluateCodeBlock(vm *goja.Runtime, expr string) (any, error
 		return nil, fmt.Errorf("JavaScript error: %w", err)
 	}
 
-	return val.Export(), nil
+	return exportResult(val)
 }
 
 // evaluateInterpolated evaluates a string with embedded $(expr) expressions.
@@ -250,13 +274,18 @@ func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, er
 						return nil, fmt.Errorf("expression $(%s) returned undefined (invalid property access)", expr[start+2:j-1])
 					}
 
+					exported, err := exportResult(val)
+					if err != nil {
+						return nil, err
+					}
+
 					// Check if this is a sole expression (entire string)
 					if backslashStart == 0 && j == len(expr) && result.Len() == 0 {
 						isSole = true
-						soleValue = val.Export()
+						soleValue = exported
 					}
 
-					result.WriteString(toString(val.Export()))
+					result.WriteString(toString(exported))
 					i = j
 				} else {
 					// Code block ${...} - handled by Evaluate() before this
@@ -357,6 +386,10 @@ func (e *Evaluator) EvaluateInt(expr string, ctx *Context) (int64, error) {
 	}
 }
 
+// plainReference matches a property path such as inputs.files,
+// self[0].listing or inputs["a-b"].
+var plainReference = regexp.MustCompile(`^\s*[A-Za-z_$][\w$]*(\s*(\.\s*[A-Za-z_$][\w$]*|\[\s*(\d+|'[^'\\]*'|"[^"\\]*")\s*\]))*\s*$`)
+
 // validateLengthAccess validates that .length is only accessed on arrays, strings,
 // or objects with a 'length' property. CWL spec requires accessing .length on
 // other types to be an error, unlike JavaScript which silently returns undefined.
@@ -372,6 +405,13 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 		return nil
 	}
 
+	// The base is evaluated a second time here, so only a plain reference
+	// (no calls, no side effects) is checked; any other base whose value has
+	// no length still fails, as an expression returning undefined.
+	if !plainReference.MatchString(baseExpr) {
+		return nil
+	}
+
 	// Evaluate the base expression to check its type
 	baseVal, err := vm.RunString(baseExpr)
 	if err != nil {
@@ -379,10 +419,35 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 		return nil
 	}
 
-	exported := baseVal.Export()
-	if exported == nil {
+	if goja.IsNull(baseVal) || goja.IsUndefined(baseVal) {
 		return fmt.Errorf("cannot access .length on null value in expression: %s", exprCode)
 	}
+
+	// A type check only: exporting the base would copy or walk it.
+	if obj, ok := baseVal.(*goja.Object); ok {
+		var hasLength bool
+		if vw := viewOf(obj); vw != nil {
+			lo, isObj := vw.(*lazyObject)
+			if !isObj {
+				return nil
+			}
+			hasLength = lo.Has("length")
+		} else {
+			switch obj.ClassName() {
+			case "Array", "Arguments":
+				return nil
+			}
+			if obj.ExportType() != reflectTypeMap {
+				return fmt.Errorf("cannot access .length on non-array value of type %v in expression: %s", obj.ExportType(), exprCode)
+			}
+			hasLength = slices.Contains(obj.Keys(), "length")
+		}
+		if hasLength {
+			return nil
+		}
+		return fmt.Errorf("cannot access .length on record without 'length' field in expression: %s", exprCode)
+	}
+	exported := baseVal.Export()
 
 	// Check if the value supports .length (array, string, or object with length field)
 	switch v := exported.(type) {
