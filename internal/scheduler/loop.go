@@ -4324,13 +4324,9 @@ func (l *Loop) materializeExpressionOutputs(ctx context.Context, sub *model.Subm
 		l.logger.Warn("expression tool output directory", "submission_id", sub.ID, "error", err)
 		return nil, errors.New("materialize outputs: cannot create output directory")
 	}
-	// Checksums are bounded per result; reference data is never hashed.
-	materialized, err := fileliteral.MaterializeOutputsLimited(outputs, tmpDir, files, fileliteral.MetadataLimits{
-		NoHashDirs:    l.referenceDirs,
-		MaxFileBytes:  fileliteral.ServerMaxHashFileBytes,
-		MaxFiles:      fileliteral.ServerMaxHashFiles,
-		MaxTotalBytes: fileliteral.ServerMaxHashTotalBytes,
-	})
+	// Metadata work is bounded per result, reference data is never hashed
+	// and a listed file is linked, never copied.
+	materialized, err := fileliteral.MaterializeOutputsLimited(outputs, tmpDir, files, fileliteral.ServerLimits(l.referenceDirs))
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("materialize outputs: %w", err)

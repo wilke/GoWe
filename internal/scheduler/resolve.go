@@ -3,7 +3,6 @@ package scheduler
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -283,17 +282,12 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 		if len(schemas) == 0 {
 			return val
 		}
-		denied := false
-		stat := func(path string) (fs.FileInfo, error) {
-			info, err := files.Stat(path)
-			// Only a refused local absolute path is left to the worker.
-			if errors.Is(err, serverfs.ErrNotPermitted) && filepath.IsAbs(path) && !strings.Contains(path, "://") {
-				denied = true
-			}
-			return info, err
-		}
-		out := secondaryfiles.ResolveForValueStat(val, schemas, cwlDir, nil, stat)
-		if denied {
+		out := secondaryfiles.ResolveForValueStat(val, schemas, cwlDir, nil, files.Stat)
+		// Left to the worker only when the server may not look at a
+		// primary file itself (a local absolute path the policy refuses);
+		// a companion lookup that fails (an expression the server cannot
+		// evaluate, a name it cannot stat) is no reason.
+		if primaryRefused(val, files) {
 			if hasRemoteFile(val) {
 				// Remote files are staged alone on the worker: as before,
 				// their companions are not resolved.
@@ -346,6 +340,35 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 	}
 
 	return result, refused
+}
+
+// primaryRefused reports whether v (a File, or an array of them) holds a
+// File with a local absolute path (path, or a file:// location) that files
+// refuses.
+func primaryRefused(v any, files *serverfs.Policy) bool {
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if primaryRefused(item, files) {
+				return true
+			}
+		}
+	case map[string]any:
+		if x["class"] != "File" {
+			return false
+		}
+		p, _ := x["path"].(string)
+		if p == "" {
+			p, _ = x["location"].(string)
+		}
+		p = strings.TrimPrefix(p, "file://")
+		if p == "" || strings.Contains(p, "://") || !filepath.IsAbs(p) {
+			return false
+		}
+		_, err := files.Stat(p)
+		return errors.Is(err, serverfs.ErrNotPermitted)
+	}
+	return false
 }
 
 // hasRemoteFile reports whether v (a File, or an array of them) holds a

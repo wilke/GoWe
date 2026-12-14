@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -624,13 +625,11 @@ func main() {
 	if len(referenceDirFlags) > 0 {
 		writable := append([]string{*uploadLocalDir}, downloadDirs...)
 		writable = append(writable, scheduler.StagingParents()...)
-		// Server files a reference dir must not contain (SQLite: the
-		// database and its -wal/-shm files).
-		sensitive := []string{*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile}
-		if dbPath != "" && dbPath != ":memory:" {
-			sensitive = append(sensitive, dbPath, dbPath+"-wal", dbPath+"-shm")
-		}
-		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable, sensitive)
+		// Server files a reference dir must not contain.
+		home, _ := os.UserHomeDir()
+		sensitive, private := referenceDirSecrets(home, dbPath,
+			*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile)
+		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable, sensitive, private)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
 			os.Exit(2)
@@ -733,9 +732,6 @@ func main() {
 	logger.Info("server stopped")
 }
 
-// withHSTS wraps a handler to emit a Strict-Transport-Security header, telling
-// browsers to use HTTPS for future visits. Only applied when the client reaches
-// the server over TLS (native or via a TLS-terminating proxy).
 // parseDownloadDirs returns the --upload-download-dirs entries, trimmed;
 // none given: the local upload directory, when set.
 func parseDownloadDirs(raw, uploadLocalDir string) []string {
@@ -765,6 +761,51 @@ func (f *listFlag) Set(v string) error {
 	return nil
 }
 
+// referenceDirSecrets returns the server's own secret-bearing files and
+// directories a --reference-dirs entry must not contain (the given flag
+// files, a SQLite database with its -wal/-shm files, the BV-BRC token files
+// read from home, ~/.pgpass, ~/.gowe and home itself), and the directories
+// it must neither contain nor lie inside (~/.gowe).
+func referenceDirSecrets(home, dbPath string, files ...string) (sensitive, private []string) {
+	sensitive = append(sensitive, files...)
+	if p := sqliteFilePath(dbPath); p != "" {
+		sensitive = append(sensitive, p, p+"-wal", p+"-shm")
+	}
+	if home != "" {
+		for _, n := range []string{".bvbrc_token", ".patric_token", ".p3_token", ".pgpass", ".gowe"} {
+			sensitive = append(sensitive, filepath.Join(home, n))
+		}
+		sensitive = append(sensitive, home)
+		private = append(private, filepath.Join(home, ".gowe"))
+	}
+	return sensitive, private
+}
+
+// sqliteFilePath returns the file of a SQLite --db value (a path or a
+// file: URI), "" for an in-memory database or a PostgreSQL URL.
+func sqliteFilePath(db string) string {
+	if strings.HasPrefix(db, "postgres://") || strings.HasPrefix(db, "postgresql://") {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(db, "file:"); ok {
+		rest, _, _ = strings.Cut(rest, "?")
+		if strings.HasPrefix(rest, "//") {
+			rest = strings.TrimPrefix(rest, "//")
+			if i := strings.Index(rest, "/"); i > 0 {
+				rest = rest[i:] // file://host/path
+			}
+		}
+		db = rest
+	}
+	if db == "" || strings.HasPrefix(db, ":memory:") {
+		return ""
+	}
+	return db
+}
+
+// withHSTS wraps a handler to emit a Strict-Transport-Security header, telling
+// browsers to use HTTPS for future visits. Only applied when the client reaches
+// the server over TLS (native or via a TLS-terminating proxy).
 func withHSTS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

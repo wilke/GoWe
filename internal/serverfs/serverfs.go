@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -37,6 +38,9 @@ var ErrNotLocal = errors.New("not a local file")
 type Policy struct {
 	unrestricted bool
 	roots        []string
+	// refused, when set (Counting), counts refusals instead of logging
+	// each one.
+	refused *atomic.Int64
 }
 
 // Unrestricted returns a policy that allows any path the process can read.
@@ -78,9 +82,55 @@ func (p *Policy) WithRoots(roots ...string) *Policy {
 	return q
 }
 
-func refuse(path, reason string) error {
+func (p *Policy) refuse(path, reason string) error {
+	if p != nil && p.refused != nil {
+		p.refused.Add(1)
+		return ErrNotPermitted
+	}
 	slog.Default().Warn("server file access refused", "path", path, "reason", reason)
 	return ErrNotPermitted
+}
+
+// Counting returns a copy of p that does not log its refusals but counts
+// them, and a function returning the count: for a caller that reports
+// many lookups at once.
+func (p *Policy) Counting() (*Policy, func() int64) {
+	q := &Policy{refused: new(atomic.Int64)}
+	if p != nil {
+		q.unrestricted, q.roots = p.unrestricted, p.roots
+	}
+	return q, q.refused.Load
+}
+
+// OpenReal is Open that also returns the file's real path (symlinks
+// resolved, cleaned), checked to name the opened file.
+func (p *Policy) OpenReal(path string) (*os.File, string, error) {
+	path = strings.TrimPrefix(path, "file://")
+	var real string
+	if p.IsUnrestricted() {
+		r, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, "", err
+		}
+		real = r
+	} else {
+		root, rel, err := p.resolve(path)
+		if err != nil {
+			return nil, "", err
+		}
+		real = filepath.Join(root, rel)
+	}
+	f, err := p.Open(real)
+	if err != nil {
+		return nil, "", err
+	}
+	fi, err1 := f.Stat()
+	ri, err2 := os.Stat(real)
+	if err1 != nil || err2 != nil || !os.SameFile(fi, ri) {
+		f.Close()
+		return nil, "", p.refuse(path, "changed while opened")
+	}
+	return f, real, nil
 }
 
 // notFound is the error for a path below a root that does not exist.
@@ -95,28 +145,28 @@ func notFound(path string) error {
 // told apart from a refusal only when the lookup never left the root.
 func (p *Policy) resolve(path string) (root, rel string, err error) {
 	if p == nil {
-		return "", "", refuse(path, "no policy")
+		return "", "", p.refuse(path, "no policy")
 	}
 	if strings.Contains(path, "://") {
 		return "", "", fmt.Errorf("%w: %s", ErrNotLocal, path)
 	}
 	if !filepath.IsAbs(path) {
-		return "", "", refuse(path, "relative path")
+		return "", "", p.refuse(path, "relative path")
 	}
 	lexRoot, lexRel, ok := p.below(filepath.Clean(path))
 	if !ok {
-		return "", "", refuse(path, "outside the server's roots")
+		return "", "", p.refuse(path, "outside the server's roots")
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && missingBelow(lexRoot, lexRel) {
 			return "", "", notFound(path)
 		}
-		return "", "", refuse(path, err.Error())
+		return "", "", p.refuse(path, err.Error())
 	}
 	root, rel, ok = p.below(real)
 	if !ok {
-		return "", "", refuse(path, "resolves outside the server's roots")
+		return "", "", p.refuse(path, "resolves outside the server's roots")
 	}
 	return root, rel, nil
 }
@@ -166,17 +216,17 @@ func (p *Policy) Open(path string) (*os.File, error) {
 		}
 		r, err := os.OpenRoot(root)
 		if err != nil {
-			return nil, refuse(path, err.Error())
+			return nil, p.refuse(path, err.Error())
 		}
 		defer r.Close()
 		if f, err = r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
-			return nil, refuse(path, err.Error())
+			return nil, p.refuse(path, err.Error())
 		}
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
-		return nil, refuse(path, "not a regular file")
+		return nil, p.refuse(path, "not a regular file")
 	}
 	return f, nil
 }
@@ -236,15 +286,15 @@ func (p *Policy) Stat(path string) (fs.FileInfo, error) {
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, refuse(path, err.Error())
+		return nil, p.refuse(path, err.Error())
 	}
 	defer r.Close()
 	info, err := r.Stat(rel)
 	if err != nil {
-		return nil, refuse(path, err.Error())
+		return nil, p.refuse(path, err.Error())
 	}
 	if !info.Mode().IsRegular() && !info.IsDir() {
-		return nil, refuse(path, "not a regular file or directory")
+		return nil, p.refuse(path, "not a regular file or directory")
 	}
 	return info, nil
 }
@@ -272,15 +322,15 @@ func (p *Policy) ReadDirN(path string, n int) ([]fs.DirEntry, error) {
 		}
 		r, err := os.OpenRoot(root)
 		if err != nil {
-			return nil, refuse(path, err.Error())
+			return nil, p.refuse(path, err.Error())
 		}
 		defer r.Close()
 		if f, err = r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
-			return nil, refuse(path, err.Error())
+			return nil, p.refuse(path, err.Error())
 		}
 		if info, err := f.Stat(); err != nil || !info.IsDir() {
 			f.Close()
-			return nil, refuse(path, "not a directory")
+			return nil, p.refuse(path, "not a directory")
 		}
 	}
 	defer f.Close()

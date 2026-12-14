@@ -28,9 +28,11 @@ func WithReferenceDirs(dirs []string) Option {
 // resolve to /; it must neither contain nor lie below one of writable
 // (directories submissions can write into: the upload directory, the
 // download directories, the scheduler's staging directories), and must not
-// contain one of sensitive (the server's own secret-bearing files: keys,
-// config, database, TLS files, denylist). Empty entries are ignored.
-func ResolveReferenceDirs(entries, writable, sensitive []string) ([]string, error) {
+// contain one of sensitive (the server's own secret-bearing files and
+// directories: keys, config, database, TLS files, denylist, token files,
+// the home directory) nor contain or lie below one of private (directories
+// holding server credentials, such as ~/.gowe). Empty entries are ignored.
+func ResolveReferenceDirs(entries, writable, sensitive, private []string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool)
 	for _, e := range entries {
@@ -62,6 +64,13 @@ func ResolveReferenceDirs(entries, writable, sensitive []string) ([]string, erro
 			for _, wp := range pathForms(w) {
 				if overlaps(real, wp) {
 					return nil, fmt.Errorf("reference dir %q overlaps %s, a directory submissions can write into; reference data must be read-only", e, w)
+				}
+			}
+		}
+		for _, pd := range private {
+			for _, pp := range pathForms(pd) {
+				if overlaps(real, pp) {
+					return nil, fmt.Errorf("reference dir %q overlaps %s, a directory holding server credentials", e, pd)
 				}
 			}
 		}

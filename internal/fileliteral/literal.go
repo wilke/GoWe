@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/me/gowe/internal/serverfs"
@@ -348,6 +349,12 @@ type MetadataLimits struct {
 	MaxFiles int
 	// MaxTotalBytes is the number of bytes hashed per call.
 	MaxTotalBytes int64
+	// MaxEntries is the number of File entries per call that get any
+	// metadata (opened at all); later ones get none.
+	MaxEntries int
+	// NoCopy refuses to copy a listed file into a Directory output when it
+	// cannot be linked there (the entry fails instead).
+	NoCopy bool
 }
 
 // Server limits for MaterializeOutputsLimited.
@@ -355,21 +362,52 @@ const (
 	ServerMaxHashFileBytes  = 64 << 20
 	ServerMaxHashFiles      = 10000
 	ServerMaxHashTotalBytes = 1 << 30
+	ServerMaxEntries        = 100000
 )
+
+// ServerLimits returns the server's limits, with reference directories
+// noHash.
+func ServerLimits(noHash []string) MetadataLimits {
+	return MetadataLimits{
+		NoHashDirs:    noHash,
+		MaxFileBytes:  ServerMaxHashFileBytes,
+		MaxFiles:      ServerMaxHashFiles,
+		MaxTotalBytes: ServerMaxHashTotalBytes,
+		MaxEntries:    ServerMaxEntries,
+		NoCopy:        true,
+	}
+}
+
+// symlink creates the links of a materialized Directory listing
+// (replaceable in tests).
+var symlink = os.Symlink
 
 // metaState is the metadata work of one MaterializeOutputsLimited call:
 // a real path is hashed at most once.
 type metaState struct {
-	limits MetadataLimits
-	sums   map[string]string // real path -> checksum
-	files  int
-	bytes  int64
+	limits  MetadataLimits
+	sums    map[string]string // real path -> checksum
+	files   int
+	bytes   int64
+	visited int
+	skipped int
 }
 
 // MaterializeOutputsLimited is MaterializeOutputs with checksums bounded
-// by limits.
+// by limits. Refused lookups and entries over MaxEntries are logged once
+// per call, with their count.
 func MaterializeOutputsLimited(outputs map[string]any, outDir string, files *serverfs.Policy, limits MetadataLimits) (map[string]any, error) {
 	m := &metaState{limits: limits, sums: make(map[string]string)}
+	files, refused := files.Counting()
+	defer func() {
+		if n := refused(); n > 0 {
+			slog.Default().Warn("server file access refused", "files", n, "context", "expression tool output metadata")
+		}
+		if m.skipped > 0 {
+			slog.Default().Warn("expression tool output: entries over the server's limit got no size or checksum",
+				"limit", limits.MaxEntries, "entries", m.skipped)
+		}
+	}()
 	result := make(map[string]any)
 	for k, v := range outputs {
 		materialized, err := materializeOutputValue(v, outDir, files, m)
@@ -524,7 +562,7 @@ func materializeFileOutput(obj map[string]any, outDir string, files *serverfs.Po
 	} else if hasPath {
 		// File exists on disk - add metadata if missing.
 		path := result["path"].(string)
-		if err := addFileMetadata(result, path, files, m); err != nil {
+		if _, err := addFileMetadata(result, path, files, m); err != nil {
 			return nil, err
 		}
 	}
@@ -618,8 +656,18 @@ func materializeDirOutput(obj map[string]any, outDir string, files *serverfs.Pol
 					if _, err := os.Lstat(linkPath); err == nil {
 						return nil, fmt.Errorf("entry %q: already exists", itemBasename)
 					}
-					if err := os.Symlink(srcPath, linkPath); err != nil {
-						if errors.Is(err, fs.ErrExist) {
+					real, err := addFileMetadata(processedObj, srcPath, files, m)
+					if err != nil {
+						return nil, err
+					}
+					// Link to the real path (or the cleaned one), never to
+					// the path as written.
+					target := real
+					if target == "" {
+						target = filepath.Clean(strings.TrimPrefix(srcPath, "file://"))
+					}
+					if err := symlink(target, linkPath); err != nil {
+						if errors.Is(err, fs.ErrExist) || m.limits.NoCopy {
 							return nil, entryError(itemBasename, "link", err)
 						}
 						// Fallback to copy, of a file files allows only.
@@ -632,9 +680,6 @@ func materializeDirOutput(obj map[string]any, outDir string, files *serverfs.Pol
 					// but fall back to basename if no original location exists.
 					if _, hasLoc := processedObj["location"].(string); !hasLoc {
 						processedObj["location"] = itemBasename
-					}
-					if err := addFileMetadata(processedObj, srcPath, files, m); err != nil {
-						return nil, err
 					}
 				}
 			}
@@ -651,21 +696,28 @@ func materializeDirOutput(obj map[string]any, outDir string, files *serverfs.Pol
 }
 
 // addFileMetadata adds checksum and size to a file object if missing, for a
-// regular file files allows; any other file is left without them.
-func addFileMetadata(obj map[string]any, path string, files *serverfs.Policy, m *metaState) error {
+// regular file files allows; any other file is left without them. It
+// returns the real path of the file it opened ("" when it opened none).
+// Past the call's MaxEntries no file is opened.
+func addFileMetadata(obj map[string]any, path string, files *serverfs.Policy, m *metaState) (string, error) {
 	_, hasSize := obj["size"]
 	_, hasChecksum := obj["checksum"]
 	if hasSize && hasChecksum {
-		return nil
+		return "", nil
 	}
-	f, err := files.Open(path)
+	if m.limits.MaxEntries > 0 && m.visited >= m.limits.MaxEntries {
+		m.skipped++
+		return "", nil
+	}
+	m.visited++
+	f, real, err := files.OpenReal(path)
 	if err != nil {
-		return nil // Missing or not allowed: skip metadata.
+		return "", nil // Missing or not allowed: skip metadata.
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil
+		return "", nil
 	}
 
 	if !hasSize {
@@ -673,23 +725,20 @@ func addFileMetadata(obj map[string]any, path string, files *serverfs.Policy, m 
 	}
 
 	if !hasChecksum {
-		if sum, ok := m.checksum(f, path, info.Size()); ok {
+		if sum, ok := m.checksum(f, real, info.Size()); ok {
 			obj["checksum"] = sum
 		}
 	}
 
-	return nil
+	return real, nil
 }
 
-// checksum returns the SHA-1 checksum of the open file f (path, size), or
-// false when limits leave it without one: below a NoHashDirs directory,
-// larger than MaxFileBytes, or past the call's MaxFiles / MaxTotalBytes.
-// A real path already hashed in this call is not read again.
-func (m *metaState) checksum(f *os.File, path string, size int64) (string, bool) {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		real = filepath.Clean(path)
-	}
+// checksum returns the SHA-1 checksum of the open file f (real path real,
+// size), or false when limits leave it without one: below a NoHashDirs
+// directory, larger than MaxFileBytes, or past the call's MaxFiles /
+// MaxTotalBytes. A real path already hashed in this call is not read
+// again.
+func (m *metaState) checksum(f *os.File, real string, size int64) (string, bool) {
 	if sum, ok := m.sums[real]; ok {
 		return sum, true
 	}

@@ -62,7 +62,7 @@ func TestResolveReferenceDirs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ResolveReferenceDirs(tt.entries, writable, nil)
+			got, err := ResolveReferenceDirs(tt.entries, writable, nil, nil)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want one with %q", err, tt.wantErr)
@@ -113,7 +113,7 @@ func TestResolveReferenceDirs_SensitiveFiles(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ResolveReferenceDirs([]string{refs}, nil, tt.sensitive)
+			_, err := ResolveReferenceDirs([]string{refs}, nil, tt.sensitive, nil)
 			if tt.wantErr != (err != nil) {
 				t.Fatalf("err = %v, want error %v", err, tt.wantErr)
 			}
