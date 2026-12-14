@@ -276,7 +276,8 @@ func resolveFileObject(obj map[string]any, cwlDir string, literalDir func() (str
 	return result
 }
 
-// ApplyLoadContents reads the first 64 KiB of a file and adds it to the contents field,
+// ApplyLoadContents reads a file of at most 64 KiB and adds it to the contents field
+// (a larger file is an error, loadcontents.ErrTooLarge),
 // reading only the files the policy allows (a nil policy allows none).
 // This implements CWL's loadContents feature for File objects.
 //
@@ -309,6 +310,7 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			// Read up to 64 KiB of the first readable candidate.
 			var data []byte
 			var err error
+			var read string
 			unreadable := false
 			for _, path := range candidates {
 				// Handle file:// URLs.
@@ -320,6 +322,7 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 				if strings.Contains(path, "://") {
 					err = serverfs.ErrNotLocal
 				} else if data, err = loadcontents.Read(files, path); err == nil {
+					read = path
 					break
 				}
 				if !errors.Is(err, fs.ErrNotExist) {
@@ -338,7 +341,7 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 				return value, nil // Return unchanged if it does not exist.
 			}
 			if len(data) > loadcontents.MaxSize {
-				data = data[:loadcontents.MaxSize]
+				return nil, fmt.Errorf("loadContents: file %q %w", read, loadcontents.ErrTooLarge)
 			}
 
 			// Create a new map with contents field.

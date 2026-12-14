@@ -1,11 +1,13 @@
 package stepinput
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/serverfs"
 )
 
@@ -283,6 +285,21 @@ func TestApplyLoadContents(t *testing.T) {
 	strVal, _ := ApplyLoadContents("just a string", "", files)
 	if strVal != "just a string" {
 		t.Errorf("expected string pass-through, got %v", strVal)
+	}
+}
+
+// A file over the loadContents limit is an error, never truncated.
+func TestApplyLoadContents_OverLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	big := filepath.Join(tmpDir, "big.txt")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x", loadcontents.MaxSize+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileObj := map[string]any{"class": "File", "path": big}
+	for _, v := range []any{fileObj, []any{fileObj}} {
+		if _, err := ApplyLoadContents(v, "", serverfs.Confined(tmpDir)); !errors.Is(err, loadcontents.ErrTooLarge) {
+			t.Errorf("ApplyLoadContents(%T) err = %v, want ErrTooLarge", v, err)
+		}
 	}
 }
 

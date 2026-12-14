@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -298,6 +299,151 @@ $graph:
 			assertNoSecret(t, sched, subID)
 		})
 	}
+}
+
+// A non-scatter when over a step input with loadContents fails the step for
+// a file over the limit instead of seeing truncated contents.
+func TestWhen_StepLevelLoadContentsOverLimit(t *testing.T) {
+	root, _, _ := lcFiles(t)
+	big := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x", loadcontents.MaxSize+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc := `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs:
+      f: File
+    outputs: []
+    steps:
+      s:
+        run: "#cat-tool"
+        when: $(inputs.f.contents.length > 0)
+        in:
+          f:
+            source: f
+            loadContents: true
+        out: []
+  - id: cat-tool
+    class: CommandLineTool
+    baseCommand: cat
+    inputs:
+      f: File
+    outputs: []
+`
+	sched := lcSched(t, root)
+	queueOnlyWorkerExecutor(sched, sched.store)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, doc, map[string]any{"f": lcFile(big)}, nil, "mallory")
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	si := getStepInstancesByStep(t, sched.store, subID)["s"]
+	if si.State != model.StepStateFailed || !strings.Contains(si.Error, loadcontents.ErrTooLarge.Error()) {
+		t.Errorf("step = %s %q, want FAILED over the limit", si.State, si.Error)
+	}
+	if n := len(hintsByStep(t, sched, subID)["s"]); n != 0 {
+		t.Errorf("tasks = %d, want 0", n)
+	}
+}
+
+const lcScatterValueFromCWL = `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: ScatterFeatureRequirement
+      - class: StepInputExpressionRequirement
+      - class: InlineJavascriptRequirement
+    inputs:
+      fs:
+        type: File[]
+        loadContents: true
+    outputs: []
+    steps:
+      s:
+        run: "#cat-tool"
+        scatter: f
+        in:
+          f:
+            source: fs
+            valueFrom: VALUEFROM
+          n:
+            source: fs
+            valueFrom: $(self.length)
+        out: []
+  - id: cat-tool
+    class: CommandLineTool
+    baseCommand: cat
+    inputs:
+      f: File
+      n: int
+    outputs: []
+`
+
+// Scatter valueFrom sees a File whose contents the server did not load as
+// the other evaluations do: an expression not reading the contents works,
+// and only the iteration holding that File lists it for the worker; one
+// reading them fails the step.
+func TestMarks_ScatterValueFrom(t *testing.T) {
+	root, inside, outside := lcFiles(t)
+	inputs := map[string]any{"fs": []any{lcFile(inside), lcFile(outside)}}
+	t.Run("not reading contents: mixed iterations", func(t *testing.T) {
+		sched := lcSched(t, root)
+		queueOnlyWorkerExecutor(sched, sched.store)
+		doc := strings.Replace(lcScatterValueFromCWL, "VALUEFROM", "$(self)", 1)
+		subID := registerGraphWorkflowInputsAs(t, sched.store, doc, inputs, nil, "mallory")
+		if err := sched.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		tasks := hintsByStep(t, sched, subID)["s"]
+		if len(tasks) != 2 {
+			si := getStepInstancesByStep(t, sched.store, subID)["s"]
+			t.Fatalf("tasks = %d (step %s %q), want 2", len(tasks), si.State, si.Error)
+		}
+		var loaded, listed int
+		for _, task := range tasks {
+			f, _ := task.Job["f"].(map[string]any)
+			if f["contents"] == "inside-ok" {
+				loaded++
+			}
+			if task.RuntimeHints != nil && slices.Equal(task.RuntimeHints.LoadContentsInputs, []string{"f"}) {
+				listed++
+				if _, has := f["contents"]; has {
+					t.Errorf("listed task has contents: %v", f)
+				}
+			}
+			if n, ok := task.Job["n"].(int64); ok && n != 2 {
+				t.Errorf("n = %v, want 2", task.Job["n"])
+			}
+		}
+		if loaded != 1 || listed != 1 {
+			t.Errorf("loaded = %d, listed = %d; want 1 and 1", loaded, listed)
+		}
+		assertNoMark(t, sched, subID)
+		assertNoSecret(t, sched, subID)
+	})
+	t.Run("reading contents: the step fails", func(t *testing.T) {
+		sched := lcSched(t, root)
+		queueOnlyWorkerExecutor(sched, sched.store)
+		doc := strings.Replace(lcScatterValueFromCWL, "VALUEFROM", `"$(self.contents.length > 0 ? self : null)"`, 1)
+		subID := registerGraphWorkflowInputsAs(t, sched.store, doc, inputs, nil, "mallory")
+		if err := sched.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		si := getStepInstancesByStep(t, sched.store, subID)["s"]
+		if si.State != model.StepStateFailed || !strings.HasSuffix(si.Error, lcUnavailable) {
+			t.Errorf("step = %s %q, want FAILED with the refusal", si.State, si.Error)
+		}
+		if n := len(hintsByStep(t, sched, subID)["s"]); n != 0 {
+			t.Errorf("tasks = %d, want 0", n)
+		}
+		assertNoSecret(t, sched, subID)
+	})
 }
 
 // ResolveTaskInputs writes a step default's file literal into the

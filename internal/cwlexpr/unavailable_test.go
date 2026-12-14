@@ -80,6 +80,43 @@ func TestEvaluate_UnavailableContents(t *testing.T) {
 	}
 }
 
+// A marked File turned into text by the evaluator (interpolation, a code
+// block followed by text, EvaluateString) fails like JSON.stringify, with
+// the guard on and off: the mark never appears in a string result.
+func TestEvaluate_UnavailableInterpolation(t *testing.T) {
+	marked := func() map[string]any {
+		return map[string]any{"class": "File", "basename": "a.txt", loadcontents.UnavailableKey: true}
+	}
+	inputs := map[string]any{"f": marked(), "list": []any{marked()}, "rec": map[string]any{"g": marked()}}
+	for _, flag := range []bool{true, false} {
+		for _, expr := range []string{
+			"x $(inputs.f)",
+			"$(inputs.list) y",
+			"$(inputs.rec)$(inputs.rec)",
+			"${ return inputs.f; }suffix",
+		} {
+			t.Run(fmt.Sprintf("%v/%s", flag, expr), func(t *testing.T) {
+				got, err := NewEvaluator(nil).Evaluate(expr, NewContext(inputs).WithUnavailable(flag))
+				if !errors.Is(err, ErrContentsUnavailable) {
+					t.Fatalf("got %#v, err = %v, want ErrContentsUnavailable", got, err)
+				}
+			})
+		}
+		t.Run(fmt.Sprintf("%v/EvaluateString", flag), func(t *testing.T) {
+			got, err := NewEvaluator(nil).EvaluateString("$(inputs.f)", NewContext(inputs).WithUnavailable(flag))
+			if !errors.Is(err, ErrContentsUnavailable) {
+				t.Fatalf("got %q, err = %v, want ErrContentsUnavailable", got, err)
+			}
+		})
+		t.Run(fmt.Sprintf("%v/basename", flag), func(t *testing.T) {
+			got, err := NewEvaluator(nil).Evaluate("x $(inputs.f.basename) $(inputs.list.length)", NewContext(inputs).WithUnavailable(flag))
+			if err != nil || got != "x a.txt 1" {
+				t.Fatalf("got %#v, err = %v", got, err)
+			}
+		})
+	}
+}
+
 // Writes through the guard reach the Go values, as without it.
 func TestEvaluate_UnavailableWrites(t *testing.T) {
 	inputs := map[string]any{"rec": map[string]any{"a": 1}, "list": []any{"x"}}
