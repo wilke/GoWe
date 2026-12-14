@@ -296,7 +296,7 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 		// first upload: with one refused, nothing is uploaded and the output
 		// state names each refused file.
 		files := l.serverFilePolicy(ctx, sub)
-		if reason := refusedOutputs(sub.Outputs, files); reason != "" {
+		if reason := refusedOutputs(sub.Outputs, files, len(l.serverFileRoots) == 0); reason != "" {
 			l.logger.Warn("post-stage refused", "submission_id", sub.ID, "reason", reason)
 			l.failOutputStaging(ctx, sub, reason)
 			affected[sub.ID] = true
@@ -368,7 +368,7 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 // refusedOutputs opens every local output file as files allows and returns
 // "" when all can be uploaded, else a message naming each one that cannot,
 // with the reason (a refusal is the fixed serverfs text).
-func refusedOutputs(outputs map[string]any, files *serverfs.Policy) string {
+func refusedOutputs(outputs map[string]any, files *serverfs.Policy, noRoots bool) string {
 	var refused []string
 	stageFileInTree(outputs, "", func(filePath, location, _ string) bool {
 		f, err := files.Open(filePath)
@@ -386,7 +386,11 @@ func refusedOutputs(outputs map[string]any, files *serverfs.Policy) string {
 	if len(refused) == 0 {
 		return ""
 	}
-	return "workspace output upload refused, nothing uploaded: " + strings.Join(refused, ", ")
+	msg := "workspace output upload refused, nothing uploaded: " + strings.Join(refused, ", ")
+	if noRoots {
+		msg += "; no server file directories are configured (the file proxy, --upload-backend, with the stage-out directories in --upload-download-dirs)"
+	}
+	return msg
 }
 
 // failPrestage FAILs sub after prestageFailThreshold consecutive tick-level

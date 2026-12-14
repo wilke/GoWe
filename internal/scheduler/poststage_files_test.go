@@ -83,3 +83,17 @@ func TestPoststage_UploadsOnlyServerFiles(t *testing.T) {
 		})
 	}
 }
+
+// Without server file directories every local output of a non-admin is
+// refused, and the message says why.
+func TestRefusedOutputs_NoRootsExplained(t *testing.T) {
+	_, inside, _ := lcFiles(t)
+	outputs := map[string]any{"o": lcFile(inside)}
+	msg := refusedOutputs(outputs, serverfs.Confined(), true)
+	if !strings.Contains(msg, "no server file directories are configured") {
+		t.Errorf("message = %q, want it to explain the missing configuration", msg)
+	}
+	if msg := refusedOutputs(outputs, serverfs.Confined("/elsewhere"), false); strings.Contains(msg, "no server file directories") {
+		t.Errorf("message = %q, want no configuration hint when roots exist", msg)
+	}
+}

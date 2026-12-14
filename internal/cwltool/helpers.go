@@ -289,11 +289,12 @@ func PopulateDirectoryListingsFromDefs(inputDefs map[string]cwl.ToolInputParam, 
 }
 
 // Lister builds directory listings through ReadDir, within limits: at most
-// MaxDepth levels and MaxEntries entries in all. The server uses one with
-// its file policy, so that a listing reads only directories it may read
-// and cannot grow without bound.
+// MaxDepth levels and MaxEntries entries in all, over every listing built
+// with the same Lister. The server uses one per step with its file policy,
+// so that a listing reads only directories it may read and cannot grow
+// without bound. ReadDir returns at most n entries of a directory.
 type Lister struct {
-	ReadDir    func(path string) ([]fs.DirEntry, error)
+	ReadDir    func(path string, n int) ([]fs.DirEntry, error)
 	MaxDepth   int
 	MaxEntries int
 
@@ -441,7 +442,10 @@ func populateDirListing(dirObj map[string]any, depth string, l *Lister, level in
 		if level > l.MaxDepth {
 			return ErrListingTooLarge
 		}
-		readDir = l.ReadDir
+		// Ask for one entry more than the budget left, never all of a
+		// large directory.
+		n := l.MaxEntries - l.entries + 1
+		readDir = func(p string) ([]fs.DirEntry, error) { return l.ReadDir(p, n) }
 	}
 	entries, err := readDir(dirPath)
 	if err != nil {

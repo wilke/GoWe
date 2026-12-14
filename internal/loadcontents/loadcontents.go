@@ -7,7 +7,9 @@
 package loadcontents
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,9 @@ import (
 
 // MaxSize is the maximum file size for loadContents (64KB per CWL spec).
 const MaxSize = 64 * 1024
+
+// ErrTooLarge is wrapped by the error for a file over MaxSize.
+var ErrTooLarge = errors.New("exceeds 64KB limit")
 
 // Read returns the first MaxSize+1 bytes of the file at path as files
 // allows, so a caller can tell a file over the limit without trusting its
@@ -72,6 +77,9 @@ func processFile(files *serverfs.Policy, fileObj map[string]any, cwlDir string) 
 	if path == "" {
 		return nil, fmt.Errorf("File object has no path or location")
 	}
+	if strings.Contains(path, "://") {
+		return nil, fmt.Errorf("%w: %s", serverfs.ErrNotLocal, path)
+	}
 
 	// Resolve relative paths.
 	if !filepath.IsAbs(path) && cwlDir != "" {
@@ -87,7 +95,7 @@ func processFile(files *serverfs.Policy, fileObj map[string]any, cwlDir string) 
 			return nil, fmt.Errorf("stat file: %w", err)
 		}
 		if info.Size() > MaxSize {
-			return nil, fmt.Errorf("loadContents: file %q is %d bytes, exceeds 64KB limit", path, info.Size())
+			return nil, fmt.Errorf("loadContents: file %q is %d bytes, %w", path, info.Size(), ErrTooLarge)
 		}
 	}
 
@@ -96,7 +104,7 @@ func processFile(files *serverfs.Policy, fileObj map[string]any, cwlDir string) 
 		return nil, err
 	}
 	if len(content) > MaxSize {
-		return nil, fmt.Errorf("loadContents: file %q exceeds 64KB limit", path)
+		return nil, fmt.Errorf("loadContents: file %q %w", path, ErrTooLarge)
 	}
 
 	// Create a copy of the map with contents added.
@@ -113,4 +121,105 @@ func processFile(files *serverfs.Policy, fileObj map[string]any, cwlDir string) 
 func HasContents(v map[string]any) bool {
 	_, ok := v["contents"].(string)
 	return ok
+}
+
+// UnavailableKey marks a File object whose loadContents the server did not
+// apply (ApplyOrMark): the file is not one it may read, or not a local file.
+// Expressions the server evaluates fail when they read such a File's
+// contents (cwlexpr); a worker task lists the inputs holding one in
+// RuntimeHints.LoadContentsInputs and loads them after stage-in.
+const UnavailableKey = "gowe:contents_unavailable"
+
+// IsUnavailable reports whether m is a File object marked UnavailableKey.
+func IsUnavailable(m map[string]any) bool {
+	b, _ := m[UnavailableKey].(bool)
+	return b
+}
+
+// ApplyOrMark applies loadContents to every File in val (a File or an
+// array of Files) as files allows. A File that already has contents or is
+// already marked is kept. A File the server cannot load for any reason
+// but not existing or being over the limit (both errors, as in
+// ProcessWith) is returned marked UnavailableKey, without contents.
+func ApplyOrMark(files *serverfs.Policy, val any, cwlDir string) (any, error) {
+	switch v := val.(type) {
+	case map[string]any:
+		if class, _ := v["class"].(string); class != "File" || HasContents(v) || IsUnavailable(v) {
+			return val, nil
+		}
+		loaded, err := processFile(files, v, cwlDir)
+		if err == nil {
+			return loaded, nil
+		}
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrTooLarge) {
+			return nil, err
+		}
+		marked := make(map[string]any, len(v)+1)
+		for k, x := range v {
+			marked[k] = x
+		}
+		marked[UnavailableKey] = true
+		return marked, nil
+	case []any:
+		result := make([]any, len(v))
+		for i, item := range v {
+			processed, err := ApplyOrMark(files, item, cwlDir)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = processed
+		}
+		return result, nil
+	default:
+		return val, nil
+	}
+}
+
+// HasUnavailable reports whether v holds a File marked UnavailableKey,
+// at any depth.
+func HasUnavailable(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if IsUnavailable(x) {
+			return true
+		}
+		for _, item := range x {
+			if HasUnavailable(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if HasUnavailable(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// StripUnavailable returns v without UnavailableKey marks, copying only
+// what changes.
+func StripUnavailable(v any) any {
+	if !HasUnavailable(v) {
+		return v
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			if k == UnavailableKey {
+				continue
+			}
+			out[k] = StripUnavailable(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = StripUnavailable(item)
+		}
+		return out
+	}
+	return v
 }

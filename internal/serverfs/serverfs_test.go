@@ -162,9 +162,10 @@ func TestConfinedStatAndReadDir(t *testing.T) {
 // The read limit, not the reported size, bounds what is read.
 func TestReadLimited(t *testing.T) {
 	if _, err := os.Stat("/dev/zero"); err == nil {
-		data, err := Unrestricted().ReadLimited("/dev/zero", 10)
-		if err != nil || len(data) != 10 {
-			t.Errorf("ReadLimited(/dev/zero) = %d bytes, %v", len(data), err)
+		// Only regular files are read, also unrestricted (the workers'
+		// loadContents): a device or FIFO cannot hold the reader.
+		if _, err := Unrestricted().ReadLimited("/dev/zero", 10); err == nil {
+			t.Error("unrestricted ReadLimited(/dev/zero) = nil, want an error")
 		}
 		if _, err := Confined("/dev").ReadLimited("/dev/zero", 10); err != ErrNotPermitted {
 			t.Errorf("confined ReadLimited(/dev/zero) = %v, want ErrNotPermitted", err)
@@ -172,6 +173,20 @@ func TestReadLimited(t *testing.T) {
 		if _, err := Unrestricted().Open("/dev/zero"); err != ErrNotPermitted {
 			t.Errorf("Open(/dev/zero) = %v, want ErrNotPermitted", err)
 		}
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Unrestricted().ReadLimited(fifo, 10); err == nil {
+		t.Error("unrestricted ReadLimited(fifo) = nil, want an error (and no hang)")
+	}
+	big := filepath.Join(t.TempDir(), "big")
+	if err := os.WriteFile(big, make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := Unrestricted().ReadLimited(big, 11); err != nil || len(data) != 11 {
+		t.Errorf("ReadLimited(big, 11) = %d bytes, %v", len(data), err)
 	}
 	if _, err := os.Stat("/proc/self/status"); err == nil {
 		data, err := Confined("/proc").ReadLimited("/proc/self/status", 1<<20)

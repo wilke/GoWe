@@ -1974,10 +1974,12 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 	stageInMs := time.Since(stageInStart).Milliseconds()
 
+	var loadIDs []string
 	if task.RuntimeHints != nil {
-		if err := loadJobContents(job, task.RuntimeHints.LoadContentsInputs, cfg.CWLDir); err != nil {
-			return nil, err
-		}
+		loadIDs = task.RuntimeHints.LoadContentsInputs
+	}
+	if err := loadJobContents(job, loadIDs, cfg.CWLDir); err != nil {
+		return nil, err
 	}
 
 	return &cwlJob{
@@ -1992,8 +1994,14 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 }
 
 // loadJobContents applies loadContents to the job inputs ids names
-// (RuntimeHints.LoadContentsInputs: the server left them to the worker).
+// (RuntimeHints.LoadContentsInputs: the server left them to the worker),
+// after stage-in, when a remote file has become local. Any server-side
+// mark (loadcontents.UnavailableKey) is removed from the job first: on the
+// worker every file is read as the task's tool reads it.
 func loadJobContents(job map[string]any, ids []string, cwlDir string) error {
+	for k, v := range job {
+		job[k] = loadcontents.StripUnavailable(v)
+	}
 	for _, id := range ids {
 		val, ok := job[id]
 		if !ok || val == nil {

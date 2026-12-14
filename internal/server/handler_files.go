@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -443,11 +444,23 @@ func (s *Server) serverFileRoots() []string {
 	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
-	var roots []string
+	var dirs []string
 	if cfg.Backend == "local" && cfg.Local.Dir != "" {
-		roots = append(roots, cfg.Local.Dir)
+		dirs = append(dirs, cfg.Local.Dir)
 	}
-	return append(roots, cfg.AllowedDownloadDirs...)
+	dirs = append(dirs, cfg.AllowedDownloadDirs...)
+	// A relative directory is taken relative to the server's working
+	// directory, as the download check (pathUnderAny) takes it.
+	roots := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			slog.Default().Warn("server file root ignored", "dir", d, "error", err)
+			continue
+		}
+		roots = append(roots, abs)
+	}
+	return roots
 }
 
 // isPathAllowed checks if a file path is under one of the allowed download directories.

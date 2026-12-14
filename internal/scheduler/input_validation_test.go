@@ -89,7 +89,7 @@ func TestPopulateToolAndJob_StampsInputValidationMode(t *testing.T) {
 			step := &steps[0]
 			task := &model.Task{}
 
-			if err := sched.populateToolAndJob(task, step, wf, map[string]any{}, map[string]*model.Task{}, nil, nil); err != nil {
+			if err := sched.populateToolAndJob(task, step, wf, map[string]any{}, map[string]*model.Task{}, nil); err != nil {
 				t.Fatalf("populateToolAndJob: %v", err)
 			}
 			if task.RuntimeHints == nil {

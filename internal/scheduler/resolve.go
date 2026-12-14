@@ -1,10 +1,8 @@
 package scheduler
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 
 	"github.com/me/gowe/internal/loadcontents"
@@ -306,20 +304,21 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 
 // ResolveWorkflowLoadContents applies loadContents for workflow inputs that have it enabled.
 // This reads file contents into the File object's "contents" field (64KB limit per CWL spec),
-// only from the files the policy allows (nil: none). An input with a File it does
-// not allow is passed on without contents; such inputs are returned, sorted.
-func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) (map[string]any, []string) {
+// only from the files the policy allows (nil: none). A File the server
+// cannot load (not allowed, not a local file) is passed on marked
+// loadcontents.UnavailableKey (loadcontents.ApplyOrMark); a missing or too
+// large file leaves the input unchanged, as before.
+func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
 	if wf == nil || wf.RawCWL == "" {
-		return inputs, nil
+		return inputs
 	}
 
 	p := parser.New(slog.Default())
 	graphDoc, err := p.ParseGraph([]byte(wf.RawCWL))
 	if err != nil || graphDoc.Workflow == nil {
-		return inputs, nil
+		return inputs
 	}
 
-	var refused []string
 	result := make(map[string]any)
 	for k, v := range inputs {
 		result[k] = v
@@ -333,19 +332,16 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		if !exists || val == nil {
 			continue
 		}
-		processed, err := loadcontents.ProcessWith(files, val, cwlDir)
-		if errors.Is(err, serverfs.ErrNotPermitted) {
-			slog.Default().Warn("loadContents not applied on the server: the file is not one the server staged", "input_id", inputID)
-			refused = append(refused, inputID)
-			continue
-		}
+		processed, err := loadcontents.ApplyOrMark(files, val, cwlDir)
 		if err != nil {
 			slog.Default().Error("loadContents failed", "input_id", inputID, "error", err)
 			continue
 		}
+		if loadcontents.HasUnavailable(processed) {
+			slog.Default().Info("loadContents left to the worker: the file is not one the server may read", "input_id", inputID)
+		}
 		result[inputID] = processed
 	}
 
-	sort.Strings(refused)
-	return result, refused
+	return result
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 )
@@ -18,6 +19,10 @@ import (
 // (SetServerFileRoots) and the submission's workspace stage directories.
 
 const lcSecret = "lc-outside-secret-7f3a"
+
+// lcUnavailable ends the error of a step whose server-side expression read
+// the contents of a file the server may not read.
+const lcUnavailable = "are not available to the server"
 
 // lcFiles returns an allowed root holding in.txt ("inside-ok"), and a file
 // outside it holding lcSecret.
@@ -140,8 +145,8 @@ func TestLoadContents_ExpressionToolInput(t *testing.T) {
 			runToTerminal(t, sched, sched.store, subID, 5)
 			si := getStepInstancesByStep(t, sched.store, subID)["s"]
 			if tt.wantOut == "" {
-				if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
-					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
+				if si.State != model.StepStateFailed || !strings.Contains(si.Error, lcUnavailable) {
+					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, lcUnavailable)
 				}
 			} else if si.State != model.StepStateCompleted || si.Outputs["out"] != tt.wantOut {
 				t.Errorf("step = %s %q outputs %v, want COMPLETED out=%q", si.State, si.Error, si.Outputs, tt.wantOut)
@@ -270,8 +275,8 @@ func TestLoadContents_StepInputValueFrom(t *testing.T) {
 			t.Fatal(err)
 		}
 		si := getStepInstancesByStep(t, sched.store, subID)["s"]
-		if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
-			t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
+		if si.State != model.StepStateFailed || !strings.Contains(si.Error, lcUnavailable) {
+			t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, lcUnavailable)
 		}
 		if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
 			t.Errorf("tasks = %d, want none", len(tasks))
@@ -356,8 +361,8 @@ func TestLoadContents_StepOutputFile(t *testing.T) {
 			runToTerminal(t, sched, sched.store, subID, 6)
 			si := getStepInstancesByStep(t, sched.store, subID)["s"]
 			if tc.wantOut == "" {
-				if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
-					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, serverfs.ErrNotPermitted)
+				if si.State != model.StepStateFailed || !strings.Contains(si.Error, lcUnavailable) {
+					t.Errorf("step = %s %q, want FAILED naming %q", si.State, si.Error, lcUnavailable)
 				}
 			} else if si.State != model.StepStateCompleted || si.Outputs["out"] != tc.wantOut {
 				t.Errorf("step = %s %q outputs %v, want COMPLETED out=%q", si.State, si.Error, si.Outputs, tc.wantOut)
@@ -516,7 +521,7 @@ func TestLoadContents_RefusalTextIsFixed(t *testing.T) {
 			map[string]any{"f": lcFile(path)}, nil, "mallory")
 		runToTerminal(t, sched, sched.store, subID, 5)
 		si := getStepInstancesByStep(t, sched.store, subID)["s"]
-		want := "expression tool: input f: " + serverfs.ErrNotPermitted.Error()
+		want := "expression tool: evaluate expression: contents of input f " + lcUnavailable
 		if si.Error != want {
 			t.Errorf("%s: step error = %q, want %q", path, si.Error, want)
 		}
@@ -525,7 +530,7 @@ func TestLoadContents_RefusalTextIsFixed(t *testing.T) {
 	subID := registerGraphWorkflowInputsAs(t, sched.store, lcExprCWL,
 		map[string]any{"f": lcFile(filepath.Join(root, "missing.txt"))}, nil, "mallory")
 	runToTerminal(t, sched, sched.store, subID, 5)
-	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; strings.Contains(si.Error, lcUnavailable) || strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
 		t.Errorf("missing file below a root: step error = %q, want no refusal", si.Error)
 	}
 }
@@ -712,7 +717,7 @@ $graph:
 				t.Fatal(err)
 			}
 			si := getStepInstancesByStep(t, sched.store, subID)["s"]
-			if si.State != model.StepStateFailed || !strings.HasSuffix(si.Error, serverfs.ErrNotPermitted.Error()) {
+			if si.State != model.StepStateFailed || !strings.HasSuffix(si.Error, lcUnavailable) {
 				t.Errorf("step = %s %q, want FAILED with the refusal", si.State, si.Error)
 			}
 			if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
@@ -765,36 +770,157 @@ $graph:
     outputs: []
 `
 
-// A refused loadContents input consumed by a sub-workflow step fails that
-// step with the fixed refusal: no proxy task, no child submission, nothing
-// of the file recorded. Below a root the sub-workflow starts.
+// A sub-workflow step passes a File whose loadContents the server did not
+// apply on to its child submission still marked: the child's worker task
+// names it in LoadContentsInputs (the worker loads it), its job carries no
+// mark, and nothing of the file is recorded anywhere.
 func TestLoadContents_SubWorkflowConsumer(t *testing.T) {
-	root, inside, outside := lcFiles(t)
-
+	root, _, outside := lcFiles(t)
 	sched := lcSched(t, root)
 	queueOnlyWorkerExecutor(sched, sched.store)
+	ctx := context.Background()
 	subID := registerGraphWorkflowInputsAs(t, sched.store, lcSubwfCWL,
 		map[string]any{"f": lcFile(outside)}, nil, "mallory")
-	if err := sched.Tick(context.Background()); err != nil {
-		t.Fatal(err)
+	var child *model.Submission
+	for i := 0; i < 4 && child == nil; i++ {
+		if err := sched.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, proxy := range hintsByStep(t, sched, subID)["s"] {
+			if kids, err := sched.store.GetChildSubmissions(ctx, proxy.ID); err == nil && len(kids) == 1 {
+				child = kids[0]
+			}
+		}
 	}
-	si := getStepInstancesByStep(t, sched.store, subID)["s"]
-	if si.State != model.StepStateFailed || si.Error != "resolve inputs: input f: "+serverfs.ErrNotPermitted.Error() {
-		t.Errorf("step = %s %q, want FAILED with the refusal", si.State, si.Error)
+	if child == nil {
+		si := getStepInstancesByStep(t, sched.store, subID)["s"]
+		t.Fatalf("no child submission (step %s %q)", si.State, si.Error)
 	}
-	if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
-		t.Errorf("tasks = %d, want none (no proxy task)", len(tasks))
+	var cat []*model.Task
+	for i := 0; i < 4 && len(cat) == 0; i++ {
+		if err := sched.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cat = hintsByStep(t, sched, child.ID)["cat"]
+	}
+	if len(cat) != 1 {
+		si := getStepInstancesByStep(t, sched.store, child.ID)["cat"]
+		t.Fatalf("child tasks = %d (step %v), want 1", len(cat), si)
+	}
+	if got := cat[0].RuntimeHints.LoadContentsInputs; !slices.Equal(got, []string{"f"}) {
+		t.Errorf("child LoadContentsInputs = %v, want [f]", got)
+	}
+	if loadcontents.HasUnavailable(cat[0].Job) {
+		t.Errorf("child job keeps the mark: %v", cat[0].Job)
 	}
 	assertNoSecret(t, sched, subID)
+	assertNoSecret(t, sched, child.ID)
+}
 
-	sched = lcSched(t, root)
+// A when or valueFrom that does not read the contents of a File the server
+// may not read works: the step runs and the worker loads the contents.
+func TestLoadContents_ExpressionsNotReadingContents(t *testing.T) {
+	root, _, outside := lcFiles(t)
+	header := `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+      - class: StepInputExpressionRequirement
+    inputs:
+      f:
+        type: File
+        loadContents: true
+    outputs: []
+    steps:
+      s:
+        run: "#cat-tool"
+`
+	tool := `
+  - id: cat-tool
+    class: CommandLineTool
+    baseCommand: cat
+    inputs:
+      f: File
+      name: string?
+    outputs: []
+`
+	docs := map[string]string{
+		"when": header + `        when: $(inputs.f.path != null)
+        in:
+          f: f
+        out: []
+` + tool,
+		"valueFrom": header + `        in:
+          f: f
+          name:
+            source: f
+            valueFrom: $(self.path)
+        out: []
+` + tool,
+	}
+	for name, doc := range docs {
+		t.Run(name, func(t *testing.T) {
+			sched := lcSched(t, root)
+			queueOnlyWorkerExecutor(sched, sched.store)
+			subID := registerGraphWorkflowInputsAs(t, sched.store, doc,
+				map[string]any{"f": lcFile(outside)}, nil, "mallory")
+			if err := sched.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			tasks := hintsByStep(t, sched, subID)["s"]
+			if len(tasks) != 1 {
+				si := getStepInstancesByStep(t, sched.store, subID)["s"]
+				t.Fatalf("tasks = %d (step %s %q), want 1", len(tasks), si.State, si.Error)
+			}
+			if got := tasks[0].RuntimeHints.LoadContentsInputs; !slices.Equal(got, []string{"f"}) {
+				t.Errorf("LoadContentsInputs = %v, want [f]", got)
+			}
+			assertNoSecret(t, sched, subID)
+		})
+	}
+}
+
+// A File with a remote location (not a local file) and loadContents is
+// left to the worker like a file outside the roots.
+func TestLoadContents_RemoteLocationLeftToWorker(t *testing.T) {
+	root, _, _ := lcFiles(t)
+	sched := lcSched(t, root)
 	queueOnlyWorkerExecutor(sched, sched.store)
-	subID = registerGraphWorkflowInputsAs(t, sched.store, lcSubwfCWL,
-		map[string]any{"f": lcFile(inside)}, nil, "mallory")
+	remote := map[string]any{"class": "File", "location": "shock://shock.example.org/node/abc", "basename": "r.txt"}
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcWorkflowInputCWL,
+		map[string]any{"f": remote}, nil, "mallory")
 	if err := sched.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; si.State == model.StepStateFailed {
-		t.Errorf("below a root: step FAILED %q, want the sub-workflow started", si.Error)
+	tasks := hintsByStep(t, sched, subID)["s"]
+	if len(tasks) != 1 {
+		si := getStepInstancesByStep(t, sched.store, subID)["s"]
+		t.Fatalf("tasks = %d (step %s %q), want 1", len(tasks), si.State, si.Error)
+	}
+	if got := tasks[0].RuntimeHints.LoadContentsInputs; !slices.Equal(got, []string{"f"}) {
+		t.Errorf("LoadContentsInputs = %v, want [f]", got)
+	}
+}
+
+// An ExpressionTool whose output directory cannot be used (its parent is
+// not the server's private directory) fails instead of completing with
+// unmaterialised outputs.
+func TestExpressionTool_OutputDirRefusedFailsStep(t *testing.T) {
+	root, inside, _ := lcFiles(t)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	if err := os.Symlink(t.TempDir(), filepath.Join(tmp, "gowe-exprtool")); err != nil {
+		t.Fatal(err)
+	}
+	sched := lcSched(t, root)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcExprCWL,
+		map[string]any{"f": lcFile(inside)}, nil, "mallory")
+	runToTerminal(t, sched, sched.store, subID, 5)
+	si := getStepInstancesByStep(t, sched.store, subID)["s"]
+	if si.State != model.StepStateFailed || !strings.Contains(si.Error, "output directory") {
+		t.Errorf("step = %s %q, want FAILED naming the output directory", si.State, si.Error)
 	}
 }

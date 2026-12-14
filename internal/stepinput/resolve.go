@@ -9,6 +9,7 @@ package stepinput
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -38,13 +39,6 @@ type Options struct {
 
 	// Files decides which local files loadContents reads (nil: none).
 	Files *serverfs.Policy
-	// ContentsNeeded: the step's tool is evaluated where it cannot load
-	// contents itself (an ExpressionTool), so a File loadContents may not
-	// read fails the resolution, as it does for an input with valueFrom.
-	ContentsNeeded bool
-	// Refused, when set, is called with the id of each input whose
-	// loadContents Files refused and that was kept without contents.
-	Refused func(inputID string)
 }
 
 // ResolveInputs resolves step inputs following CWL semantics:
@@ -129,19 +123,14 @@ func ResolveInputs(
 
 	// Second pass: apply loadContents before valueFrom.
 	// This happens before valueFrom so expressions can access self.contents.
-	// A File the policy does not let the server read is passed on without
-	// contents (tool execution loads it where the tool declares
-	// loadContents), unless its contents are needed here: by the input's
-	// valueFrom or by a tool that runs on the server.
+	// A File the server cannot read is passed on marked
+	// loadcontents.UnavailableKey (see ApplyLoadContents).
 	for _, inp := range inputs {
 		if inp.LoadContents {
 			if val := resolved[inp.ID]; val != nil {
 				loaded, err := ApplyLoadContents(val, opts.CWLDir, opts.Files)
-				if err != nil && (inp.ValueFrom != "" || opts.ContentsNeeded) {
+				if err != nil {
 					return nil, fmt.Errorf("input %s: %w", inp.ID, err)
-				}
-				if errors.Is(err, serverfs.ErrNotPermitted) && opts.Refused != nil {
-					opts.Refused(inp.ID)
 				}
 				resolved[inp.ID] = loaded
 			}
@@ -275,10 +264,12 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 // reading only the files the policy allows (a nil policy allows none).
 // This implements CWL's loadContents feature for File objects.
 //
-// A File that cannot be read is left unchanged. A File the policy does not
-// allow, and that carries no contents yet, is also left unchanged and
-// reported with an error wrapping serverfs.ErrNotPermitted; the returned
-// value then holds every other File processed.
+// A File that does not exist is left unchanged. A File that cannot be read
+// for another reason (not allowed by the policy, not a local file, not a
+// regular file) and carries no contents yet is returned marked
+// loadcontents.UnavailableKey: an expression reading its contents fails
+// (cwlexpr.ErrContentsUnavailable), a worker task loads them itself
+// (RuntimeHints.LoadContentsInputs).
 func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
@@ -294,14 +285,14 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			if p, ok := v["location"].(string); ok && p != "" {
 				candidates = append(candidates, p)
 			}
-			if len(candidates) == 0 {
+			if len(candidates) == 0 || loadcontents.IsUnavailable(v) {
 				return value, nil
 			}
 
 			// Read up to 64 KiB of the first readable candidate.
 			var data []byte
 			var err error
-			denied := false
+			unreadable := false
 			for _, path := range candidates {
 				// Handle file:// URLs.
 				path = strings.TrimPrefix(path, "file://")
@@ -309,18 +300,25 @@ func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 				if !filepath.IsAbs(path) && cwlDir != "" {
 					path = filepath.Join(cwlDir, path)
 				}
-				if data, err = loadcontents.Read(files, path); err == nil {
+				if strings.Contains(path, "://") {
+					err = serverfs.ErrNotLocal
+				} else if data, err = loadcontents.Read(files, path); err == nil {
 					break
 				}
-				if errors.Is(err, serverfs.ErrNotPermitted) {
-					denied = true
+				if !errors.Is(err, fs.ErrNotExist) {
+					unreadable = true
 				}
 			}
 			if err != nil {
-				if denied && !loadcontents.HasContents(v) {
-					return value, serverfs.ErrNotPermitted
+				if unreadable && !loadcontents.HasContents(v) {
+					marked := make(map[string]any, len(v)+1)
+					for k, val := range v {
+						marked[k] = val
+					}
+					marked[loadcontents.UnavailableKey] = true
+					return marked, nil
 				}
-				return value, nil // Return unchanged if we can't read.
+				return value, nil // Return unchanged if it does not exist.
 			}
 			if len(data) > loadcontents.MaxSize {
 				data = data[:loadcontents.MaxSize]

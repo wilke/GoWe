@@ -6,6 +6,7 @@ package exprtool
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -23,8 +24,10 @@ type ExecuteOptions struct {
 	// CWLDir is the directory containing the CWL file, used for resolving paths.
 	CWLDir string
 
-	// Files decides which local files loadContents reads (nil: none). An
-	// input whose File it may not read fails the evaluation.
+	// Files decides which local files loadContents reads (nil: none). A
+	// File it may not read, or that is not a local file, is marked
+	// loadcontents.UnavailableKey: the expression fails only if it reads
+	// that File's contents (cwlexpr.ErrContentsUnavailable).
 	Files *serverfs.Policy
 }
 
@@ -89,9 +92,10 @@ func Execute(tool *cwl.ExpressionTool, inputs map[string]any, opts ExecuteOption
 
 // applyLoadContents reads the first 64 KiB of a file and adds it to the contents field,
 // reading only the files the policy allows. This implements CWL's loadContents
-// feature for File objects. A File that cannot be read is left unchanged; a
-// File the policy does not allow, and that carries no contents yet, is an
-// error wrapping serverfs.ErrNotPermitted.
+// feature for File objects. A File that does not exist is left unchanged; a
+// File that cannot be read for another reason (not allowed by the policy,
+// not a local file, not a regular file) and carries no contents yet is
+// returned marked loadcontents.UnavailableKey.
 func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
@@ -104,7 +108,7 @@ func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			} else if p, ok := v["location"].(string); ok {
 				path = p
 			}
-			if path == "" {
+			if path == "" || loadcontents.IsUnavailable(v) {
 				return value, nil
 			}
 
@@ -119,12 +123,23 @@ func applyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, e
 			}
 
 			// Read up to 64 KiB of the file.
-			data, err := loadcontents.Read(files, path)
+			var data []byte
+			var err error
+			if strings.Contains(path, "://") {
+				err = serverfs.ErrNotLocal
+			} else {
+				data, err = loadcontents.Read(files, path)
+			}
 			if err != nil {
-				if errors.Is(err, serverfs.ErrNotPermitted) && !loadcontents.HasContents(v) {
-					return nil, err
+				if errors.Is(err, fs.ErrNotExist) || loadcontents.HasContents(v) {
+					return value, nil // Return unchanged if it does not exist.
 				}
-				return value, nil // Return unchanged if we can't read.
+				marked := make(map[string]any, len(v)+1)
+				for k, val := range v {
+					marked[k] = val
+				}
+				marked[loadcontents.UnavailableKey] = true
+				return marked, nil
 			}
 			if len(data) > loadcontents.MaxSize {
 				data = data[:loadcontents.MaxSize]

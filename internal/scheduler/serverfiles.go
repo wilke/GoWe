@@ -146,5 +146,5 @@ const (
 
 // serverListing lists directories as files allows, within the limits above.
 func serverListing(files *serverfs.Policy) *cwltool.Lister {
-	return &cwltool.Lister{ReadDir: files.ReadDir, MaxDepth: serverListingMaxDepth, MaxEntries: serverListingMaxEntries}
+	return &cwltool.Lister{ReadDir: files.ReadDirN, MaxDepth: serverListingMaxDepth, MaxEntries: serverListingMaxEntries}
 }

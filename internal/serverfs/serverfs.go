@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -26,6 +27,10 @@ import (
 // policy at all. Its text is the same for every refusal (it reaches users);
 // the reason is logged on the server only.
 var ErrNotPermitted = errors.New("not a file the server staged")
+
+// ErrNotLocal is wrapped by the error for a location with a scheme other
+// than file:// (ws://, shock://, http(s)://, s3://...).
+var ErrNotLocal = errors.New("not a local file")
 
 // Policy decides which local paths the server may read. A nil *Policy
 // allows none.
@@ -93,7 +98,7 @@ func (p *Policy) resolve(path string) (root, rel string, err error) {
 		return "", "", refuse(path, "no policy")
 	}
 	if strings.Contains(path, "://") {
-		return "", "", fmt.Errorf("not a local file: %s", path)
+		return "", "", fmt.Errorf("%w: %s", ErrNotLocal, path)
 	}
 	if !filepath.IsAbs(path) {
 		return "", "", refuse(path, "relative path")
@@ -177,14 +182,15 @@ func (p *Policy) Open(path string) (*os.File, error) {
 }
 
 // ReadLimited returns at most max bytes of the regular file at path. Under
-// an unrestricted policy the file is opened as os.Open would (the standalone
-// runner's loadContents is unchanged); the limit applies either way.
+// an unrestricted policy any path is opened (the standalone runner's and
+// the workers' loadContents), but non-blocking and only a regular file, so
+// a FIFO or device cannot hold the caller; the limit applies either way.
 func (p *Policy) ReadLimited(path string, max int64) ([]byte, error) {
 	path = strings.TrimPrefix(path, "file://")
 	var f *os.File
 	var err error
 	if p.IsUnrestricted() {
-		f, err = os.Open(path)
+		f, err = openRegular(path)
 	} else {
 		f, err = p.Open(path)
 	}
@@ -197,6 +203,24 @@ func (p *Policy) ReadLimited(path string, max int64) ([]byte, error) {
 		return nil, fmt.Errorf("read file contents: %w", err)
 	}
 	return data, nil
+}
+
+// openRegular opens path non-blocking and returns it only when it is a
+// regular file.
+func openRegular(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("not a regular file: %s", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // Stat returns the file information of path (symlinks followed within the
@@ -225,28 +249,45 @@ func (p *Policy) Stat(path string) (fs.FileInfo, error) {
 	return info, nil
 }
 
-// ReadDir lists the directory at path.
+// ReadDir lists the directory at path, sorted by name.
 func (p *Policy) ReadDir(path string) ([]fs.DirEntry, error) {
+	return p.ReadDirN(path, -1)
+}
+
+// ReadDirN lists at most n entries of the directory at path (all when
+// n <= 0), sorted by name; a caller asking for one more than it accepts
+// learns that a directory is too large without reading all of it.
+func (p *Policy) ReadDirN(path string, n int) ([]fs.DirEntry, error) {
 	path = strings.TrimPrefix(path, "file://")
+	var f *os.File
 	if p.IsUnrestricted() {
-		return os.ReadDir(path)
-	}
-	root, rel, err := p.resolve(path)
-	if err != nil {
-		return nil, err
-	}
-	r, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, refuse(path, err.Error())
-	}
-	defer r.Close()
-	f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, refuse(path, err.Error())
+		var err error
+		if f, err = os.Open(path); err != nil {
+			return nil, err
+		}
+	} else {
+		root, rel, err := p.resolve(path)
+		if err != nil {
+			return nil, err
+		}
+		r, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, refuse(path, err.Error())
+		}
+		defer r.Close()
+		if f, err = r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
+			return nil, refuse(path, err.Error())
+		}
+		if info, err := f.Stat(); err != nil || !info.IsDir() {
+			f.Close()
+			return nil, refuse(path, "not a directory")
+		}
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.IsDir() {
-		return nil, refuse(path, "not a directory")
+	entries, err := f.ReadDir(n)
+	if err != nil && !(errors.Is(err, io.EOF) && n > 0) {
+		return nil, err
 	}
-	return f.ReadDir(-1)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
 }
