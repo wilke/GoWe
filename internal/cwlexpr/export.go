@@ -68,7 +68,9 @@ type resultExporter struct {
 	pending    any
 	pendingKey goKey
 	inside     map[goKey]goKey
+	freeRoots  map[goKey]any      // the free references, marked
 	found      map[goKey]struct{} // markFree scratch, reused
+	contained  []goKey            // markFree scratch
 }
 
 type exported struct {
@@ -156,14 +158,16 @@ func (x *resultExporter) chargeRefs(r *refNode) error {
 
 // callerRef exports caller data the script left unchanged, returned as is.
 //
-// A reference is free (one value) when it overlaps no other free one: it is
-// neither inside one nor contains one. Free references are thus disjoint
-// parts of the caller data and add at most its size to what later walkers
-// see; every other reference (the same value again, a part of a free one,
-// a value containing one) is charged with its full size. The first
-// reference costs nothing to check; the walks that decide overlap start
-// with the second distinct one and visit each caller container a bounded
-// number of times.
+// A reference is free (one value) when it overlaps no other free one, and
+// a new reference that contains free ones becomes free in their place
+// (they are charged instead), so which one is free does not depend on the
+// order the result names them. Free references are thus disjoint parts of
+// the caller data and add at most its size to what later walkers see;
+// every other reference (the same value again, a part of a free one, a
+// partial overlap through shared values) is charged with its full size.
+// The first reference costs nothing to check; the walks that decide
+// overlap start with the second distinct one and visit each caller
+// container a bounded number of times.
 func (x *resultExporter) callerRef(src any) (exported, error) {
 	if err := x.countNodes(1); err != nil {
 		return exported{}, err
@@ -181,38 +185,51 @@ func (x *resultExporter) callerRef(src any) (exported, error) {
 			return e, nil
 		}
 		if x.pending != nil {
-			x.markFree(x.pendingKey, x.pending)
+			if _, err := x.markFree(x.pendingKey, x.pending); err != nil {
+				return exported{}, err
+			}
 			x.pending = nil
 		}
-		if _, in := x.inside[key]; !in && x.markFree(key, src) {
-			return e, nil
+		if _, in := x.inside[key]; !in {
+			free, err := x.markFree(key, src)
+			if err != nil {
+				return exported{}, err
+			}
+			if free {
+				return e, nil
+			}
 		}
 	}
-	s, err := x.goSize(src)
-	if err != nil {
-		return exported{}, err
-	}
-	if err := x.countNodes(s - 1); err != nil {
-		return exported{}, err
-	}
-	return e, nil
+	return e, x.charge(src)
 }
 
-// markFree records every container of src as inside the free reference
-// root, unless one of them already is inside another free reference (then
-// nothing is recorded and it returns false).
-func (x *resultExporter) markFree(root goKey, src any) bool {
+// charge counts the full size of a caller value already counted as one.
+func (x *resultExporter) charge(src any) error {
+	s, err := x.goSize(src)
+	if err != nil {
+		return err
+	}
+	return x.countNodes(s - 1)
+}
+
+// markFree makes src a free reference unless it partially overlaps a free
+// one: its containers are recorded as inside it, and the free references
+// it contains are charged and stop being free.
+func (x *resultExporter) markFree(root goKey, src any) (bool, error) {
 	if x.inside == nil {
 		x.inside = make(map[goKey]goKey)
+		x.freeRoots = make(map[goKey]any)
 	}
 	if x.found == nil {
 		x.found = make(map[goKey]struct{})
 	}
+	x.contained = x.contained[:0]
 	disjoint := x.markWalk(src)
 	if disjoint {
 		for k := range x.found {
 			x.inside[k] = root
 		}
+		x.freeRoots[root] = src
 	}
 	// Clearing costs the map's capacity: drop a big one instead.
 	if len(x.found) > 1024 {
@@ -220,11 +237,22 @@ func (x *resultExporter) markFree(root goKey, src any) bool {
 	} else {
 		clear(x.found)
 	}
-	return disjoint
+	if !disjoint {
+		return false, nil
+	}
+	for _, k := range x.contained {
+		f := x.freeRoots[k]
+		delete(x.freeRoots, k)
+		if err := x.charge(f); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
-// markWalk collects the containers of v into x.found, returning false as
-// soon as one is inside a free reference.
+// markWalk collects the containers of v into x.found and the free
+// references it contains into x.contained, returning false when it meets
+// a part of a free reference that is not its root (a partial overlap).
 func (x *resultExporter) markWalk(v any) bool {
 	switch v.(type) {
 	case nil, string, bool, int, int64, float64:
@@ -234,7 +262,11 @@ func (x *resultExporter) markWalk(v any) bool {
 	if !ok {
 		return true
 	}
-	if _, in := x.inside[key]; in {
+	if r, in := x.inside[key]; in {
+		if _, free := x.freeRoots[key]; free && r == key {
+			x.contained = append(x.contained, key)
+			return true
+		}
 		return false
 	}
 	if _, done := x.found[key]; done {

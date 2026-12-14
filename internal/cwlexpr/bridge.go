@@ -1,6 +1,7 @@
 package cwlexpr
 
 import (
+	"fmt"
 	"reflect"
 	"sort"
 
@@ -418,14 +419,19 @@ type lazyArray struct {
 	// elements and what was appended after them; nil = not set (from orig
 	// below origLen, else a hole). sparse holds values written further out,
 	// so a write far past the end allocates nothing for the gap.
-	items   []goja.Value
-	sparse  map[int]goja.Value
-	n       int // current length
-	origLen int // leading elements still taken from orig
+	items     []goja.Value
+	sparse    map[int]goja.Value
+	sparseMax int // no sparse key is above this
+	n         int // current length
+	origLen   int // leading elements still taken from orig
 }
 
-// maxArrayLength is the JavaScript array length limit (2^32 - 1).
-const maxArrayLength = 1<<32 - 1
+// refuseLength throws a TypeError for an index or length past what any
+// result could hold: a view stays bounded for goja builtins that do work
+// in proportion to its length (Object.keys, sort, JSON.stringify).
+func (a *lazyArray) refuseLength(n int) {
+	panic(a.b.vm.NewTypeError(fmt.Sprintf("array length %d exceeds the expression result limit of %d values", n, MaxResultNodes)))
+}
 
 func (a *lazyArray) origAt(idx int) any {
 	if a.fast {
@@ -472,8 +478,11 @@ func (a *lazyArray) growToOrig() {
 }
 
 func (a *lazyArray) Set(idx int, val goja.Value) bool {
-	if idx < 0 || idx >= maxArrayLength {
+	if idx < 0 {
 		return false
+	}
+	if idx >= MaxResultNodes {
+		a.refuseLength(idx + 1)
 	}
 	if idx >= a.n {
 		a.n = idx + 1
@@ -493,23 +502,38 @@ func (a *lazyArray) Set(idx int, val goja.Value) bool {
 			a.sparse = make(map[int]goja.Value)
 		}
 		a.sparse[idx] = val
+		a.sparseMax = max(a.sparseMax, idx)
 	}
 	a.markWritten()
 	return true
 }
 
 func (a *lazyArray) SetLen(n int) bool {
-	if n < 0 || n > maxArrayLength {
+	if n < 0 {
 		return false
+	}
+	if n > MaxResultNodes {
+		a.refuseLength(n)
 	}
 	if n < len(a.items) {
 		clear(a.items[n:])
 		a.items = a.items[:n]
 	}
-	for k := range a.sparse {
-		if k >= n {
-			delete(a.sparse, k)
+	// Drop sparse keys >= n: by range when it is the smaller, so that
+	// shrinking (pop) costs what it drops.
+	if len(a.sparse) > 0 && n <= a.sparseMax {
+		if a.sparseMax-n < len(a.sparse) {
+			for k := n; k <= a.sparseMax; k++ {
+				delete(a.sparse, k)
+			}
+		} else {
+			for k := range a.sparse {
+				if k >= n {
+					delete(a.sparse, k)
+				}
+			}
 		}
+		a.sparseMax = n - 1
 	}
 	if n < a.origLen {
 		a.origLen = n

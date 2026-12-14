@@ -89,7 +89,8 @@ func TestEvaluate_CallerReferenceOverlap(t *testing.T) {
 	}{
 		{`${ return inputs.p; }`, true},
 		{`${ return [inputs.p.x, inputs.p.y]; }`, true}, // disjoint siblings: free
-		{`${ return [inputs.p.x, inputs.p]; }`, false},  // parent contains a free one
+		{`${ return [inputs.p.x, inputs.p]; }`, true},   // parent takes over, child charged 2.1M
+		{`${ return [inputs.p.x, inputs.p.y, inputs.p]; }`, false},
 		{`${ return [inputs.p, inputs.p.x, inputs.p.y]; }`, false},
 		{`${ return [inputs.p, inputs.p.x]; }`, true}, // child charged 2.1M: fits
 		{`${ return [inputs.p.x, inputs.p.x]; }`, true},
