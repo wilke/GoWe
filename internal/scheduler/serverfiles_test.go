@@ -924,3 +924,61 @@ func TestExpressionTool_OutputDirRefusedFailsStep(t *testing.T) {
 		t.Errorf("step = %s %q, want FAILED naming the output directory", si.State, si.Error)
 	}
 }
+
+const lcLiteralOutCWL = `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs: []
+    outputs:
+      o:
+        type: File
+        outputSource: s/o
+    steps:
+      s:
+        run: "#expr"
+        in: []
+        out: [o]
+  - id: expr
+    class: ExpressionTool
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs: []
+    outputs:
+      o: File
+    expression: "${return {'o': {'class': 'File', 'basename': 'x.txt', 'contents': 'literal-ok'}};}"
+`
+
+// A file an ExpressionTool writes goes to its own subdirectory below the
+// submission tree's expression output root, so the server may read it for
+// that tree (a downstream loadContents) and for no other submission.
+func TestExpressionToolOutput_WrittenBelowRoot(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	sched := lcSched(t)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcLiteralOutCWL, map[string]any{}, nil, "mallory")
+	runToTerminal(t, sched, sched.store, subID, 5)
+	si := getStepInstancesByStep(t, sched.store, subID)["s"]
+	o, _ := si.Outputs["o"].(map[string]any)
+	p, _ := o["path"].(string)
+	if si.State != model.StepStateCompleted || p == "" {
+		t.Fatalf("step = %s %q, outputs %v", si.State, si.Error, si.Outputs)
+	}
+	if want := exprOutputRoot(subID) + string(filepath.Separator); !strings.HasPrefix(p, want) || !strings.Contains(p, string(filepath.Separator)+"out-") {
+		t.Errorf("output path = %s, want an out-* directory below %s", p, want)
+	}
+	ctx := context.Background()
+	sub, err := sched.store.GetSubmission(ctx, subID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := sched.serverFilePolicy(ctx, sub).ReadLimited(p, 64); err != nil || string(data) != "literal-ok" {
+		t.Errorf("own output = %q, %v; want readable", data, err)
+	}
+	other := sched.serverFilePolicy(ctx, &model.Submission{ID: "sub_other", SubmittedBy: "mallory"})
+	if _, err := other.ReadLimited(p, 64); err == nil {
+		t.Error("another submission may read the output")
+	}
+}
