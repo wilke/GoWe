@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/me/gowe/internal/iwdr"
+	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/pkg/model"
 	gort "github.com/me/gowe/pkg/runtime"
 	"github.com/me/gowe/pkg/staging"
@@ -417,6 +418,12 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			}
 			volumeMountPoint = parent
 		}
+		if err := runtimearg.BindValue(opts.DockerVolume); err != nil {
+			return nil, fmt.Errorf("docker volume: %w", err)
+		}
+		if err := runtimearg.BindValue(volumeMountPoint); err != nil {
+			return nil, fmt.Errorf("docker volume mount point: %w", err)
+		}
 		dockerArgs = append(dockerArgs, "-v", opts.DockerVolume+":"+volumeMountPoint)
 
 		// Use the actual workdir path as the container working directory.
@@ -428,6 +435,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			// Use volume-subpath so the tool container can write to the
 			// dockerOutputDirectory and outputs are captured on the volume.
 			subpath := strings.TrimPrefix(outputDir, volumeMountPoint+"/")
+			if err := checkMountPaths(subpath, dockerOutputDir); err != nil {
+				return nil, fmt.Errorf("dockerOutputDirectory: %w", err)
+			}
 			dockerArgs = append(dockerArgs, "--mount",
 				fmt.Sprintf("type=volume,source=%s,target=%s,volume-subpath=%s",
 					opts.DockerVolume, dockerOutputDir, subpath))
@@ -446,7 +456,11 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			}
 			// Out-of-volume files: use host path translation.
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s,readonly", translatedPath, containerPath))
+			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
+			if err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// Mount IWDR files at absolute paths.
@@ -458,31 +472,53 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 				// HostPath is on the volume but needs a different container path.
 				// Use volume-subpath to mount from the named volume.
 				subpath := strings.TrimPrefix(m.HostPath, volumeMountPoint+"/")
+				if err := checkMountPaths(subpath, m.ContainerPath); err != nil {
+					return nil, fmt.Errorf("InitialWorkDirRequirement mount: %w", err)
+				}
+				roOpt := ""
+				if m.ReadOnly {
+					roOpt = ",readonly"
+				}
 				dockerArgs = append(dockerArgs, "--mount",
 					fmt.Sprintf("type=volume,source=%s,target=%s,volume-subpath=%s%s",
-						opts.DockerVolume, m.ContainerPath, subpath, dockerReadOnly(m)))
+						opts.DockerVolume, m.ContainerPath, subpath, roOpt))
 				continue
 			}
 			absHostPath := translateDockerPath(ResolveSymlinks(m.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s%s", absHostPath, m.ContainerPath, dockerReadOnly(m)))
+			mountArgs, err := dockerBindMount(absHostPath, m.ContainerPath, m.ReadOnly)
+			if err != nil {
+				return nil, fmt.Errorf("InitialWorkDirRequirement mount: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// Extra bind mounts (pre-staged datasets, admin paths).
 		for _, eb := range opts.ExtraBinds {
 			src := translateDockerPath(ResolveSymlinks(eb.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount",
-				fmt.Sprintf("type=bind,source=%s,target=%s", src, eb.ContainerPath))
+			mountArgs, err := dockerBindMount(src, eb.ContainerPath, false)
+			if err != nil {
+				return nil, fmt.Errorf("extra bind: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 	} else {
 		// Bind mount mode: mount working directory with optional host path translation.
 		// Use --mount syntax to handle paths with colons (Docker -v uses : as separator).
 		absWorkDir := translateDockerPath(ResolveSymlinks(workDir), opts.DockerHostPathMap)
-		dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=/var/spool/cwl", absWorkDir))
+		mountArgs, err := dockerBindMount(absWorkDir, "/var/spool/cwl", false)
+		if err != nil {
+			return nil, fmt.Errorf("working directory mount: %w", err)
+		}
+		dockerArgs = append(dockerArgs, mountArgs...)
 
 		// If dockerOutputDirectory is specified, mount outputDir there.
 		if dockerOutputDir != "" {
 			absOutputDir := translateDockerPath(ResolveSymlinks(outputDir), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", absOutputDir, dockerOutputDir))
+			mountArgs, err := dockerBindMount(absOutputDir, dockerOutputDir, false)
+			if err != nil {
+				return nil, fmt.Errorf("dockerOutputDirectory mount: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// Set working directory.
@@ -490,26 +526,40 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 
 		// Mount tmp directory.
 		absTmpDir := translateDockerPath(ResolveSymlinks(tmpDir), opts.DockerHostPathMap)
-		dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=/tmp", absTmpDir))
+		if mountArgs, err = dockerBindMount(absTmpDir, "/tmp", false); err != nil {
+			return nil, fmt.Errorf("tmp directory mount: %w", err)
+		}
+		dockerArgs = append(dockerArgs, mountArgs...)
 
 		// Mount input files that are outside working directory.
 		mounts := CollectInputMounts(inputs)
 		for containerPath, hostPath := range mounts {
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s,readonly", translatedPath, containerPath))
+			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
+			if err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// Mount files/directories at absolute paths (from InitialWorkDirRequirement with absolute entryname).
 		for _, m := range containerMounts {
 			absHostPath := translateDockerPath(ResolveSymlinks(m.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s%s", absHostPath, m.ContainerPath, dockerReadOnly(m)))
+			mountArgs, err := dockerBindMount(absHostPath, m.ContainerPath, m.ReadOnly)
+			if err != nil {
+				return nil, fmt.Errorf("InitialWorkDirRequirement mount: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// Extra bind mounts (pre-staged datasets, admin paths).
 		for _, eb := range opts.ExtraBinds {
 			src := translateDockerPath(ResolveSymlinks(eb.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount",
-				fmt.Sprintf("type=bind,source=%s,target=%s", src, eb.ContainerPath))
+			mountArgs, err := dockerBindMount(src, eb.ContainerPath, false)
+			if err != nil {
+				return nil, fmt.Errorf("extra bind: %w", err)
+			}
+			dockerArgs = append(dockerArgs, mountArgs...)
 		}
 
 		// CWL spec requires HOME=$runtime.outdir and TMPDIR=$runtime.tmpdir
@@ -537,6 +587,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 	}
 
 	// Add image.
+	if err := runtimearg.Image(dockerImage); err != nil {
+		return nil, err
+	}
 	dockerArgs = append(dockerArgs, dockerImage)
 
 	// Add tool command. For ShellCommandRequirement, wrap in /bin/sh -c.
@@ -731,14 +784,27 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Apptainer does not allow overriding HOME via --env; use --home instead
 	// which both bind-mounts the directory and sets $HOME.
 	absWorkDir := ResolveSymlinks(workDir)
+	if err := runtimearg.BindValue(absWorkDir); err != nil {
+		return nil, fmt.Errorf("working directory: %w", err)
+	}
+	if err := runtimearg.BindValue(containerWorkDir); err != nil {
+		return nil, fmt.Errorf("dockerOutputDirectory: %w", err)
+	}
 	apptainerArgs = append(apptainerArgs, "--home", absWorkDir+":"+containerWorkDir)
 
 	// If dockerOutputDirectory is specified and differs from default,
 	// also mount workDir at /var/spool/cwl for CWL compatibility.
 	if dockerOutputDir != "" {
-		apptainerArgs = append(apptainerArgs, apptainerMount(absWorkDir, "/var/spool/cwl", "")...)
+		mountArgs, err := apptainerMount(absWorkDir, "/var/spool/cwl", "")
+		if err != nil {
+			return nil, fmt.Errorf("working directory mount: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
 		absOutputDir := ResolveSymlinks(outputDir)
-		apptainerArgs = append(apptainerArgs, apptainerMount(absOutputDir, dockerOutputDir, "")...)
+		if mountArgs, err = apptainerMount(absOutputDir, dockerOutputDir, ""); err != nil {
+			return nil, fmt.Errorf("dockerOutputDirectory mount: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
 	}
 
 	// Set working directory.
@@ -746,13 +812,21 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 
 	// Mount tmp directory.
 	absTmpDir := ResolveSymlinks(tmpDir)
-	apptainerArgs = append(apptainerArgs, apptainerMount(absTmpDir, "/tmp", "")...)
+	mountArgs, err := apptainerMount(absTmpDir, "/tmp", "")
+	if err != nil {
+		return nil, fmt.Errorf("tmp directory mount: %w", err)
+	}
+	apptainerArgs = append(apptainerArgs, mountArgs...)
 
 	// Mount input files that are outside working directory.
 	// Use --mount instead of --bind to handle colons in paths.
 	mounts := CollectInputMounts(inputs)
 	for containerPath, hostPath := range mounts {
-		apptainerArgs = append(apptainerArgs, apptainerMount(hostPath, containerPath, "ro")...)
+		mountArgs, err := apptainerMount(hostPath, containerPath, "ro")
+		if err != nil {
+			return nil, fmt.Errorf("input mount: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
 	}
 
 	// Mount files/directories at absolute paths (from InitialWorkDirRequirement with absolute entryname).
@@ -762,12 +836,20 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 		if m.ReadOnly {
 			mountOpts = "ro"
 		}
-		apptainerArgs = append(apptainerArgs, apptainerMount(absHostPath, m.ContainerPath, mountOpts)...)
+		mountArgs, err := apptainerMount(absHostPath, m.ContainerPath, mountOpts)
+		if err != nil {
+			return nil, fmt.Errorf("InitialWorkDirRequirement mount: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
 	}
 
 	// Extra bind mounts (pre-staged datasets, admin paths).
 	for _, eb := range opts.ExtraBinds {
-		apptainerArgs = append(apptainerArgs, apptainerMount(ResolveSymlinks(eb.HostPath), eb.ContainerPath, "")...)
+		mountArgs, err := apptainerMount(ResolveSymlinks(eb.HostPath), eb.ContainerPath, "")
+		if err != nil {
+			return nil, fmt.Errorf("extra bind: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
 	}
 
 	// CWL spec requires TMPDIR=$runtime.tmpdir (HOME is already set by --home above).
@@ -776,12 +858,20 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Set environment variables from EnvVarRequirement.
 	envVars := extractEnvVars(tool, inputs, opts.JobRequirements, opts.Runtime)
 	for name, value := range envVars {
-		apptainerArgs = append(apptainerArgs, "--env", name+"="+value)
+		envArgs, err := apptainerEnvArgs(name + "=" + value)
+		if err != nil {
+			return nil, fmt.Errorf("EnvVarRequirement: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, envArgs...)
 	}
 
 	// Add environment variables from worker config.
 	for name, value := range opts.EnvVars {
-		apptainerArgs = append(apptainerArgs, "--env", name+"="+value)
+		envArgs, err := apptainerEnvArgs(name + "=" + value)
+		if err != nil {
+			return nil, fmt.Errorf("worker environment: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, envArgs...)
 	}
 	// H5: no --env for secrets at all (unlike Docker's "-e NAME" bare-name
 	// form, Apptainer's --env has no way to name-without-value). Instead set
@@ -833,6 +923,9 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 		resolvedImage = ResolveApptainerImage(dockerImage, opts.ImageDir)
 	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
+	if err := runtimearg.Image(resolvedImage); err != nil {
+		return nil, err
+	}
 	apptainerArgs = append(apptainerArgs, resolvedImage)
 
 	// Add tool command. For ShellCommandRequirement, wrap in /bin/sh -c.
@@ -997,24 +1090,59 @@ func moveFile(src, dst string) error {
 // apptainerMount returns the arguments for an Apptainer bind mount.
 // Uses --mount instead of --bind to correctly handle colons in paths
 // (--bind uses colons as delimiters, which breaks on paths like "A:Gln2Cys").
-// dockerReadOnly returns the --mount option suffix for a read-only IWDR mount.
-func dockerReadOnly(m iwdr.ContainerMount) string {
-	if m.ReadOnly {
-		return ",readonly"
+// A source or destination the mount syntax would split is refused.
+func apptainerMount(src, dst, opts string) ([]string, error) {
+	if err := checkMountPaths(src, dst); err != nil {
+		return nil, err
 	}
-	return ""
-}
-
-func apptainerMount(src, dst, opts string) []string {
 	spec := "type=bind,source=" + src + ",destination=" + dst
 	if opts != "" {
 		spec += "," + opts
 	}
-	return []string{"--mount", spec}
+	return []string{"--mount", spec}, nil
 }
 
 func ResolveSymlinks(path string) string {
 	return staging.ResolveSymlinks(path)
+}
+
+// dockerBindMount returns the arguments for a Docker bind mount, read-only
+// when readOnly is set. A source or target the mount syntax would split is
+// refused.
+func dockerBindMount(src, dst string, readOnly bool) ([]string, error) {
+	if err := checkMountPaths(src, dst); err != nil {
+		return nil, err
+	}
+	spec := fmt.Sprintf("type=bind,source=%s,target=%s", src, dst)
+	if readOnly {
+		spec += ",readonly"
+	}
+	return []string{"--mount", spec}, nil
+}
+
+// checkMountPaths checks the source and target of one --mount option.
+func checkMountPaths(src, dst string) error {
+	if err := runtimearg.MountValue(src); err != nil {
+		return fmt.Errorf("mount source: %w", err)
+	}
+	if err := runtimearg.MountValue(dst); err != nil {
+		return fmt.Errorf("mount target: %w", err)
+	}
+	return nil
+}
+
+// apptainerEnvArgs returns "--env" arguments for kv entries ("NAME=value"),
+// encoded so that apptainer reads each as exactly one variable.
+func apptainerEnvArgs(kvs ...string) ([]string, error) {
+	var args []string
+	for _, kv := range kvs {
+		v, err := runtimearg.ApptainerEnv(kv)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--env", v)
+	}
+	return args, nil
 }
 
 // translateDockerPath translates a container path to the Docker host path.

@@ -131,7 +131,7 @@ func TestApptainerArgs_ResourceLimitsPerController(t *testing.T) {
 		cpu, mem         bool
 		wantCPU, wantMem bool
 	}{
-		{"memory delegated, cpu not", false, true, false, true},
+		{"memory delegated; cpu not", false, true, false, true},
 		{"cpu and memory delegated", true, true, true, true},
 		{"nothing delegated", false, false, false, false},
 	}

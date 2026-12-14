@@ -11,6 +11,7 @@ import (
 
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
@@ -131,6 +132,9 @@ func (e *DockerExecutor) Submit(ctx context.Context, task *model.Task) (string, 
 				if err := os.MkdirAll(path, 0o755); err != nil {
 					return "", fmt.Errorf("task %s: mkdir for Directory input %q: %w", task.ID, k, err)
 				}
+				if err := checkBindPair(path, "/work/"+k); err != nil {
+					return "", fmt.Errorf("task %s: Directory input %q: %w", task.ID, k, err)
+				}
 				volumeArgs = append(volumeArgs, "-v", path+":/work/"+k)
 			default:
 				return "", fmt.Errorf("task %s: unsupported scheme %q for Docker Directory input %q", task.ID, scheme, k)
@@ -138,6 +142,12 @@ func (e *DockerExecutor) Submit(ctx context.Context, task *model.Task) (string, 
 		}
 	}
 
+	if err := checkBindPair(taskDir, "/work"); err != nil {
+		return "", fmt.Errorf("task %s: %w", task.ID, err)
+	}
+	if err := runtimearg.Image(image); err != nil {
+		return "", fmt.Errorf("task %s: %w", task.ID, err)
+	}
 	containerName := "gowe-" + task.ID
 	args := []string{
 		"run", "--rm",
@@ -266,4 +276,15 @@ func (e *DockerExecutor) Cancel(ctx context.Context, task *model.Task) error {
 // Logs returns the captured stdout and stderr stored on the task.
 func (e *DockerExecutor) Logs(_ context.Context, task *model.Task) (string, string, error) {
 	return task.Stdout, task.Stderr, nil
+}
+
+// checkBindPair checks paths placed into colon-separated bind specs
+// ("-v src:dst", "--bind src:dst").
+func checkBindPair(paths ...string) error {
+	for _, p := range paths {
+		if err := runtimearg.BindValue(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }

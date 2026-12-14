@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"fmt"
+
+	"github.com/me/gowe/internal/runtimearg"
 )
 
 // Docker executes commands inside Docker containers.
@@ -52,11 +54,20 @@ func (r *Docker) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	}
 
 	// Volume mounts.
+	if err := checkBindPaths(spec.WorkDir); err != nil {
+		return RunResult{}, fmt.Errorf("docker runtime: %w", err)
+	}
 	args = append(args, "-v", spec.WorkDir+":/work", "-w", "/work")
 	for hostPath, containerPath := range spec.Volumes {
+		if err := checkBindPaths(hostPath, containerPath); err != nil {
+			return RunResult{}, fmt.Errorf("docker runtime: %w", err)
+		}
 		args = append(args, "-v", hostPath+":"+containerPath)
 	}
 
+	if err := runtimearg.Image(spec.Image); err != nil {
+		return RunResult{}, fmt.Errorf("docker runtime: %w", err)
+	}
 	args = append(args, spec.Image)
 	args = append(args, spec.Command...)
 
@@ -71,4 +82,15 @@ func (r *Docker) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 		Stdout:   stdout,
 		Stderr:   stderr,
 	}, nil
+}
+
+// checkBindPaths checks paths placed into colon-separated bind specs
+// ("-v src:dst", "--bind src:dst").
+func checkBindPaths(paths ...string) error {
+	for _, p := range paths {
+		if err := runtimearg.BindValue(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }

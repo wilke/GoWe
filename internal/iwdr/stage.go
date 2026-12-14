@@ -169,6 +169,11 @@ func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string
 		if !copyForContainer && !filepath.IsLocal(relativeEntryname(entryname)) {
 			return nil, fmt.Errorf("entryname %q is invalid: must stay inside the working directory", entryname)
 		}
+		if copyForContainer {
+			if _, err := containerEntryPath(entryname); err != nil {
+				return nil, err
+			}
+		}
 	} else if entryname != "" && !filepath.IsLocal(entryname) {
 		return nil, fmt.Errorf("entryname %q is invalid: must stay inside the working directory", entryname)
 	}
@@ -323,6 +328,16 @@ func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDi
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
 // literalDir: where a file literal is materialized (StageOptions.LiteralDir).
 func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
+	// A name taken from the object's basename is checked before anything,
+	// file literals included, is written.
+	if entryname == "" {
+		if bn, ok := fileObj["basename"].(string); ok {
+			if err := checkPlainName(bn); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Handle file literals: File objects with "contents" but no path/location.
 	// These need to be materialized as actual files before staging.
 	if _, err := fileliteral.MaterializeFileObjectIn(fileObj, literalDir); err != nil {
@@ -499,7 +514,7 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 	// With InplaceUpdateRequirement: dirs MUST be symlinked so mutations affect the original.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
-		return nil, copyDir(srcPath, destPath)
+		return nil, copyTree(srcPath, destPath, policy.trust)
 	}
 
 	// Non-writable or inplaceUpdate: symlink.
@@ -552,7 +567,10 @@ func iwdDestName(entryname string, obj map[string]any, srcPath string) (string, 
 // writable entry is copied into the working directory and the copy mounted
 // read-write (unless updated in place), anything else is mounted read-only.
 func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir string, inplaceUpdate bool, policy *sourcePolicy) ([]ContainerMount, error) {
-	containerPath := filepath.Clean(entryname)
+	containerPath, err := containerEntryPath(entryname)
+	if err != nil {
+		return nil, err
+	}
 	if writable && inplaceUpdate {
 		src, err := policy.mountSource(srcPath, false)
 		if err != nil {
@@ -567,12 +585,12 @@ func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir
 	if !writable {
 		return []ContainerMount{{HostPath: src, ContainerPath: containerPath, IsDirectory: isDir, ReadOnly: true}}, nil
 	}
-	dest, err := localDest(workDir, "_mount_"+filepath.Base(containerPath))
+	dest, err := mountStagePath(workDir, containerPath)
 	if err != nil {
 		return nil, err
 	}
 	if isDir {
-		err = copyDir(src, dest)
+		err = copyTree(src, dest, policy.trust)
 	} else {
 		err = copyFile(src, dest)
 	}

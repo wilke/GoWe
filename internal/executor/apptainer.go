@@ -85,6 +85,9 @@ func (e *ApptainerExecutor) Submit(ctx context.Context, task *model.Task) (strin
 				if err := os.MkdirAll(path, 0o755); err != nil {
 					return "", fmt.Errorf("task %s: mkdir for Directory input %q: %w", task.ID, k, err)
 				}
+				if err := checkBindPair(path, "/work/"+k); err != nil {
+					return "", fmt.Errorf("task %s: Directory input %q: %w", task.ID, k, err)
+				}
 				bindArgs = append(bindArgs, "--bind", path+":/work/"+k)
 			default:
 				return "", fmt.Errorf("task %s: unsupported scheme %q for Apptainer Directory input %q", task.ID, scheme, k)
@@ -97,6 +100,9 @@ func (e *ApptainerExecutor) Submit(ctx context.Context, task *model.Task) (strin
 	tmpDir := taskDir + "_tmp"
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return "", fmt.Errorf("task %s: create tmp dir: %w", task.ID, err)
+	}
+	if err := checkBindPair(taskDir, tmpDir); err != nil {
+		return "", fmt.Errorf("task %s: %w", task.ID, err)
 	}
 	args := []string{"exec", "--containall", "--cleanenv",
 		"--bind", taskDir + ":/work",

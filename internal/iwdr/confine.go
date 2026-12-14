@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/me/gowe/internal/runtimearg"
 )
 
 // sourcePolicy decides which host paths may be bind-mounted into a container
@@ -36,6 +38,10 @@ func newSourcePolicy(opts StageOptions, workDir string, inputs map[string]any) *
 	for _, r := range roots {
 		if real, err := realPath(r); err == nil {
 			p.taskRoots = append(p.taskRoots, real)
+		} else if parent, err := realPath(filepath.Dir(r)); err == nil {
+			// Not created yet (e.g. the literal dir): anything placed
+			// there later is still the task's own.
+			p.taskRoots = append(p.taskRoots, filepath.Join(parent, filepath.Base(r)))
 		}
 	}
 	for _, in := range inputs {
@@ -169,6 +175,31 @@ func localDest(dir, name string) (string, error) {
 		return "", fmt.Errorf("entryname %q: already exists as a symlink", name)
 	}
 	return dest, nil
+}
+
+// containerEntryPath validates an absolute entryname used as a mount target
+// inside the container and returns it cleaned. The container root and any
+// character that a runtime's mount syntax would split on are refused.
+func containerEntryPath(entryname string) (string, error) {
+	p := filepath.Clean(entryname)
+	if p == "/" {
+		return "", fmt.Errorf("entryname %q: cannot mount over the container root", entryname)
+	}
+	if err := runtimearg.BindValue(p); err != nil {
+		return "", fmt.Errorf("entryname %q: %w", entryname, err)
+	}
+	return p, nil
+}
+
+// mountStagePath returns a fresh path inside workDir, in a directory of its
+// own, for the host side of a mount at containerPath, so that entries with
+// the same base name never share a staged copy.
+func mountStagePath(workDir, containerPath string) (string, error) {
+	dir, err := os.MkdirTemp(workDir, "_mount_")
+	if err != nil {
+		return "", fmt.Errorf("create mount staging dir: %w", err)
+	}
+	return filepath.Join(dir, filepath.Base(containerPath)), nil
 }
 
 // relativeEntryname maps an absolute entryname that is not mounted into a

@@ -120,7 +120,7 @@ func TestApptainerArgs_BatchGoldenFull(t *testing.T) {
 			}, false, "docker://alpine", "echo", "hi"),
 		},
 		{
-			name: "GPU enabled, all devices",
+			name: "GPU enabled; all devices",
 			mutate: func(o *Options, _ string) {
 				o.GPU = GPUConfig{Enabled: true}
 			},

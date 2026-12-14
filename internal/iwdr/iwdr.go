@@ -70,6 +70,13 @@ func Stage(tool *cwl.CommandLineTool, inputs map[string]any, workDir string, opt
 	// permitted when DockerRequirement is in the requirements section (not hints).
 	allowAbsoluteEntryname := HasDockerRequirement(tool)
 
+	// Without a literal dir of the caller's, worker and server executors
+	// materialize file literals inside the task's own directories, so a
+	// literal can be the source of a container mount.
+	if opts.LiteralDir == "" && !opts.TrustSources {
+		opts.LiteralDir = workDir + "_tmp"
+	}
+
 	// Collected before any expression is evaluated.
 	policy := newSourcePolicy(opts, workDir, inputs)
 
