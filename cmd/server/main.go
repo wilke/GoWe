@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -627,8 +629,12 @@ func main() {
 		writable = append(writable, scheduler.StagingParents()...)
 		// Server files a reference dir must not contain.
 		home, _ := os.UserHomeDir()
-		sensitive, private := referenceDirSecrets(home, dbPath,
+		sensitive, private, err := referenceDirSecrets(home, dbPath,
 			*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
+			os.Exit(2)
+		}
 		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable, sensitive, private)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
@@ -765,20 +771,22 @@ func (f *listFlag) Set(v string) error {
 // directories a --reference-dirs entry must not contain (the given flag
 // files, a SQLite database with its -wal/-shm files, the BV-BRC token files
 // read from home, ~/.pgpass, ~/.gowe and home itself), and the directories
-// it must neither contain nor lie inside (~/.gowe).
-func referenceDirSecrets(home, dbPath string, files ...string) (sensitive, private []string) {
+// it must neither contain nor lie inside (~/.gowe). Without a home
+// directory it fails: those files cannot be located.
+func referenceDirSecrets(home, dbPath string, files ...string) (sensitive, private []string, err error) {
+	if home == "" {
+		return nil, nil, errors.New("cannot determine the server's home directory, so its credential files cannot be excluded")
+	}
 	sensitive = append(sensitive, files...)
 	if p := sqliteFilePath(dbPath); p != "" {
 		sensitive = append(sensitive, p, p+"-wal", p+"-shm")
 	}
-	if home != "" {
-		for _, n := range []string{".bvbrc_token", ".patric_token", ".p3_token", ".pgpass", ".gowe"} {
-			sensitive = append(sensitive, filepath.Join(home, n))
-		}
-		sensitive = append(sensitive, home)
-		private = append(private, filepath.Join(home, ".gowe"))
+	for _, n := range []string{".bvbrc_token", ".patric_token", ".p3_token", ".pgpass", ".gowe"} {
+		sensitive = append(sensitive, filepath.Join(home, n))
 	}
-	return sensitive, private
+	sensitive = append(sensitive, home)
+	private = append(private, filepath.Join(home, ".gowe"))
+	return sensitive, private, nil
 }
 
 // sqliteFilePath returns the file of a SQLite --db value (a path or a
@@ -789,6 +797,9 @@ func sqliteFilePath(db string) string {
 	}
 	if rest, ok := strings.CutPrefix(db, "file:"); ok {
 		rest, _, _ = strings.Cut(rest, "?")
+		if dec, err := url.PathUnescape(rest); err == nil {
+			rest = dec
+		}
 		if strings.HasPrefix(rest, "//") {
 			rest = strings.TrimPrefix(rest, "//")
 			if i := strings.Index(rest, "/"); i > 0 {

@@ -52,8 +52,11 @@ func TestReferenceDirSecrets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sensitive, private := referenceDirSecrets(home, tt.db)
-			_, err := server.ResolveReferenceDirs([]string{tt.dir}, nil, sensitive, private)
+			sensitive, private, err := referenceDirSecrets(home, tt.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = server.ResolveReferenceDirs([]string{tt.dir}, nil, sensitive, private)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("err = %v, want none", err)
@@ -65,7 +68,7 @@ func TestReferenceDirSecrets(t *testing.T) {
 			}
 		})
 	}
-	sensitive, _ := referenceDirSecrets(home, "")
+	sensitive, _, _ := referenceDirSecrets(home, "")
 	for _, n := range []string{".bvbrc_token", ".patric_token", ".p3_token", ".pgpass"} {
 		found := false
 		for _, s := range sensitive {

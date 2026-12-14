@@ -67,6 +67,13 @@ func ResolveReferenceDirs(entries, writable, sensitive, private []string) ([]str
 				}
 			}
 		}
+		for _, sd := range systemDirs {
+			for _, sp := range pathForms(sd) {
+				if overlaps(real, sp) {
+					return nil, fmt.Errorf("reference dir %q overlaps the system directory %s", e, sd)
+				}
+			}
+		}
 		for _, pd := range private {
 			for _, pp := range pathForms(pd) {
 				if overlaps(real, pp) {
@@ -88,6 +95,10 @@ func ResolveReferenceDirs(entries, writable, sensitive, private []string) ([]str
 	}
 	return out, nil
 }
+
+// systemDirs are kernel and runtime file systems no reference dir may
+// overlap.
+var systemDirs = []string{"/proc", "/sys", "/dev", "/run"}
 
 // pathForms returns p as an absolute path and its real path: of p when it
 // exists, else of its parent directory joined with its name.
