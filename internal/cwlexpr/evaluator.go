@@ -37,11 +37,13 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 		}
 	}
 
-	// Set up context variables
-	if err := vm.Set("inputs", ctx.Inputs); err != nil {
+	// Set up context variables as lazy views that keep script writes in the
+	// VM (see jsBridge).
+	b := newJSBridge(vm)
+	if err := vm.Set("inputs", b.value(ctx.Inputs)); err != nil {
 		return nil, fmt.Errorf("set inputs: %w", err)
 	}
-	if err := vm.Set("self", ctx.Self); err != nil {
+	if err := vm.Set("self", b.value(ctx.Self)); err != nil {
 		return nil, fmt.Errorf("set self: %w", err)
 	}
 
@@ -58,7 +60,7 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 	if ctx.InOutputEval {
 		runtimeMap["exitCode"] = ctx.Runtime.ExitCode
 	}
-	if err := vm.Set("runtime", runtimeMap); err != nil {
+	if err := vm.Set("runtime", b.value(runtimeMap)); err != nil {
 		return nil, fmt.Errorf("set runtime: %w", err)
 	}
 
@@ -71,8 +73,16 @@ func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 //   - Simple expressions: $(inputs.count * 2)
 //   - JavaScript code blocks: ${ return inputs.x + 1; }
 //
-// Returns the evaluated value.
-func (e *Evaluator) Evaluate(expr string, ctx *Context) (any, error) {
+// Returns the evaluated value. A result that is cyclic, nested deeper than
+// MaxResultDepth or larger than MaxResultNodes is refused with an error.
+func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) {
+	// goja reports a JavaScript exception raised outside RunString (a getter
+	// called while the result is exported) as a Go panic.
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = nil, fmt.Errorf("expression evaluation failed: %v", r)
+		}
+	}()
 	if expr == "" {
 		return "", nil
 	}
@@ -148,7 +158,7 @@ func (e *Evaluator) evaluateCodeBlock(vm *goja.Runtime, expr string) (any, error
 		return nil, fmt.Errorf("JavaScript error: %w", err)
 	}
 
-	return val.Export(), nil
+	return exportResult(val)
 }
 
 // evaluateInterpolated evaluates a string with embedded $(expr) expressions.
@@ -250,13 +260,18 @@ func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, er
 						return nil, fmt.Errorf("expression $(%s) returned undefined (invalid property access)", expr[start+2:j-1])
 					}
 
+					exported, err := exportResult(val)
+					if err != nil {
+						return nil, err
+					}
+
 					// Check if this is a sole expression (entire string)
 					if backslashStart == 0 && j == len(expr) && result.Len() == 0 {
 						isSole = true
-						soleValue = val.Export()
+						soleValue = exported
 					}
 
-					result.WriteString(toString(val.Export()))
+					result.WriteString(toString(exported))
 					i = j
 				} else {
 					// Code block ${...} - handled by Evaluate() before this
@@ -379,7 +394,10 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 		return nil
 	}
 
-	exported := baseVal.Export()
+	exported, err := exportResult(baseVal)
+	if err != nil {
+		return err
+	}
 	if exported == nil {
 		return fmt.Errorf("cannot access .length on null value in expression: %s", exprCode)
 	}

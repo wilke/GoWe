@@ -90,3 +90,68 @@ func TestExpressionTool_OutputOutsideOutputDir_FailsStep(t *testing.T) {
 		})
 	}
 }
+
+// cyclicExprCWL returns a workflow whose step s runs an ExpressionTool.
+// With inValueFrom the step's valueFrom returns a cyclic object; otherwise
+// the ExpressionTool itself does.
+func cyclicExprCWL(inValueFrom bool) string {
+	stepIn, expr := "in: {}", `${ var o = {}; o.s = o; return {"out": o}; }`
+	if inValueFrom {
+		stepIn = "in:\n          x:\n            valueFrom: '${ var o = {}; o.s = o; return o; }'"
+		expr = `${ return {"out": 1}; }`
+	}
+	return `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+      - class: StepInputExpressionRequirement
+    inputs: {}
+    outputs: []
+    steps:
+      s:
+        run: "#expr"
+        ` + stepIn + `
+        out: [out]
+  - id: expr
+    class: ExpressionTool
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs:
+      x: Any?
+    outputs:
+      out: Any
+    expression: '` + expr + `'
+`
+}
+
+// A cyclic expression result (ExpressionTool output or step valueFrom) fails
+// the step with a message naming the cause instead of overflowing the stack
+// of the walkers that follow.
+func TestExpression_CyclicResult_FailsStep(t *testing.T) {
+	for _, inValueFrom := range []bool{false, true} {
+		name := "expression_tool"
+		if inValueFrom {
+			name = "step_value_from"
+		}
+		t.Run(name, func(t *testing.T) {
+			sched, st := testSetup(t)
+			sched.config.MaxRetries = 0
+			subID := registerGraphWorkflowAs(t, st, cyclicExprCWL(inValueFrom), nil, "mallory")
+
+			got := runToTerminal(t, sched, st, subID, 5)
+			if got.State != model.SubmissionStateFailed {
+				t.Errorf("submission state = %s, want FAILED", got.State)
+			}
+			si := getStepInstancesByStep(t, st, subID)["s"]
+			if si.State != model.StepStateFailed {
+				t.Fatalf("step = %s %q, want FAILED", si.State, si.Error)
+			}
+			if !strings.Contains(si.Error, "cyclic") {
+				t.Errorf("step error = %q, want it to name the cycle", si.Error)
+			}
+		})
+	}
+}
