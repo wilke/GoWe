@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/me/gowe/internal/loadcontents"
 )
 
 func TestResolveSource_WorkflowInput(t *testing.T) {
@@ -255,7 +257,8 @@ func TestApplyLoadContents(t *testing.T) {
 		"class": "File",
 		"path":  testFile,
 	}
-	result := ApplyLoadContents(fileObj, "")
+	files := loadcontents.Confined(tmpDir)
+	result, _ := ApplyLoadContents(fileObj, "", files)
 	resultMap, ok := result.(map[string]any)
 	if !ok {
 		t.Fatalf("expected map, got %T", result)
@@ -266,7 +269,7 @@ func TestApplyLoadContents(t *testing.T) {
 
 	// Test with array of File objects.
 	fileArr := []any{fileObj}
-	result = ApplyLoadContents(fileArr, "")
+	result, _ = ApplyLoadContents(fileArr, "", files)
 	resultArr, ok := result.([]any)
 	if !ok || len(resultArr) != 1 {
 		t.Fatalf("expected array of length 1, got %T", result)
@@ -277,7 +280,7 @@ func TestApplyLoadContents(t *testing.T) {
 	}
 
 	// Test with non-File value (should pass through unchanged).
-	strVal := ApplyLoadContents("just a string", "")
+	strVal, _ := ApplyLoadContents("just a string", "", files)
 	if strVal != "just a string" {
 		t.Errorf("expected string pass-through, got %v", strVal)
 	}
@@ -381,6 +384,7 @@ func TestResolveInputs_LoadContentsBeforeValueFrom(t *testing.T) {
 
 	resolved, err := ResolveInputs(inputs, workflowInputs, stepOutputs, Options{
 		CWLDir: tmpDir,
+		Files:  loadcontents.Confined(tmpDir),
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

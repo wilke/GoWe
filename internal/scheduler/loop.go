@@ -21,6 +21,7 @@ import (
 	"github.com/me/gowe/internal/exprtool"
 	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/stepinput"
@@ -215,6 +216,11 @@ type Loop struct {
 	// in dispatchStep before any task is created, in resubmitRetrying and
 	// in AttachRequeueCredentials. Set by server.New before Start.
 	hostExecutorAllowed func(username string, t model.ExecutorType) bool
+
+	// loadContentsRoots are the directories below which loadContents reads
+	// a confined submitter's files (SetLoadContentsRoots,
+	// loadContentsPolicy). Set by server.New before Start.
+	loadContentsRoots []string
 }
 
 // SetGroupPolicy wires the worker-group access policy (#261) into the
@@ -908,7 +914,8 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// Merge workflow input defaults.
 	mergedInputs := MergeWorkflowInputDefaults(wf, sub.Inputs)
 	mergedInputs = ResolveWorkflowSecondaryFiles(wf, mergedInputs, "")
-	mergedInputs = ResolveWorkflowLoadContents(wf, mergedInputs, "")
+	files := l.loadContentsPolicy(ctx, sub)
+	mergedInputs = ResolveWorkflowLoadContents(wf, mergedInputs, "", files)
 
 	// Evaluate 'when' condition for non-scatter steps.
 	// For scatter steps, the 'when' condition is evaluated per-iteration inside
@@ -947,7 +954,17 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	tasksByStep := buildSyntheticTasksByStep(allSteps)
 
 	var populateErr error
-	if err := l.populateToolAndJob(tmpTask, step, wf, mergedInputs, tasksByStep); err != nil {
+	if err := l.populateToolAndJob(tmpTask, step, wf, mergedInputs, tasksByStep, files); err != nil {
+		// The step needs the contents of a file the server does not read
+		// (loadContentsPolicy): fail it, no fallback.
+		if errors.Is(err, loadcontents.ErrNotPermitted) {
+			now := time.Now().UTC()
+			si.State = model.StepStateFailed
+			si.Error = fmt.Sprintf("resolve inputs: %v", err)
+			si.CompletedAt = &now
+			l.logger.Warn("step failed: loadContents of a file the server did not stage", "si_id", si.ID)
+			return l.updateStepInstance(ctx, si)
+		}
 		// A workflow with a CWL document always runs through the parsed
 		// tool: a step whose tool cannot be resolved fails. Only a workflow
 		// without one (built in-process, never registered through the API)
@@ -1076,7 +1093,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 
 	// ExpressionTool dispatch.
 	if isExpressionTool(tmpTask.Tool) {
-		outputs, err := l.executeExpressionTool(tmpTask)
+		outputs, err := l.executeExpressionTool(tmpTask, files)
 		if err == nil {
 			// Materialize file/directory literals in expression tool outputs.
 			outputs, err = materializeExpressionOutputs(outputs, "exprtool-"+si.ID+"-")
@@ -1100,7 +1117,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	task := l.createTaskFromStep(si, tmpTask, step, sub, execType, -1)
 
 	// Resolve legacy inputs.
-	if err := ResolveTaskInputs(task, step, mergedInputs, tasksByStep, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, mergedInputs, tasksByStep, nil, files); err != nil {
 		now := time.Now().UTC()
 		si.State = model.StepStateFailed
 		si.Error = fmt.Sprintf("resolve inputs: %v", err)
@@ -1471,6 +1488,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 
 	// For ExpressionTools, execute inline and collect results.
 	if isExprTool {
+		files := l.loadContentsPolicy(ctx, sub)
 		var results []map[string]any
 		for i, combo := range combinations {
 			if step.When != "" {
@@ -1494,7 +1512,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 			}
 			iterTask := *tmpTask
 			iterTask.Job = combo
-			outputs, err := l.executeExpressionTool(&iterTask)
+			outputs, err := l.executeExpressionTool(&iterTask, files)
 			if err == nil {
 				// Materialize file/directory literals in scatter iteration outputs.
 				outputs, err = materializeExpressionOutputs(outputs, fmt.Sprintf("exprtool-%s-%d-", si.ID, i))
@@ -3871,7 +3889,7 @@ func findStep(wf *model.Workflow, stepID string) *model.Step {
 // populateToolAndJob extracts the full CWL tool definition from the workflow's
 // RawCWL and resolves inputs for the task. This enables workers to build the
 // full command line with inputBindings, requirements, etc.
-func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.Workflow, submissionInputs map[string]any, tasksByStepID map[string]*model.Task) error {
+func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.Workflow, submissionInputs map[string]any, tasksByStepID map[string]*model.Task, files *loadcontents.Policy) error {
 	if wf.RawCWL == "" {
 		return fmt.Errorf("workflow has no RawCWL")
 	}
@@ -3972,7 +3990,10 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	// For scatter steps, skip ALL valueFrom — it must be applied per-iteration
 	// AFTER scatter splits the array (CWL v1.2 spec). Non-scattered inputs with
 	// valueFrom may reference scattered variables, so they need per-iteration eval too.
-	opts := stepinput.Options{}
+	// An ExpressionTool is evaluated by the scheduler itself: a step input's
+	// loadContents the server may not apply fails the step instead of
+	// leaving the tool without the contents.
+	opts := stepinput.Options{Files: files, ContentsNeeded: isExpressionTool(tool)}
 	if len(step.Scatter) > 0 {
 		opts.SkipAllValueFrom = true
 	}
@@ -4271,7 +4292,8 @@ func materializeExpressionOutputs(outputs map[string]any, pattern string) (map[s
 	return materialized, nil
 }
 
-func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
+// loadContents reads only the files allowed by files (loadContentsPolicy).
+func (l *Loop) executeExpressionTool(task *model.Task, files *loadcontents.Policy) (map[string]any, error) {
 	// Convert task.Tool map back to cwl.ExpressionTool.
 	data, err := json.Marshal(task.Tool)
 	if err != nil {
@@ -4313,6 +4335,7 @@ func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
 	return exprtool.Execute(&tool, task.Job, exprtool.ExecuteOptions{
 		ExpressionLib: expressionLib,
 		CWLDir:        cwlDir,
+		Files:         files,
 	})
 }
 

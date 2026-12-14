@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -29,6 +30,7 @@ func ResolveTaskInputs(
 	submissionInputs map[string]any,
 	tasksByStepID map[string]*model.Task,
 	expressionLib []string,
+	files *loadcontents.Policy,
 ) error {
 	// Build stepOutputs from completed upstream tasks.
 	stepOutputs := make(map[string]map[string]any)
@@ -56,6 +58,7 @@ func ResolveTaskInputs(
 	// Use shared resolution logic.
 	resolved, err := stepinput.ResolveInputs(inputs, submissionInputs, stepOutputs, stepinput.Options{
 		ExpressionLib: expressionLib,
+		Files:         files,
 	})
 	if err != nil {
 		return fmt.Errorf("resolve inputs for task %s: %w", task.ID, err)
@@ -299,8 +302,10 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 }
 
 // ResolveWorkflowLoadContents applies loadContents for workflow inputs that have it enabled.
-// This reads file contents into the File object's "contents" field (64KB limit per CWL spec).
-func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string) map[string]any {
+// This reads file contents into the File object's "contents" field (64KB limit per CWL spec),
+// only from the files the policy allows (nil: none). An input with a File it does
+// not allow is passed on without contents.
+func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *loadcontents.Policy) map[string]any {
 	if wf == nil || wf.RawCWL == "" {
 		return inputs
 	}
@@ -324,7 +329,11 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		if !exists || val == nil {
 			continue
 		}
-		processed, err := loadcontents.Process(val, cwlDir)
+		processed, err := files.Process(val, cwlDir)
+		if errors.Is(err, loadcontents.ErrNotPermitted) {
+			slog.Default().Warn("loadContents not applied on the server: the file is not one the server staged", "input_id", inputID)
+			continue
+		}
 		if err != nil {
 			slog.Default().Error("loadContents failed", "input_id", inputID, "error", err)
 			continue

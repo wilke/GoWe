@@ -38,6 +38,12 @@ type wsStagerInterface interface {
 	WithToken(token string) *staging.WorkspaceStager
 }
 
+// wsStageDir is the directory prestageWorkspaceInputs stages a submission's
+// ws:// inputs into.
+func wsStageDir(subID string) string {
+	return filepath.Join(os.TempDir(), "gowe-ws-stage", subID)
+}
+
 // SetWorkspaceStager configures server-side workspace staging.
 func (l *Loop) SetWorkspaceStager(ws wsStagerInterface) {
 	l.wsStager = ws
@@ -111,7 +117,7 @@ func (l *Loop) prestageWorkspaceInputs(ctx context.Context, affected map[string]
 		}
 
 		// Create a per-submission staging directory.
-		stageDir := filepath.Join(os.TempDir(), "gowe-ws-stage", sub.ID)
+		stageDir := wsStageDir(sub.ID)
 		if err := os.MkdirAll(stageDir, 0o755); err != nil {
 			l.logger.Error("create ws stage dir", "submission_id", sub.ID, "error", err)
 			continue

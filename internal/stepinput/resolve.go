@@ -7,14 +7,15 @@
 package stepinput
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/cwloutput"
 	"github.com/me/gowe/internal/fileliteral"
+	"github.com/me/gowe/internal/loadcontents"
 )
 
 // InputDef represents a step input definition with all CWL semantics.
@@ -33,6 +34,13 @@ type Options struct {
 	CWLDir           string   // Directory for resolving relative paths
 	ExpressionLib    []string // JavaScript library from InlineJavascriptRequirement
 	SkipAllValueFrom bool     // Skip all valueFrom evaluation (used for scatter steps)
+
+	// Files decides which local files loadContents reads (nil: none).
+	Files *loadcontents.Policy
+	// ContentsNeeded: the step's tool is evaluated where it cannot load
+	// contents itself (an ExpressionTool), so a File loadContents may not
+	// read fails the resolution, as it does for an input with valueFrom.
+	ContentsNeeded bool
 }
 
 // ResolveInputs resolves step inputs following CWL semantics:
@@ -117,10 +125,18 @@ func ResolveInputs(
 
 	// Second pass: apply loadContents before valueFrom.
 	// This happens before valueFrom so expressions can access self.contents.
+	// A File the policy does not let the server read is passed on without
+	// contents (tool execution loads it where the tool declares
+	// loadContents), unless its contents are needed here: by the input's
+	// valueFrom or by a tool that runs on the server.
 	for _, inp := range inputs {
 		if inp.LoadContents {
 			if val := resolved[inp.ID]; val != nil {
-				resolved[inp.ID] = ApplyLoadContents(val, opts.CWLDir)
+				loaded, err := ApplyLoadContents(val, opts.CWLDir, opts.Files)
+				if err != nil && (inp.ValueFrom != "" || opts.ContentsNeeded) {
+					return nil, fmt.Errorf("input %s: %w", inp.ID, err)
+				}
+				resolved[inp.ID] = loaded
 			}
 		}
 	}
@@ -248,9 +264,15 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 	return result
 }
 
-// ApplyLoadContents reads the first 64 KiB of a file and adds it to the contents field.
+// ApplyLoadContents reads the first 64 KiB of a file and adds it to the contents field,
+// reading only the files the policy allows (a nil policy allows none).
 // This implements CWL's loadContents feature for File objects.
-func ApplyLoadContents(value any, cwlDir string) any {
+//
+// A File that cannot be read is left unchanged. A File the policy does not
+// allow, and that carries no contents yet, is also left unchanged and
+// reported with an error wrapping loadcontents.ErrNotPermitted; the returned
+// value then holds every other File processed.
+func ApplyLoadContents(value any, cwlDir string, files *loadcontents.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		// Check if this is a File object.
@@ -266,13 +288,13 @@ func ApplyLoadContents(value any, cwlDir string) any {
 				candidates = append(candidates, p)
 			}
 			if len(candidates) == 0 {
-				return value
+				return value, nil
 			}
 
 			// Read up to 64 KiB of the first readable candidate.
-			const maxSize = 64 * 1024
 			var data []byte
 			var err error
+			denied := false
 			for _, path := range candidates {
 				// Handle file:// URLs.
 				path = strings.TrimPrefix(path, "file://")
@@ -280,15 +302,21 @@ func ApplyLoadContents(value any, cwlDir string) any {
 				if !filepath.IsAbs(path) && cwlDir != "" {
 					path = filepath.Join(cwlDir, path)
 				}
-				if data, err = os.ReadFile(path); err == nil {
+				if data, err = files.Read(path); err == nil {
 					break
+				}
+				if errors.Is(err, loadcontents.ErrNotPermitted) {
+					denied = true
 				}
 			}
 			if err != nil {
-				return value // Return unchanged if we can't read.
+				if denied && !loadcontents.HasContents(v) {
+					return value, loadcontents.ErrNotPermitted
+				}
+				return value, nil // Return unchanged if we can't read.
 			}
-			if len(data) > maxSize {
-				data = data[:maxSize]
+			if len(data) > loadcontents.MaxSize {
+				data = data[:loadcontents.MaxSize]
 			}
 
 			// Create a new map with contents field.
@@ -297,18 +325,23 @@ func ApplyLoadContents(value any, cwlDir string) any {
 				result[k] = val
 			}
 			result["contents"] = string(data)
-			return result
+			return result, nil
 		}
-		return value
+		return value, nil
 	case []any:
 		// Handle arrays of files.
+		var firstErr error
 		result := make([]any, len(v))
 		for i, item := range v {
-			result[i] = ApplyLoadContents(item, cwlDir)
+			var err error
+			result[i], err = ApplyLoadContents(item, cwlDir, files)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-		return result
+		return result, firstErr
 	default:
-		return value
+		return value, nil
 	}
 }
 

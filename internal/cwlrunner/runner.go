@@ -877,9 +877,12 @@ func (r *Runner) executeExpressionTool(tool *cwl.ExpressionTool, inputs map[stri
 	expressionLib := extractExpressionLib(graph, r.cwlDir)
 
 	// Execute the expression.
+	// The standalone runner works on its user's own files: loadContents
+	// reads any local file, as tool execution does.
 	outputs, err := exprtool.Execute(tool, inputs, exprtool.ExecuteOptions{
 		ExpressionLib: expressionLib,
 		CWLDir:        r.cwlDir,
+		Files:         loadcontents.Unrestricted(),
 	})
 	if err != nil {
 		return nil, err

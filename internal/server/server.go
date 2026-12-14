@@ -296,6 +296,14 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 		panic(errScheduleWithoutHostExecutorPolicy)
 	}
 
+	// The scheduler applies loadContents to the files of a submitter who
+	// may not use a server host executor only below the directories the
+	// server writes or already serves (loadContentsRoots). Without this
+	// call it applies it to none of them.
+	if ls, ok := sched.(loadContentsRootsSetter); ok {
+		ls.SetLoadContentsRoots(s.loadContentsRoots())
+	}
+
 	// UI resume/recompute re-queue a FAILED task through the scheduler's
 	// credential policy (scheduler.Loop.AttachRequeueCredentials). A
 	// scheduler without it is reported once: a requeued task then gets no

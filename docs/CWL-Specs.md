@@ -1029,6 +1029,8 @@ inputs:
       valueFrom: $(JSON.parse(self.contents).parameter_x)
 ```
 
+**GoWe server:** the tool's own `loadContents` is applied where the tool runs (the worker, or a server host executor). The server applies `loadContents` itself (workflow inputs, step inputs, ExpressionTool inputs) only to files it staged: below the upload directory or a download directory of the file proxy (`--upload-local-dir`, `--upload-download-dirs`), or the submission's Workspace stage directory. Other files are passed on without `contents`; a step whose input `valueFrom`, or whose ExpressionTool, needs the contents of such a file fails with `loadContents is applied only to files the server staged`. A submitter who may use the `local` executor (admins; the anonymous user when `--anonymous-executors` lists `local`) is not restricted. Files are read with the 64 KiB limit applied to the bytes read, not to the reported size; under the restriction only regular files are read.
+
 ### 3.11 Environment Variables
 
 ```yaml
