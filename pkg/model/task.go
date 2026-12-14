@@ -155,6 +155,11 @@ type RuntimeHints struct {
 	// CWLDir is the directory containing the CWL file, used for resolving relative paths.
 	CWLDir string `json:"cwl_dir,omitempty"`
 
+	// LoadContentsInputs are the job inputs whose loadContents the server
+	// did not apply (the file is not one it staged); the worker loads their
+	// contents itself after stage-in. The tool document is left unchanged.
+	LoadContentsInputs []string `json:"load_contents_inputs,omitempty"`
+
 	// RequiresGPU indicates the task needs a GPU-enabled worker. It is true
 	// whenever GPUs > 0 (older servers and workers read only this field).
 	RequiresGPU bool `json:"requires_gpu,omitempty"`

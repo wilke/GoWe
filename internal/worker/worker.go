@@ -19,6 +19,7 @@ import (
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/execution"
 	"github.com/me/gowe/internal/fileliteral"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/internal/validate"
@@ -1973,6 +1974,12 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 	stageInMs := time.Since(stageInStart).Milliseconds()
 
+	if task.RuntimeHints != nil {
+		if err := loadJobContents(job, task.RuntimeHints.LoadContentsInputs, cfg.CWLDir); err != nil {
+			return nil, err
+		}
+	}
+
 	return &cwlJob{
 		cfg:         cfg,
 		tool:        tool,
@@ -1982,6 +1989,23 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		tokenMask:   tokenMask,
 		stageInMs:   stageInMs,
 	}, nil
+}
+
+// loadJobContents applies loadContents to the job inputs ids names
+// (RuntimeHints.LoadContentsInputs: the server left them to the worker).
+func loadJobContents(job map[string]any, ids []string, cwlDir string) error {
+	for _, id := range ids {
+		val, ok := job[id]
+		if !ok || val == nil {
+			continue
+		}
+		loaded, err := loadcontents.Process(val, cwlDir)
+		if err != nil {
+			return fmt.Errorf("load contents: input %s: %w", id, err)
+		}
+		job[id] = loaded
+	}
+	return nil
 }
 
 // redactOutputsForReport scans outputs for each exact credential (the

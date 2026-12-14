@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/me/gowe/internal/loadcontents"
@@ -306,18 +307,19 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 // ResolveWorkflowLoadContents applies loadContents for workflow inputs that have it enabled.
 // This reads file contents into the File object's "contents" field (64KB limit per CWL spec),
 // only from the files the policy allows (nil: none). An input with a File it does
-// not allow is passed on without contents.
-func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
+// not allow is passed on without contents; such inputs are returned, sorted.
+func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) (map[string]any, []string) {
 	if wf == nil || wf.RawCWL == "" {
-		return inputs
+		return inputs, nil
 	}
 
 	p := parser.New(slog.Default())
 	graphDoc, err := p.ParseGraph([]byte(wf.RawCWL))
 	if err != nil || graphDoc.Workflow == nil {
-		return inputs
+		return inputs, nil
 	}
 
+	var refused []string
 	result := make(map[string]any)
 	for k, v := range inputs {
 		result[k] = v
@@ -334,6 +336,7 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		processed, err := loadcontents.ProcessWith(files, val, cwlDir)
 		if errors.Is(err, serverfs.ErrNotPermitted) {
 			slog.Default().Warn("loadContents not applied on the server: the file is not one the server staged", "input_id", inputID)
+			refused = append(refused, inputID)
 			continue
 		}
 		if err != nil {
@@ -343,5 +346,6 @@ func ResolveWorkflowLoadContents(wf *model.Workflow, inputs map[string]any, cwlD
 		result[inputID] = processed
 	}
 
-	return result
+	sort.Strings(refused)
+	return result, refused
 }

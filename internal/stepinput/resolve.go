@@ -42,6 +42,9 @@ type Options struct {
 	// contents itself (an ExpressionTool), so a File loadContents may not
 	// read fails the resolution, as it does for an input with valueFrom.
 	ContentsNeeded bool
+	// Refused, when set, is called with the id of each input whose
+	// loadContents Files refused and that was kept without contents.
+	Refused func(inputID string)
 }
 
 // ResolveInputs resolves step inputs following CWL semantics:
@@ -136,6 +139,9 @@ func ResolveInputs(
 				loaded, err := ApplyLoadContents(val, opts.CWLDir, opts.Files)
 				if err != nil && (inp.ValueFrom != "" || opts.ContentsNeeded) {
 					return nil, fmt.Errorf("input %s: %w", inp.ID, err)
+				}
+				if errors.Is(err, serverfs.ErrNotPermitted) && opts.Refused != nil {
+					opts.Refused(inp.ID)
 				}
 				resolved[inp.ID] = loaded
 			}

@@ -302,7 +302,7 @@ func TestPopulateToolAndJob_ServiceSkipsJobRequirements(t *testing.T) {
 			wf := &model.Workflow{ID: "wf1", RawCWL: serviceMergeCWL}
 			step := &model.Step{ID: "step", ToolRef: "tool", Hints: tt.hints}
 			task := &model.Task{}
-			if err := sched.populateToolAndJob(task, step, wf, inputs, map[string]*model.Task{}, nil); err != nil {
+			if err := sched.populateToolAndJob(task, step, wf, inputs, map[string]*model.Task{}, nil, nil); err != nil {
 				t.Fatalf("populateToolAndJob: %v", err)
 			}
 			if got := hasRequirement(task.Tool, "EnvVarRequirement"); got == tt.service {

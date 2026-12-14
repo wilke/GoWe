@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -190,9 +191,10 @@ func TestLoadContents_WorkflowInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, path   string
 		wantContents any
+		wantHint     []string
 	}{
-		{"outside a root: no contents", outside, nil},
-		{"below a root: contents", inside, "inside-ok"},
+		{"outside a root: no contents, left to the worker", outside, nil, []string{"f"}},
+		{"below a root: contents", inside, "inside-ok", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sched := lcSched(t, root)
@@ -210,6 +212,12 @@ func TestLoadContents_WorkflowInput(t *testing.T) {
 			f, _ := tasks[0].Job["f"].(map[string]any)
 			if f == nil || f["contents"] != tc.wantContents {
 				t.Errorf("job f = %v, want contents %v", tasks[0].Job["f"], tc.wantContents)
+			}
+			if got := tasks[0].RuntimeHints.LoadContentsInputs; !slices.Equal(got, tc.wantHint) {
+				t.Errorf("LoadContentsInputs = %v, want %v", got, tc.wantHint)
+			}
+			if _, ok := tasks[0].Tool["inputs"].(map[string]any)["f"].(map[string]any)["loadContents"]; ok {
+				t.Error("the tool document was changed (loadContents added)")
 			}
 			assertNoSecret(t, sched, subID)
 		})
@@ -646,5 +654,71 @@ $graph:
 	got = ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(inside)}, "", files)
 	if sf, _ := got["f"].(map[string]any)["secondaryFiles"].([]any); len(sf) != 1 {
 		t.Errorf("below a root: secondaryFiles = %v, want the .idx file", sf)
+	}
+}
+
+// A refused workflow-level loadContents input reaching something the
+// server evaluates (a when, a valueFrom of the consuming step) fails the
+// step with the fixed refusal; nothing of the file is recorded.
+func TestLoadContents_WorkflowInputEvaluatedOnServer(t *testing.T) {
+	root, _, outside := lcFiles(t)
+	header := `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+      - class: StepInputExpressionRequirement
+    inputs:
+      f:
+        type: File
+        loadContents: true
+    outputs: []
+    steps:
+      s:
+        run: "#echo-tool"
+`
+	tool := `
+  - id: echo-tool
+    class: CommandLineTool
+    baseCommand: echo
+    inputs:
+      msg: string
+    outputs: []
+`
+	docs := map[string]string{
+		"when": header + `        when: $(inputs.f.contents == "x")
+        in:
+          f: f
+          msg:
+            default: hi
+        out: []
+` + tool,
+		"valueFrom": header + `        in:
+          msg:
+            source: f
+            valueFrom: $(self.contents)
+        out: []
+` + tool,
+	}
+	for name, doc := range docs {
+		t.Run(name, func(t *testing.T) {
+			sched := lcSched(t, root)
+			queueOnlyWorkerExecutor(sched, sched.store)
+			subID := registerGraphWorkflowInputsAs(t, sched.store, doc,
+				map[string]any{"f": lcFile(outside)}, nil, "mallory")
+			if err := sched.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			si := getStepInstancesByStep(t, sched.store, subID)["s"]
+			if si.State != model.StepStateFailed || !strings.HasSuffix(si.Error, serverfs.ErrNotPermitted.Error()) {
+				t.Errorf("step = %s %q, want FAILED with the refusal", si.State, si.Error)
+			}
+			if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
+				t.Errorf("tasks = %d, want none", len(tasks))
+			}
+			assertNoSecret(t, sched, subID)
+		})
 	}
 }
