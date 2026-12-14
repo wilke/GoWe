@@ -722,3 +722,79 @@ $graph:
 		})
 	}
 }
+
+// lcSubwfCWL: a refused workflow-level loadContents input feeds a
+// sub-workflow step, whose steps the server would evaluate.
+const lcSubwfCWL = `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: SubworkflowFeatureRequirement
+    inputs:
+      f:
+        type: File
+        loadContents: true
+    outputs: []
+    steps:
+      s:
+        run: "#inner"
+        in:
+          f: f
+        out: []
+  - id: inner
+    class: Workflow
+    inputs:
+      f: File
+    outputs: []
+    steps:
+      cat:
+        run: "#cat-tool"
+        in:
+          f: f
+        out: []
+  - id: cat-tool
+    class: CommandLineTool
+    baseCommand: cat
+    inputs:
+      f:
+        type: File
+        inputBinding:
+          position: 1
+    outputs: []
+`
+
+// A refused loadContents input consumed by a sub-workflow step fails that
+// step with the fixed refusal: no proxy task, no child submission, nothing
+// of the file recorded. Below a root the sub-workflow starts.
+func TestLoadContents_SubWorkflowConsumer(t *testing.T) {
+	root, inside, outside := lcFiles(t)
+
+	sched := lcSched(t, root)
+	queueOnlyWorkerExecutor(sched, sched.store)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcSubwfCWL,
+		map[string]any{"f": lcFile(outside)}, nil, "mallory")
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	si := getStepInstancesByStep(t, sched.store, subID)["s"]
+	if si.State != model.StepStateFailed || si.Error != "resolve inputs: input f: "+serverfs.ErrNotPermitted.Error() {
+		t.Errorf("step = %s %q, want FAILED with the refusal", si.State, si.Error)
+	}
+	if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
+		t.Errorf("tasks = %d, want none (no proxy task)", len(tasks))
+	}
+	assertNoSecret(t, sched, subID)
+
+	sched = lcSched(t, root)
+	queueOnlyWorkerExecutor(sched, sched.store)
+	subID = registerGraphWorkflowInputsAs(t, sched.store, lcSubwfCWL,
+		map[string]any{"f": lcFile(inside)}, nil, "mallory")
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; si.State == model.StepStateFailed {
+		t.Errorf("below a root: step FAILED %q, want the sub-workflow started", si.Error)
+	}
+}
