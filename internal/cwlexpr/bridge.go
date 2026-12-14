@@ -15,75 +15,249 @@ import (
 // the script run) and leaves it, cyclic or not, in the caller's data. The
 // bridge instead gives the VM lazy views: a value is converted when the
 // script reads it, and a write stays in the view as a JavaScript value. A
-// map or slice met twice (shared or cyclic Go data) is the same JavaScript
-// object.
+// map or slice met twice (shared Go data, or self being one of the inputs) is
+// the same view, so a write through one path is seen through the other.
+//
+// A view nothing was written to, directly or below it, is exported as the
+// caller's own Go value (as goja exported a wrapped Go value), so reading
+// never changes the result's Go types.
 type jsBridge struct {
 	vm   *goja.Runtime
-	seen map[goKey]goja.Value
+	seen map[goKey]*goja.Object
+	// written holds the keys of written views; reach memoises, for Go
+	// containers, whether a written one is reachable from them (reset on
+	// every new write).
+	written map[goKey]struct{}
+	reach   map[goKey]bool
 }
 
-// goKey identifies a Go map or non-empty slice.
+// goKey identifies a Go map or non-empty slice. A map's pointer is unique
+// to it; slices of different element types cannot share a backing array.
 type goKey struct {
 	p uintptr
 	n int // slice length; -1 for a map
-	t reflect.Type
 }
 
-// containerKey returns the key of a Go map with string keys or a non-empty
-// slice (not []byte), the containers the bridge and the export walk.
-func containerKey(rv reflect.Value) (goKey, bool) {
+// isContainer reports whether rv is a Go map with string keys or a slice
+// (not []byte): the values the bridge shows as views.
+func isContainer(rv reflect.Value) bool {
 	switch rv.Kind() {
 	case reflect.Map:
-		if rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
-			return goKey{}, false
-		}
-		return goKey{rv.Pointer(), -1, rv.Type()}, true
+		return rv.Type().Key().Kind() == reflect.String
 	case reflect.Slice:
-		if rv.Len() == 0 || rv.Type().Elem().Kind() == reflect.Uint8 {
+		return rv.Type().Elem().Kind() != reflect.Uint8
+	}
+	return false
+}
+
+// containerKey returns the identity of a non-nil container. Nil maps and
+// empty slices have none (and nothing can be shared through them).
+func containerKey(rv reflect.Value) (goKey, bool) {
+	if !isContainer(rv) {
+		return goKey{}, false
+	}
+	if rv.Kind() == reflect.Map {
+		if rv.IsNil() {
 			return goKey{}, false
 		}
-		return goKey{rv.Pointer(), rv.Len(), rv.Type()}, true
+		return goKey{rv.Pointer(), -1}, true
 	}
-	return goKey{}, false
+	if rv.Len() == 0 {
+		return goKey{}, false
+	}
+	return goKey{rv.Pointer(), rv.Len()}, true
+}
+
+// forEachChild calls fn for each element of a Go container until fn
+// returns false.
+func forEachChild(v any, fn func(any) bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, c := range t {
+			if !fn(c) {
+				return
+			}
+		}
+	case []any:
+		for _, c := range t {
+			if !fn(c) {
+				return
+			}
+		}
+	default:
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Map {
+			for it := rv.MapRange(); it.Next(); {
+				if !fn(it.Value().Interface()) {
+					return
+				}
+			}
+			return
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if !fn(rv.Index(i).Interface()) {
+				return
+			}
+		}
+	}
 }
 
 func newJSBridge(vm *goja.Runtime) *jsBridge {
-	return &jsBridge{vm: vm, seen: make(map[goKey]goja.Value)}
+	return &jsBridge{
+		vm:      vm,
+		seen:    make(map[goKey]*goja.Object),
+		written: make(map[goKey]struct{}),
+	}
 }
 
 // value returns the JavaScript value for Go data v.
 func (b *jsBridge) value(v any) goja.Value {
-	rv := reflect.ValueOf(v)
-	isMap := rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String
-	isSlice := rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() != reflect.Uint8
-	if !isMap && !isSlice {
+	switch v.(type) {
+	case nil, string, bool, int, int64, float64:
 		return b.vm.ToValue(v)
 	}
-	// Nil maps and empty slices get a fresh view each time.
-	key, memo := containerKey(rv)
-	if memo {
+	rv := reflect.ValueOf(v)
+	if !isContainer(rv) {
+		return b.vm.ToValue(v)
+	}
+	key, keyed := containerKey(rv)
+	if keyed {
 		if o, ok := b.seen[key]; ok {
 			return o
 		}
 	}
+	base := viewBase{b: b, src: v, orig: rv, key: key, keyed: keyed}
 	var o *goja.Object
-	if isMap {
-		o = b.vm.NewDynamicObject(&lazyObject{b: b, orig: rv, src: v})
+	if rv.Kind() == reflect.Map {
+		lo := &lazyObject{viewBase: base}
+		lo.m, lo.fast = v.(map[string]any)
+		o = b.vm.NewDynamicObject(lo)
 	} else {
-		o = b.vm.NewDynamicArray(&lazyArray{b: b, orig: rv, src: v, n: rv.Len(), origLen: rv.Len()})
+		la := &lazyArray{viewBase: base, n: rv.Len(), origLen: rv.Len()}
+		la.s, la.fast = v.([]any)
+		o = b.vm.NewDynamicArray(la)
 	}
-	if memo {
+	if keyed {
 		b.seen[key] = o
 	}
 	return o
 }
 
-// lazyView is implemented by the bridge's views.
-type lazyView interface {
-	// untouched reports whether the script has neither written to the view
-	// nor read an object out of it, so the Go data stands for it as is.
-	untouched() bool
-	source() any
+// child converts an element of parent's Go data; a container becomes a
+// view with parent recorded, reported by isView.
+func (b *jsBridge) child(parent *viewBase, c any) (v goja.Value, isView bool) {
+	v = b.value(c)
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return v, false
+	}
+	vw := viewOf(obj)
+	if vw == nil {
+		return v, false
+	}
+	cb := vw.base()
+	cb.addParent(parent)
+	if cb.written || cb.dirtyBelow {
+		parent.markDirtyBelow()
+	}
+	return v, true
+}
+
+// clean reports whether nothing was written to v or below it, so v's Go
+// data stands for it.
+func (b *jsBridge) clean(v *viewBase) bool {
+	if v.written || v.dirtyBelow {
+		return false
+	}
+	if len(b.written) == 0 {
+		return true
+	}
+	// A written view may sit below v's Go data without having been reached
+	// through v (self is inputs.f, the same map under two keys).
+	return !b.reachesWritten(v.src, make(map[goKey]bool))
+}
+
+func (b *jsBridge) reachesWritten(v any, path map[goKey]bool) bool {
+	key, ok := containerKey(reflect.ValueOf(v))
+	if !ok {
+		return false
+	}
+	if _, w := b.written[key]; w {
+		return true
+	}
+	if r, ok := b.reach[key]; ok {
+		return r
+	}
+	if path[key] {
+		return false
+	}
+	path[key] = true
+	r := false
+	forEachChild(v, func(c any) bool {
+		r = b.reachesWritten(c, path)
+		return !r
+	})
+	delete(path, key)
+	if b.reach == nil {
+		b.reach = make(map[goKey]bool)
+	}
+	b.reach[key] = r
+	return r
+}
+
+// viewBase is the state common to object and array views.
+type viewBase struct {
+	b          *jsBridge
+	src        any
+	orig       reflect.Value
+	key        goKey
+	keyed      bool
+	written    bool
+	dirtyBelow bool // a view reached from this one was written
+	// The views this one was read from: the first, then any others.
+	parent  *viewBase
+	parents []*viewBase
+}
+
+type viewer interface{ base() *viewBase }
+
+func (v *viewBase) base() *viewBase { return v }
+
+func (v *viewBase) markWritten() {
+	if v.written {
+		return
+	}
+	v.written = true
+	if v.keyed {
+		v.b.written[v.key] = struct{}{}
+		v.b.reach = nil
+	}
+	v.markParents()
+}
+
+func (v *viewBase) markDirtyBelow() {
+	if v.dirtyBelow {
+		return
+	}
+	v.dirtyBelow = true
+	v.markParents()
+}
+
+func (v *viewBase) markParents() {
+	if v.parent != nil {
+		v.parent.markDirtyBelow()
+	}
+	for _, p := range v.parents {
+		p.markDirtyBelow()
+	}
+}
+
+func (v *viewBase) addParent(p *viewBase) {
+	if v.parent == nil {
+		v.parent = p
+	} else {
+		v.parents = append(v.parents, p)
+	}
 }
 
 var (
@@ -91,51 +265,52 @@ var (
 	lazyArrayType  = reflect.TypeOf((*lazyArray)(nil))
 )
 
-// lazyOf returns obj's bridge view, or nil.
-func lazyOf(obj *goja.Object) lazyView {
+// viewOf returns obj's bridge view, or nil.
+func viewOf(obj *goja.Object) viewer {
 	switch obj.ExportType() {
 	case lazyObjectType, lazyArrayType:
 		// Export of a dynamic object returns its implementation, no walk.
-		return obj.Export().(lazyView)
+		return obj.Export().(viewer)
 	}
 	return nil
 }
 
 // lazyObject is a view of a Go map with string keys.
 type lazyObject struct {
-	b       *jsBridge
-	orig    reflect.Value
-	src     any
-	vals    map[string]goja.Value // read or written values
+	viewBase
+	m       map[string]any // the source, when it is a map[string]any
+	fast    bool
+	vals    map[string]goja.Value // views read and values written
 	deleted map[string]bool
-	written bool
-	hasObj  bool // an object was read out of orig
 }
 
-func (o *lazyObject) untouched() bool { return !o.written && !o.hasObj }
-func (o *lazyObject) source() any     { return o.src }
-
-func (o *lazyObject) origGet(key string) (reflect.Value, bool) {
+func (o *lazyObject) origGet(key string) (any, bool) {
 	if o.deleted[key] {
-		return reflect.Value{}, false
+		return nil, false
+	}
+	if o.fast {
+		v, ok := o.m[key]
+		return v, ok
 	}
 	e := o.orig.MapIndex(reflect.ValueOf(key).Convert(o.orig.Type().Key()))
-	return e, e.IsValid()
+	if !e.IsValid() {
+		return nil, false
+	}
+	return e.Interface(), true
 }
 
 func (o *lazyObject) Get(key string) goja.Value {
 	if v, ok := o.vals[key]; ok {
 		return v
 	}
-	e, ok := o.origGet(key)
+	c, ok := o.origGet(key)
 	if !ok {
 		return nil
 	}
-	v := o.b.value(e.Interface())
-	if _, isObj := v.(*goja.Object); isObj {
+	v, isView := o.b.child(&o.viewBase, c)
+	if isView {
 		// Kept so that the script sees one object; primitives are
 		// immutable and converted again on the next read.
-		o.hasObj = true
 		if o.vals == nil {
 			o.vals = make(map[string]goja.Value)
 		}
@@ -150,7 +325,7 @@ func (o *lazyObject) Set(key string, val goja.Value) bool {
 	}
 	o.vals[key] = val
 	delete(o.deleted, key)
-	o.written = true
+	o.markWritten()
 	return true
 }
 
@@ -168,15 +343,23 @@ func (o *lazyObject) Delete(key string) bool {
 		o.deleted = make(map[string]bool)
 	}
 	o.deleted[key] = true
-	o.written = true
+	o.markWritten()
 	return true
 }
 
 func (o *lazyObject) Keys() []string {
 	keys := make([]string, 0, o.orig.Len()+len(o.vals))
-	for _, k := range o.orig.MapKeys() {
-		if !o.deleted[k.String()] {
-			keys = append(keys, k.String())
+	if o.fast {
+		for k := range o.m {
+			if !o.deleted[k] {
+				keys = append(keys, k)
+			}
+		}
+	} else {
+		for _, k := range o.orig.MapKeys() {
+			if !o.deleted[k.String()] {
+				keys = append(keys, k.String())
+			}
 		}
 	}
 	for k := range o.vals {
@@ -190,18 +373,20 @@ func (o *lazyObject) Keys() []string {
 
 // lazyArray is a view of a Go slice.
 type lazyArray struct {
-	b       *jsBridge
-	orig    reflect.Value
-	src     any
-	items   []goja.Value // read or written values; nil = not read yet
+	viewBase
+	s       []any // the source, when it is a []any
+	fast    bool
+	items   []goja.Value // views read and values written; nil = from orig
 	n       int          // current length
 	origLen int          // leading elements still taken from orig
-	written bool
-	hasObj  bool
 }
 
-func (a *lazyArray) untouched() bool { return !a.written && !a.hasObj }
-func (a *lazyArray) source() any     { return a.src }
+func (a *lazyArray) origAt(idx int) any {
+	if a.fast {
+		return a.s[idx]
+	}
+	return a.orig.Index(idx).Interface()
+}
 
 func (a *lazyArray) Len() int { return a.n }
 
@@ -215,12 +400,11 @@ func (a *lazyArray) Get(idx int) goja.Value {
 	if idx >= a.origLen {
 		return nil
 	}
-	v := a.b.value(a.orig.Index(idx).Interface())
-	if _, isObj := v.(*goja.Object); isObj {
-		a.hasObj = true
+	v, isView := a.b.child(&a.viewBase, a.origAt(idx))
+	if isView {
+		a.grow(a.n)
+		a.items[idx] = v
 	}
-	a.grow(a.n)
-	a.items[idx] = v
 	return v
 }
 
@@ -243,7 +427,7 @@ func (a *lazyArray) Set(idx int, val goja.Value) bool {
 	}
 	a.grow(a.n)
 	a.items[idx] = val
-	a.written = true
+	a.markWritten()
 	return true
 }
 
@@ -259,6 +443,18 @@ func (a *lazyArray) SetLen(n int) bool {
 		a.origLen = n
 	}
 	a.n = n
-	a.written = true
+	a.markWritten()
 	return true
+}
+
+// element returns the view's element idx as either a JavaScript value or,
+// when it is still the caller's Go value, that value (fromGo true).
+func (a *lazyArray) element(idx int) (v goja.Value, g any, fromGo bool) {
+	if idx < len(a.items) && a.items[idx] != nil {
+		return a.items[idx], nil, false
+	}
+	if idx < a.origLen {
+		return nil, a.origAt(idx), true
+	}
+	return nil, nil, false
 }

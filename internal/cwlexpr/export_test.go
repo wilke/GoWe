@@ -36,7 +36,7 @@ func TestEvaluate_RefusesUnwalkableResults(t *testing.T) {
 		{"100000 levels deep", `${ var a = []; for (var i = 0; i < 100000; i++) { a = [a]; } return a; }`, "deeper than"},
 		{"getter returning new objects forever", `${ ` + getterChain + ` return mk(); }`, "deeper than"},
 		{"getter chain in parameter reference", `$((function() { ` + getterChain + ` return mk(); })())`, "deeper than"},
-		{"getter chain before length", `$((function() { ` + getterChain + ` return mk(); })().length)`, "deeper than"},
+		{"getter chain before length", `$((function() { ` + getterChain + ` return mk(); })().length)`, "without 'length' field"},
 		{"throwing getter", `${ var o = {}; Object.defineProperty(o, 'x', {enumerable: true, get: function() { throw new Error("boom"); }}); return o; }`, "boom"},
 		{"exponential DAG", `${ var o = {}; for (var i = 0; i < 60; i++) { o = {a: o, b: o}; } return o; }`, "more than"},
 		{"huge sparse array", `${ var a = []; a.length = 4000000000; return a; }`, "more than"},
@@ -176,10 +176,11 @@ func TestEvaluate_ScriptWritesStayInVM(t *testing.T) {
 		t.Errorf("nil inputs: %v, %v", got, err)
 	}
 
-	// Cyclic Go inputs do not hang the conversion; returning them is refused.
+	// Cyclic Go inputs (not something a caller hands over: its data comes
+	// from a decoder) do not hang the views; repeating them is refused.
 	cyc := map[string]any{}
 	cyc["s"] = cyc
-	if _, err := eval.Evaluate(`$(inputs.c)`, NewContext(map[string]any{"c": cyc})); err == nil || !strings.Contains(err.Error(), "cyclic") {
+	if _, err := eval.Evaluate(`${ return [inputs.c, inputs.c]; }`, NewContext(map[string]any{"c": cyc})); err == nil || !strings.Contains(err.Error(), "cyclic") {
 		t.Errorf("cyclic input: err = %v, want cyclic", err)
 	}
 	if got, err := eval.Evaluate(`$(inputs.c.s.s.s === inputs.c)`, NewContext(map[string]any{"c": cyc})); err != nil || got != true {

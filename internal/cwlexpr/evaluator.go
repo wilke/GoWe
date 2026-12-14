@@ -4,7 +4,9 @@ package cwlexpr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +31,7 @@ func NewEvaluator(expressionLib []string) *Evaluator {
 // setupVM creates and initializes a new JavaScript VM with the expression library.
 func (e *Evaluator) setupVM(ctx *Context) (*goja.Runtime, error) {
 	vm := goja.New()
+	vm.SetMaxCallStackSize(MaxCallStackSize)
 
 	// Load expression library
 	for i, lib := range e.expressionLib {
@@ -81,6 +84,10 @@ func (e *Evaluator) Evaluate(expr string, ctx *Context) (result any, err error) 
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = nil, fmt.Errorf("expression evaluation failed: %v", r)
+		}
+		var so *goja.StackOverflowError
+		if errors.As(err, &so) {
+			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d: %w", MaxCallStackSize, err)
 		}
 	}()
 	if expr == "" {
@@ -394,13 +401,35 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 		return nil
 	}
 
-	exported, err := exportResult(baseVal)
-	if err != nil {
-		return err
-	}
-	if exported == nil {
+	if goja.IsNull(baseVal) || goja.IsUndefined(baseVal) {
 		return fmt.Errorf("cannot access .length on null value in expression: %s", exprCode)
 	}
+
+	// A type check only: exporting the base would copy or walk it.
+	if obj, ok := baseVal.(*goja.Object); ok {
+		var hasLength bool
+		if vw := viewOf(obj); vw != nil {
+			lo, isObj := vw.(*lazyObject)
+			if !isObj {
+				return nil
+			}
+			hasLength = lo.Has("length")
+		} else {
+			switch obj.ClassName() {
+			case "Array", "Arguments":
+				return nil
+			}
+			if obj.ExportType() != reflectTypeMap {
+				return fmt.Errorf("cannot access .length on non-array value of type %v in expression: %s", obj.ExportType(), exprCode)
+			}
+			hasLength = slices.Contains(obj.Keys(), "length")
+		}
+		if hasLength {
+			return nil
+		}
+		return fmt.Errorf("cannot access .length on record without 'length' field in expression: %s", exprCode)
+	}
+	exported := baseVal.Export()
 
 	// Check if the value supports .length (array, string, or object with length field)
 	switch v := exported.(type) {
