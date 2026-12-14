@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/me/gowe/pkg/staging"
 )
 
 // Materialize creates a temp file from file literal contents.
@@ -18,6 +20,9 @@ func Materialize(contents string, basename string) (string, error) {
 	// Use provided basename or default.
 	if basename == "" {
 		basename = "cwl_literal"
+	}
+	if err := staging.CheckPlainFileName(basename); err != nil {
+		return "", err
 	}
 
 	// Create temp directory for file literals.
@@ -45,6 +50,9 @@ func Materialize(contents string, basename string) (string, error) {
 func MaterializeInDir(contents string, basename string, baseDir string) (string, error) {
 	if basename == "" {
 		basename = "cwl_literal"
+	}
+	if err := staging.CheckPlainFileName(basename); err != nil {
+		return "", err
 	}
 
 	litDir := filepath.Join(baseDir, "cwl-literals")

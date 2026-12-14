@@ -245,6 +245,14 @@ loopback one without `--shock-use-http`.
   (no `--shock-host`, host not listed) is FAILED before anything runs. For
   every scheme, a basename that names a path inside a staged Directory (its
   own and its listing's) must be a plain file name, or the task fails.
+  Stage-in is confined to the task's directories for every scheme: any
+  remote File (`http(s)://`, `s3://`, `ws://`, `shock://`) goes into a fresh
+  directory below `_staging`, its remote secondaryFiles beside it; a remote
+  secondaryFile (or rebuilt secondary Directory) of a local File is staged
+  below `_staging` too and linked with the File into one fresh directory
+  there, never written next to the File's own path. The name a remote File
+  is staged under (the last segment of its location, or its Shock basename)
+  and a file literal's basename must be plain file names, or the task fails.
 - **Outputs**: uploaded only when the submission's `output_destination` is
   `shock://<host>` (host on `--shock-host`); `--stage-out shock://` is
   refused at start-up, and so is an `--http-credentials` entry for a Shock

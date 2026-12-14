@@ -433,6 +433,22 @@ func CopyDirectory(src, dst string) error {
 	return nil
 }
 
+// CheckPlainFileName checks a basename used to build a local path: a plain
+// file name (not empty, not "." or "..", no path separator, no NUL byte).
+func CheckPlainFileName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("empty basename")
+	case name == "." || name == "..":
+		return fmt.Errorf("basename %q is not a file name", name)
+	case strings.ContainsRune(name, 0):
+		return errors.New("basename contains a NUL byte")
+	case strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) || name != filepath.Base(name):
+		return fmt.Errorf("basename %q is not a plain file name (path separator)", name)
+	}
+	return nil
+}
+
 // ResolveSymlinks resolves symlinks in a path.
 // On macOS, /tmp is a symlink to /private/tmp which can cause issues with Docker.
 // Returns the original path if resolution fails.
