@@ -115,6 +115,13 @@ type Config struct {
 	// cwl-runner sets this explicitly to enforce (its standalone default).
 	InputValidation validate.Mode
 
+	// TrustIWDSources accepts any host path as the source of an
+	// InitialWorkDirRequirement container mount (iwdr.StageOptions.TrustSources).
+	// Only the standalone cwl-runner sets it; worker and server executors
+	// leave it false, which confines sources to the task's directories and
+	// the job's inputs.
+	TrustIWDSources bool
+
 	// Service, when set, starts the tool as a long-running service under
 	// Apptainer (worker --service-mode) and returns at once with
 	// Result.Service: ToolTimeLimit is ignored and no outputs are collected.
@@ -283,6 +290,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		ExpressionLib:    expressionLib,
 		InplaceUpdate:    inplaceUpdate,
 		LiteralDir:       cfg.LiteralDir,
+		TrustSources:     cfg.TrustIWDSources,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("stage InitialWorkDirRequirement: %w", err)

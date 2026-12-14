@@ -43,7 +43,7 @@ func listenV6OnlyLoopback(t *testing.T, port int) net.Listener {
 // descendant of the service), makes the service never ready (FAILED after 3
 // checks) or, once ready, unhealthy.
 func TestService_SecondListenerOnAnotherAddress(t *testing.T) {
-	t.Run("before ready: never ready, FAILED", func(t *testing.T) {
+	t.Run("before ready: never ready; FAILED", func(t *testing.T) {
 		shrinkServiceTimers(t)
 		stub := installFakeModelApptainer(t)
 		fs := newFakeServer(t, regRespService, serviceTask("svc_v6", "loopback-only", nil))
@@ -82,7 +82,7 @@ func TestService_SecondListenerOnAnotherAddress(t *testing.T) {
 		_ = run.stop()
 	})
 
-	t.Run("after ready: unhealthy, not stopped", func(t *testing.T) {
+	t.Run("after ready: unhealthy; not stopped", func(t *testing.T) {
 		shrinkServiceTimers(t)
 		installFakeModelApptainer(t)
 		fs := newFakeServer(t, regRespService, serviceTask("svc_v6r", "loopback-only", nil))

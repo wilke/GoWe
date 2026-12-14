@@ -47,7 +47,7 @@ func TestIntegration_TwoStepLocalPipeline(t *testing.T) {
 		ID:         "wf_" + uuid.New().String(),
 		Name:       "test-pipeline",
 		CWLVersion: "v1.2",
-		RawCWL:     "test",
+		RawCWL:     "", // no CWL document: legacy _base_command steps
 		Steps: []model.Step{
 			{
 				ID:      "step1",

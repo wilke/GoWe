@@ -43,7 +43,7 @@ func TestApptainerArgs_BatchGolden(t *testing.T) {
 		extra  []string
 	}{
 		{"defaults", nil, nil},
-		{"env, gpu devices and cgroup limits", func(o *Options) {
+		{"env; gpu devices and cgroup limits", func(o *Options) {
 			o.EnvVars = map[string]string{"FOO": "bar"}
 			o.GPU = GPUConfig{Enabled: true, Devices: []string{"GPU-1"}}
 			o.Resources = ResourceConfig{Cores: 2, RamMB: 512, ApptainerCgroups: true, CgroupCPU: true, CgroupMemory: true}
