@@ -222,6 +222,9 @@ type Loop struct {
 	// a confined submitter's files (SetServerFileRoots,
 	// serverFilePolicy). Set by server.New before Start.
 	serverFileRoots []string
+	// referenceDirs are the operator's read-only reference directories
+	// (SetReferenceDirs), roots of every confined policy too.
+	referenceDirs []string
 }
 
 // SetGroupPolicy wires the worker-group access policy (#261) into the
@@ -916,7 +919,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// A mark in submitted inputs or defaults is never trusted (contents.go).
 	mergedInputs := withoutMarks(MergeWorkflowInputDefaults(wf, sub.Inputs))
 	files := l.serverFilePolicy(ctx, sub)
-	mergedInputs = ResolveWorkflowSecondaryFiles(wf, mergedInputs, "", files)
+	mergedInputs, workflowSecondary := ResolveWorkflowSecondaryFiles(wf, mergedInputs, "", files, l.inheritedSecondaryFiles(ctx, sub))
 	mergedInputs, workflowContents := ResolveWorkflowLoadContents(wf, mergedInputs, "", files, l.inheritedContentsInputs(ctx, sub))
 
 	// Evaluate 'when' condition for non-scatter steps.
@@ -983,7 +986,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		l.logger.Warn("failed to populate Tool/Job, falling back to legacy mode",
 			"si_id", si.ID, "error", err)
 	}
-	sc := newStepContents(step, workflowContents, mergedInputs, tmpTask.Job)
+	sc := newStepContents(step, workflowContents, workflowSecondary, mergedInputs, tmpTask.Job)
 
 	// Evaluate ResourceRequirement (including expressions) into the hints so
 	// the preflight and CheckoutTask see what the worker will enforce (#324).

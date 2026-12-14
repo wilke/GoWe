@@ -1977,6 +1977,10 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	var loadIDs []string
 	if task.RuntimeHints != nil {
 		loadIDs = task.RuntimeHints.LoadContentsInputs
+		// Workflow-level secondaryFiles the server could not look up.
+		if err := resolveJobSecondaryFiles(job, task.RuntimeHints.SecondaryFilesInputs, cfg.CWLDir); err != nil {
+			return nil, err
+		}
 	}
 	if err := loadJobContents(job, loadIDs, cfg.CWLDir); err != nil {
 		return nil, err

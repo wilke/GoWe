@@ -89,11 +89,11 @@ func TestPoststage_UploadsOnlyServerFiles(t *testing.T) {
 func TestRefusedOutputs_NoRootsExplained(t *testing.T) {
 	_, inside, _ := lcFiles(t)
 	outputs := map[string]any{"o": lcFile(inside)}
-	msg := refusedOutputs(outputs, serverfs.Confined(), true)
+	msg := refusedOutputs(outputs, serverfs.Confined(), true, nil)
 	if !strings.Contains(msg, "no server file directories are configured") {
 		t.Errorf("message = %q, want it to explain the missing configuration", msg)
 	}
-	if msg := refusedOutputs(outputs, serverfs.Confined("/elsewhere"), false); strings.Contains(msg, "no server file directories") {
+	if msg := refusedOutputs(outputs, serverfs.Confined("/elsewhere"), false, nil); strings.Contains(msg, "no server file directories") {
 		t.Errorf("message = %q, want no configuration hint when roots exist", msg)
 	}
 }

@@ -29,6 +29,22 @@ func (l *Loop) SetServerFileRoots(roots []string) {
 	l.serverFileRoots = append([]string(nil), roots...)
 }
 
+// SetReferenceDirs sets the reference directories (--reference-dirs): read
+// only data the operator makes visible to every submitter's server-side
+// file access, as further roots of every confined policy. They are never
+// written, served for download or delivered as outputs. Must be called
+// before Start.
+func (l *Loop) SetReferenceDirs(dirs []string) {
+	l.referenceDirs = append([]string(nil), dirs...)
+}
+
+// StagingParents returns the directories below which the scheduler writes
+// a submission's files (file literals, ExpressionTool outputs, Workspace
+// stage directories): a reference directory must not overlap them.
+func StagingParents() []string {
+	return []string{literalParent(), exprOutputParent(), wsStageParent()}
+}
+
 // serverFilePolicy decides which local files the scheduler reads on behalf
 // of sub. This is the one place the server chooses between the two modes of
 // package serverfs:
@@ -36,19 +52,20 @@ func (l *Loop) SetServerFileRoots(roots []string) {
 //   - Unrestricted for a submitter who may use the local executor
 //     (HostExecutorAllowed; also when no host executor policy is set): such
 //     a submitter already runs tools as the server account.
-//   - Otherwise Confined to the roots of SetServerFileRoots, the
+//   - Otherwise Confined to the roots of SetServerFileRoots and
+//     SetReferenceDirs, the
 //     ExpressionTool output directory of sub's submission tree and, with
 //     server-side workspace staging, the stage directories of sub and of
 //     its ancestors (a child submission's inputs point into its parent's).
 //     The server-owned parents of the last two are verified first.
 func (l *Loop) serverFilePolicy(ctx context.Context, sub *model.Submission) *serverfs.Policy {
 	if sub == nil {
-		return serverfs.Confined(l.serverFileRoots...)
+		return serverfs.Confined(l.serverFileRoots...).WithRoots(l.referenceDirs...)
 	}
 	if l.HostExecutorAllowed(sub.SubmittedBy, model.ExecutorTypeLocal) {
 		return serverfs.Unrestricted()
 	}
-	p := serverfs.Confined(l.serverFileRoots...)
+	p := serverfs.Confined(l.serverFileRoots...).WithRoots(l.referenceDirs...)
 	lineage := l.submissionLineage(ctx, sub)
 	if checkPrivateDir(exprOutputParent()) == nil {
 		p = p.WithRoots(exprOutputRoot(lineage[len(lineage)-1]))

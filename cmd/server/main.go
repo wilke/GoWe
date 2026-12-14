@@ -61,6 +61,8 @@ func main() {
 	schedulerPoll := flag.Duration("scheduler-poll", 2*time.Second, "Scheduler poll interval")
 	workspaceStaging := flag.String("workspace-staging", "", "Workspace staging mode: 'server' (pre/post-stage ws:// on server) or empty (passthrough to workers)")
 	wsStagingURL := flag.String("workspace-url", "", "BV-BRC Workspace service URL for server-side staging and the web UI workspace browser (default: production)")
+	var referenceDirFlags listFlag
+	flag.Var(&referenceDirFlags, "reference-dirs", "Read-only reference data directory every submitter's server-side file access may read (stat, secondaryFiles lookups, listings, loadContents), e.g. /local_databases; repeatable and comma-separated. Each must be an existing absolute directory, not a symbolic link, not /, and must not overlap the upload, download or server staging directories. Never served for download or delivered as an output. Empty (default): none")
 	redeliverSourceDirs := flag.String("redeliver-source-dirs", "", "Comma-separated directories the admin re-delivery endpoint may read staged originals from (e.g. the shared stage-out dir); empty refuses local re-upload")
 	preflightDeferral := flag.Int("preflight-deferral", 30, "Ticks to defer worker task dispatch when no capable worker exists (0=disable)")
 	stuckTaskThreshold := flag.Int("stuck-task-threshold", 30, "Consecutive zero-progress ticks before QUEUED tasks are flagged as stuck (0=disable)")
@@ -630,6 +632,18 @@ func main() {
 		logger.Info("server-side workspace staging enabled")
 	}
 
+	if len(referenceDirFlags) > 0 {
+		writable := append([]string{*uploadLocalDir}, strings.Split(*uploadDownloadDirs, ",")...)
+		writable = append(writable, scheduler.StagingParents()...)
+		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
+			os.Exit(2)
+		}
+		serverOpts = append(serverOpts, server.WithReferenceDirs(refDirs))
+		logger.Info("reference directories (read-only, every submitter)", "dirs", refDirs)
+	}
+
 	srv := server.New(cfg, st, sched, logger, serverOpts...)
 
 	// When the client reaches us over HTTPS (native TLS or via a TLS-terminating
@@ -727,6 +741,20 @@ func main() {
 // withHSTS wraps a handler to emit a Strict-Transport-Security header, telling
 // browsers to use HTTPS for future visits. Only applied when the client reaches
 // the server over TLS (native or via a TLS-terminating proxy).
+// listFlag is a repeatable flag whose values may also be comma-separated.
+type listFlag []string
+
+func (f *listFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *listFlag) Set(v string) error {
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			*f = append(*f, s)
+		}
+	}
+	return nil
+}
+
 func withHSTS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

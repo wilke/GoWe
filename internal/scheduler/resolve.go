@@ -1,8 +1,11 @@
 package scheduler
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/me/gowe/internal/loadcontents"
@@ -242,9 +245,16 @@ func MergeWorkflowInputDefaults(wf *model.Workflow, submissionInputs map[string]
 // ResolveWorkflowSecondaryFiles resolves secondaryFiles for workflow inputs based
 // on the workflow's input declarations. This should be called after MergeWorkflowInputDefaults.
 // Files are looked up only as files allows: one it may not see is not added.
-func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
+// inherited holds the patterns a parent step listed for a child submission
+// (by the child's input names), applied as declared ones.
+//
+// The second result lists, by workflow input (and record field), the
+// patterns the server could not apply because files refused a lookup (not
+// a file simply absent below a root): the worker applies them
+// (RuntimeHints.SecondaryFilesInputs, stepContents).
+func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy, inherited []model.SecondaryFilesInput) (map[string]any, []model.SecondaryFilesInput) {
 	if wf == nil || wf.RawCWL == "" {
-		return inputs
+		return inputs, nil
 	}
 
 	// Parse the workflow to get full CWL input definitions with secondaryFiles.
@@ -252,12 +262,12 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 	graphDoc, err := p.ParseGraph([]byte(wf.RawCWL))
 	if err != nil {
 		// If parsing fails, return inputs unchanged.
-		return inputs
+		return inputs, nil
 	}
 
 	// Get the workflow definition.
 	if graphDoc.Workflow == nil {
-		return inputs
+		return inputs, nil
 	}
 	cwlWorkflow := graphDoc.Workflow
 
@@ -266,46 +276,99 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 		result[k] = v
 	}
 
+	var refused []model.SecondaryFilesInput
+	resolve := func(inputID, field string, val any, schemas []cwl.SecondaryFileSchema) any {
+		schemas = withInherited(schemas, inherited, inputID, field)
+		if len(schemas) == 0 {
+			return val
+		}
+		denied := false
+		stat := func(path string) (fs.FileInfo, error) {
+			info, err := files.Stat(path)
+			if errors.Is(err, serverfs.ErrNotPermitted) {
+				denied = true
+			}
+			return info, err
+		}
+		out := secondaryfiles.ResolveForValueStat(val, schemas, cwlDir, nil, stat)
+		if denied {
+			refused = append(refused, model.SecondaryFilesInput{Input: inputID, Field: field, Patterns: toModelPatterns(schemas)})
+		}
+		return out
+	}
+
 	// Resolve secondaryFiles for each input based on workflow declarations.
-	for inputID, inputDef := range cwlWorkflow.Inputs {
-		val, exists := result[inputID]
-		if !exists || val == nil {
+	ids := make([]string, 0, len(result))
+	for id := range result {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, inputID := range ids {
+		val := result[inputID]
+		if val == nil {
 			continue
 		}
+		inputDef := cwlWorkflow.Inputs[inputID]
 
 		// Handle secondaryFiles at the input level.
-		if len(inputDef.SecondaryFiles) > 0 {
-			result[inputID] = secondaryfiles.ResolveForValueStat(val, inputDef.SecondaryFiles, cwlDir, nil, files.Stat)
+		if len(inputDef.SecondaryFiles) > 0 || len(inputDef.RecordFields) == 0 {
+			result[inputID] = resolve(inputID, "", val, inputDef.SecondaryFiles)
 			continue
 		}
 
 		// Handle record types with field-level secondaryFiles.
-		if len(inputDef.RecordFields) > 0 {
-			recordVal, ok := val.(map[string]any)
-			if !ok {
-				continue
-			}
-
-			// Create a copy to avoid modifying the original.
-			resolvedRecord := make(map[string]any)
-			for k, v := range recordVal {
-				resolvedRecord[k] = v
-			}
-
-			// Resolve secondaryFiles for each field.
-			for _, field := range inputDef.RecordFields {
-				if len(field.SecondaryFiles) == 0 {
-					continue
-				}
-				if fieldVal, exists := resolvedRecord[field.Name]; exists && fieldVal != nil {
-					resolvedRecord[field.Name] = secondaryfiles.ResolveForValueStat(fieldVal, field.SecondaryFiles, cwlDir, nil, files.Stat)
-				}
-			}
-			result[inputID] = resolvedRecord
+		recordVal, ok := val.(map[string]any)
+		if !ok {
+			continue
 		}
+
+		// Create a copy to avoid modifying the original.
+		resolvedRecord := make(map[string]any)
+		for k, v := range recordVal {
+			resolvedRecord[k] = v
+		}
+
+		// Resolve secondaryFiles for each field.
+		for _, field := range inputDef.RecordFields {
+			if fieldVal, exists := resolvedRecord[field.Name]; exists && fieldVal != nil {
+				resolvedRecord[field.Name] = resolve(inputID, field.Name, fieldVal, field.SecondaryFiles)
+			}
+		}
+		result[inputID] = resolvedRecord
 	}
 
-	return result
+	return result, refused
+}
+
+// withInherited returns schemas with the patterns of inherited for
+// inputID/field added, without repeating a pattern.
+func withInherited(schemas []cwl.SecondaryFileSchema, inherited []model.SecondaryFilesInput, inputID, field string) []cwl.SecondaryFileSchema {
+	for _, in := range inherited {
+		if in.Input != inputID || in.Field != field {
+			continue
+		}
+		for _, p := range in.Patterns {
+			dup := false
+			for _, s := range schemas {
+				if s.Pattern == p.Pattern {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				schemas = append(append([]cwl.SecondaryFileSchema(nil), schemas...), cwl.SecondaryFileSchema{Pattern: p.Pattern, Required: p.Required})
+			}
+		}
+	}
+	return schemas
+}
+
+func toModelPatterns(schemas []cwl.SecondaryFileSchema) []model.SecondaryFilePattern {
+	out := make([]model.SecondaryFilePattern, len(schemas))
+	for i, s := range schemas {
+		out[i] = model.SecondaryFilePattern{Pattern: s.Pattern, Required: s.Required}
+	}
+	return out
 }
 
 // ResolveWorkflowLoadContents applies loadContents for workflow inputs that have it enabled.

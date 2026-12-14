@@ -296,7 +296,7 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 		// first upload: with one refused, nothing is uploaded and the output
 		// state names each refused file.
 		files := l.serverFilePolicy(ctx, sub)
-		if reason := refusedOutputs(sub.Outputs, files, len(l.serverFileRoots) == 0); reason != "" {
+		if reason := refusedOutputs(sub.Outputs, files, len(l.serverFileRoots) == 0, l.referenceDirs); reason != "" {
 			l.logger.Warn("post-stage refused", "submission_id", sub.ID, "reason", reason)
 			l.failOutputStaging(ctx, sub, reason)
 			affected[sub.ID] = true
@@ -365,12 +365,39 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 	return nil
 }
 
+// belowReferenceDir reports whether path (symlinks resolved, when it
+// exists) lies below one of dirs (real paths).
+func belowReferenceDir(path string, dirs []string) bool {
+	if len(dirs) == 0 {
+		return false
+	}
+	path = filepath.Clean(strings.TrimPrefix(path, "file://"))
+	candidates := []string{path}
+	if real, err := filepath.EvalSymlinks(path); err == nil && real != path {
+		candidates = append(candidates, real)
+	}
+	for _, p := range candidates {
+		for _, d := range dirs {
+			if rel, err := filepath.Rel(d, p); err == nil && rel != "." && filepath.IsLocal(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // refusedOutputs opens every local output file as files allows and returns
 // "" when all can be uploaded, else a message naming each one that cannot,
-// with the reason (a refusal is the fixed serverfs text).
-func refusedOutputs(outputs map[string]any, files *serverfs.Policy, noRoots bool) string {
+// with the reason (a refusal is the fixed serverfs text). A file below a
+// reference directory is refused for every submitter: reference data is
+// read-only input, never delivered as an output.
+func refusedOutputs(outputs map[string]any, files *serverfs.Policy, noRoots bool, referenceDirs []string) string {
 	var refused []string
 	stageFileInTree(outputs, "", func(filePath, location, _ string) bool {
+		if belowReferenceDir(filePath, referenceDirs) {
+			refused = append(refused, location+" (reference data is not an output)")
+			return true
+		}
 		f, err := files.Open(filePath)
 		if err != nil {
 			reason := serverfs.ErrNotPermitted.Error()

@@ -40,6 +40,10 @@ type stepContents struct {
 	// stripped once (shared).
 	perTask map[string]bool
 	shared  map[string]strippedValue
+	// secondary holds, by step input, the workflow-level secondaryFiles
+	// patterns the server could not apply to the workflow input it is
+	// sourced from (ResolveWorkflowSecondaryFiles): listed for the worker.
+	secondary []model.SecondaryFilesInput
 }
 
 type strippedValue struct {
@@ -49,21 +53,29 @@ type strippedValue struct {
 
 // newStepContents decides once per step dispatch which inputs may be left
 // to the worker and whether expressions need to look for marks.
-func newStepContents(step *model.Step, workflowContents map[string]bool, mergedInputs, job map[string]any) *stepContents {
+func newStepContents(step *model.Step, workflowContents map[string]bool, workflowSecondary []model.SecondaryFilesInput, mergedInputs, job map[string]any) *stepContents {
 	sc := &stepContents{eligible: make(map[string]bool)}
 	for _, in := range step.In {
-		if in.LoadContents {
-			sc.eligible[in.ID] = true
-			continue
-		}
 		sources := in.Sources
 		if len(sources) == 0 && in.Source != "" {
 			sources = strings.Split(in.Source, ",")
 		}
 		for _, src := range sources {
-			if !strings.Contains(src, "/") && workflowContents[src] {
+			if strings.Contains(src, "/") {
+				continue
+			}
+			if workflowContents[src] {
 				sc.eligible[in.ID] = true
 			}
+			for _, sf := range workflowSecondary {
+				if sf.Input == src {
+					sf.Input = in.ID
+					sc.secondary = append(sc.secondary, sf)
+				}
+			}
+		}
+		if in.LoadContents {
+			sc.eligible[in.ID] = true
 		}
 	}
 	sc.marked = loadcontents.HasUnavailable(mergedInputs) || loadcontents.HasUnavailable(job)
@@ -102,6 +114,11 @@ func (sc *stepContents) strip(k string, v any) (any, bool) {
 // and, when list is set, the inputs to which loadContents applies whose
 // value held a mark are listed in RuntimeHints.LoadContentsInputs: the
 // worker loads them after stage-in. A mark in any other input is dropped.
+//
+// When list is set, the secondaryFiles patterns the server could not apply
+// to the inputs (sc.secondary) are listed in
+// RuntimeHints.SecondaryFilesInputs: the worker resolves them after
+// stage-in. The hints are copied first (a scatter template's are shared).
 func (sc *stepContents) leaveToWorker(task *model.Task, list bool) {
 	sameMap := sameMapOf(task.Job, task.Inputs)
 	var ids []string
@@ -118,14 +135,22 @@ func (sc *stepContents) leaveToWorker(task *model.Task, list bool) {
 	} else {
 		task.Inputs = loadcontents.StripUnavailableMap(task.Inputs)
 	}
-	if !list || len(ids) == 0 {
+	if !list {
+		return
+	}
+	if len(ids) == 0 && len(sc.secondary) == 0 {
+		// Only the server's own lists reach the worker.
+		if h := task.RuntimeHints; h != nil && (h.LoadContentsInputs != nil || h.SecondaryFilesInputs != nil) {
+			task.RuntimeHints = cloneRuntimeHints(h)
+			task.RuntimeHints.LoadContentsInputs = nil
+			task.RuntimeHints.SecondaryFilesInputs = nil
+		}
 		return
 	}
 	sort.Strings(ids)
-	if task.RuntimeHints == nil {
-		task.RuntimeHints = &model.RuntimeHints{}
-	}
+	task.RuntimeHints = cloneRuntimeHints(task.RuntimeHints)
 	task.RuntimeHints.LoadContentsInputs = ids
+	task.RuntimeHints.SecondaryFilesInputs = sc.secondary
 }
 
 // stripJob returns job without marks and the keys whose value held one
@@ -177,4 +202,18 @@ func (l *Loop) inheritedContentsInputs(ctx context.Context, sub *model.Submissio
 		return nil
 	}
 	return t.RuntimeHints.LoadContentsInputs
+}
+
+// inheritedSecondaryFiles returns, for a child submission, the
+// secondaryFiles patterns its parent step listed (the server could not
+// apply them in the parent), by the child's input names.
+func (l *Loop) inheritedSecondaryFiles(ctx context.Context, sub *model.Submission) []model.SecondaryFilesInput {
+	if sub.ParentTaskID == "" {
+		return nil
+	}
+	t, err := l.store.GetTask(ctx, sub.ParentTaskID)
+	if err != nil || t == nil || t.RuntimeHints == nil {
+		return nil
+	}
+	return t.RuntimeHints.SecondaryFilesInputs
 }

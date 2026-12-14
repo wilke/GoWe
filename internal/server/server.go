@@ -70,6 +70,9 @@ type Server struct {
 	// re-delivery endpoint may read originals from; empty refuses file://
 	// recovery entirely.
 	redeliverSourceDirs []string
+	// referenceDirs are the read-only reference directories
+	// (--reference-dirs, WithReferenceDirs), handed to the scheduler.
+	referenceDirs []string
 	// redeliverLocks holds one entry per submission with a re-delivery in
 	// flight (in-memory: a crash never leaves a stuck marker behind).
 	redeliverLocks sync.Map
@@ -302,6 +305,11 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 	// call it applies it to none of them.
 	if ls, ok := sched.(serverFileRootsSetter); ok {
 		ls.SetServerFileRoots(s.serverFileRoots())
+	}
+	// Reference directories are further read-only roots for every
+	// submitter (not download directories).
+	if rs, ok := sched.(referenceDirsSetter); ok {
+		rs.SetReferenceDirs(s.referenceDirs)
 	}
 
 	// UI resume/recompute re-queue a FAILED task through the scheduler's

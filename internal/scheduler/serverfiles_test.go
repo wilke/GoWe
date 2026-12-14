@@ -652,13 +652,23 @@ $graph:
     steps: {}
 `}
 	files := serverfs.Confined(root)
-	got := ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(outside)}, "", files)
+	got, refused := ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(outside)}, "", files, nil)
 	if sf := got["f"].(map[string]any)["secondaryFiles"]; sf != nil {
 		t.Errorf("outside: secondaryFiles = %v, want none", sf)
 	}
-	got = ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(inside)}, "", files)
+	if len(refused) != 1 || refused[0].Input != "f" || len(refused[0].Patterns) != 1 || refused[0].Patterns[0].Pattern != ".idx" {
+		t.Errorf("outside: refused = %+v, want f with .idx (left to the worker)", refused)
+	}
+	got, refused = ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(inside)}, "", files, nil)
 	if sf, _ := got["f"].(map[string]any)["secondaryFiles"].([]any); len(sf) != 1 {
 		t.Errorf("below a root: secondaryFiles = %v, want the .idx file", sf)
+	}
+	if len(refused) != 0 {
+		t.Errorf("below a root: refused = %+v, want none", refused)
+	}
+	// Absent below a root is not a refusal: nothing for the worker.
+	if _, refused = ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(filepath.Join(root, "absent.txt"))}, "", files, nil); len(refused) != 0 {
+		t.Errorf("absent below a root: refused = %+v, want none", refused)
 	}
 }
 

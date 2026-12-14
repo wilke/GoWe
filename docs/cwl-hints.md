@@ -353,6 +353,10 @@ Workers declare available datasets via:
 
 The scheduler matches `gowe:ResourceData` dataset IDs against worker-reported datasets.
 
+### Passing Reference Data to a Tool
+
+Pass reference data either as a `string` path or as a `File`/`Directory` whose path lies below the dataset path (e.g. `{"class": "File", "path": "/local_databases/genomes/ref.fa"}`). The worker uses it in place: it is never copied, and the server neither reads it nor copies it. A `secondaryFiles` pattern (e.g. `.fai`) or a `loadListing` on such an input is resolved on the worker, from its own file system, when the step runs there; a missing required companion fails the task. The hint's `path` only describes the dataset: it grants the server no access. Steps the server evaluates itself (an `ExpressionTool`, `when`, `valueFrom`) see reference data only below the server's `--reference-dirs` (see [server](tools/server.md)); without it they do not see the companions, contents or listings of such files, and an expression that needs them fails the step. Servers and workers should be upgraded together: an older worker does not resolve the companions the server left to it.
+
 ### Full Example
 
 ```yaml
