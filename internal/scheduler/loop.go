@@ -913,8 +913,8 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 
 	// Merge workflow input defaults.
 	mergedInputs := MergeWorkflowInputDefaults(wf, sub.Inputs)
-	mergedInputs = ResolveWorkflowSecondaryFiles(wf, mergedInputs, "")
 	files := l.serverFilePolicy(ctx, sub)
+	mergedInputs = ResolveWorkflowSecondaryFiles(wf, mergedInputs, "", files)
 	mergedInputs = ResolveWorkflowLoadContents(wf, mergedInputs, "", files)
 
 	// Evaluate 'when' condition for non-scatter steps.
@@ -4308,7 +4308,11 @@ func (l *Loop) executeExpressionTool(task *model.Task, files *serverfs.Policy) (
 
 	// Populate directory listings for inputs with loadListing before evaluation.
 	// ExpressionTools need listings populated just like CommandLineTools.
-	cwltool.PopulateDirectoryListingsFromDefs(tool.Inputs, tool.Requirements, task.Job, false)
+	// Listings read only directories files allows, within serverListing's
+	// limits; anything else fails the step.
+	if err := cwltool.PopulateDirectoryListingsWith(tool.Inputs, tool.Requirements, task.Job, serverListing(files)); err != nil {
+		return nil, fmt.Errorf("load listing: %w", err)
+	}
 
 	// Validate inputs AFTER defaults are merged (#273): a null/missing value
 	// backed by a declared default must not be flagged. exprtool.Execute

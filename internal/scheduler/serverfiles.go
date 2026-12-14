@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 )
@@ -134,4 +135,16 @@ func checkPrivateDir(path string) error {
 		}
 	}
 	return nil
+}
+
+// Limits of a directory listing the server builds for an ExpressionTool
+// (loadListing): nesting levels and entries in all.
+const (
+	serverListingMaxDepth   = 16
+	serverListingMaxEntries = 10000
+)
+
+// serverListing lists directories as files allows, within the limits above.
+func serverListing(files *serverfs.Policy) *cwltool.Lister {
+	return &cwltool.Lister{ReadDir: files.ReadDir, MaxDepth: serverListingMaxDepth, MaxEntries: serverListingMaxEntries}
 }

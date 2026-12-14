@@ -548,3 +548,103 @@ func TestExpressionToolOutput_FileMetadata(t *testing.T) {
 		})
 	}
 }
+
+const lcListingCWL = `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    requirements:
+      - class: InlineJavascriptRequirement
+    inputs:
+      d: Directory
+    outputs:
+      out:
+        type: string
+        outputSource: s/out
+    steps:
+      s:
+        run: "#expr"
+        in:
+          d: d
+        out: [out]
+  - id: expr
+    class: ExpressionTool
+    requirements:
+      - class: InlineJavascriptRequirement
+      - class: LoadListingRequirement
+        loadListing: deep_listing
+    inputs:
+      d: Directory
+    outputs:
+      out: string
+    expression: "${return {'out': inputs.d.listing.map(function(e){return e.basename;}).join(',')};}"
+`
+
+// An ExpressionTool's listing of a directory outside the roots is not built:
+// the step fails and no name from it is recorded. Below a root it is.
+func TestExpressionToolListing_Confined(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, lcSecret), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := func(p string) map[string]any {
+		return map[string]any{"class": "Directory", "location": "file://" + p, "path": p}
+	}
+
+	sched := lcSched(t, root)
+	subID := registerGraphWorkflowInputsAs(t, sched.store, lcListingCWL, map[string]any{"d": dir(outside)}, nil, "mallory")
+	runToTerminal(t, sched, sched.store, subID, 5)
+	si := getStepInstancesByStep(t, sched.store, subID)["s"]
+	if si.State != model.StepStateFailed || !strings.Contains(si.Error, serverfs.ErrNotPermitted.Error()) {
+		t.Errorf("outside: step = %s %q, want FAILED with the refusal", si.State, si.Error)
+	}
+	assertNoSecret(t, sched, subID)
+
+	sched = lcSched(t, root)
+	subID = registerGraphWorkflowInputsAs(t, sched.store, lcListingCWL, map[string]any{"d": dir(sub)}, nil, "mallory")
+	runToTerminal(t, sched, sched.store, subID, 5)
+	if si := getStepInstancesByStep(t, sched.store, subID)["s"]; si.State != model.StepStateCompleted || si.Outputs["out"] != "a.txt" {
+		t.Errorf("below a root: step = %s %q outputs %v, want a.txt", si.State, si.Error, si.Outputs)
+	}
+}
+
+// Workflow-level secondaryFiles are looked up only below the roots: a
+// secondary file next to an input outside them is not added.
+func TestWorkflowSecondaryFiles_Confined(t *testing.T) {
+	root, inside, outside := lcFiles(t)
+	for _, p := range []string{inside, outside} {
+		if err := os.WriteFile(p+".idx", []byte(lcSecret), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wf := &model.Workflow{RawCWL: `
+cwlVersion: v1.2
+$graph:
+  - id: main
+    class: Workflow
+    inputs:
+      f:
+        type: File
+        secondaryFiles: [.idx]
+    outputs: {}
+    steps: {}
+`}
+	files := serverfs.Confined(root)
+	got := ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(outside)}, "", files)
+	if sf := got["f"].(map[string]any)["secondaryFiles"]; sf != nil {
+		t.Errorf("outside: secondaryFiles = %v, want none", sf)
+	}
+	got = ResolveWorkflowSecondaryFiles(wf, map[string]any{"f": lcFile(inside)}, "", files)
+	if sf, _ := got["f"].(map[string]any)["secondaryFiles"].([]any); len(sf) != 1 {
+		t.Errorf("below a root: secondaryFiles = %v, want the .idx file", sf)
+	}
+}

@@ -1,7 +1,9 @@
 package cwltool
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -283,6 +285,32 @@ func PopulateDirectoryListings(tool *cwl.CommandLineTool, inputs map[string]any,
 // PopulateDirectoryListingsFromDefs is the shared implementation for populating directory
 // listings. It works with both CommandLineTool and ExpressionTool input definitions.
 func PopulateDirectoryListingsFromDefs(inputDefs map[string]cwl.ToolInputParam, requirements map[string]any, inputs map[string]any, removeDefault bool) {
+	_ = populateListings(inputDefs, requirements, inputs, removeDefault, nil)
+}
+
+// Lister builds directory listings through ReadDir, within limits: at most
+// MaxDepth levels and MaxEntries entries in all. The server uses one with
+// its file policy, so that a listing reads only directories it may read
+// and cannot grow without bound.
+type Lister struct {
+	ReadDir    func(path string) ([]fs.DirEntry, error)
+	MaxDepth   int
+	MaxEntries int
+
+	entries int
+}
+
+// ErrListingTooLarge is returned when a listing exceeds a Lister's limits.
+var ErrListingTooLarge = errors.New("directory listing exceeds the server's limits")
+
+// PopulateDirectoryListingsWith is PopulateDirectoryListingsFromDefs
+// through l. A directory l cannot read for another reason than not
+// existing, or a listing beyond its limits, is an error.
+func PopulateDirectoryListingsWith(inputDefs map[string]cwl.ToolInputParam, requirements map[string]any, inputs map[string]any, l *Lister) error {
+	return populateListings(inputDefs, requirements, inputs, false, l)
+}
+
+func populateListings(inputDefs map[string]cwl.ToolInputParam, requirements map[string]any, inputs map[string]any, removeDefault bool, l *Lister) error {
 	defaultLoadListing := ""
 	if requirements != nil {
 		if llr, ok := requirements["LoadListingRequirement"].(map[string]any); ok {
@@ -323,19 +351,24 @@ func PopulateDirectoryListingsFromDefs(inputDefs map[string]cwl.ToolInputParam, 
 
 		if dirObj, ok := inputVal.(map[string]any); ok {
 			if class, _ := dirObj["class"].(string); class == "Directory" {
-				PopulateDirListing(dirObj, loadListing)
+				if err := populateDirListing(dirObj, loadListing, l, 1); err != nil {
+					return fmt.Errorf("input %s: %w", inputID, err)
+				}
 			}
 		}
 		if arr, ok := inputVal.([]any); ok {
 			for _, item := range arr {
 				if dirObj, ok := item.(map[string]any); ok {
 					if class, _ := dirObj["class"].(string); class == "Directory" {
-						PopulateDirListing(dirObj, loadListing)
+						if err := populateDirListing(dirObj, loadListing, l, 1); err != nil {
+							return fmt.Errorf("input %s: %w", inputID, err)
+						}
 					}
 				}
 			}
 		}
 	}
+	return nil
 }
 
 // removeUploadListingFromInput removes the listing field from Directory inputs
@@ -392,14 +425,36 @@ func removeListingFromInput(inputs map[string]any, inputID string) {
 
 // PopulateDirListing reads the filesystem and populates a Directory object's listing.
 func PopulateDirListing(dirObj map[string]any, depth string) {
+	_ = populateDirListing(dirObj, depth, nil, 1)
+}
+
+// populateDirListing lists dirObj at nesting level (1 = the input itself);
+// with l nil through os.ReadDir, unbounded, ignoring errors.
+func populateDirListing(dirObj map[string]any, depth string, l *Lister, level int) error {
 	dirPath, _ := dirObj["path"].(string)
 	if dirPath == "" {
-		return
+		return nil
 	}
 
-	entries, err := os.ReadDir(dirPath)
+	readDir := os.ReadDir
+	if l != nil {
+		if level > l.MaxDepth {
+			return ErrListingTooLarge
+		}
+		readDir = l.ReadDir
+	}
+	entries, err := readDir(dirPath)
 	if err != nil {
-		return
+		if l == nil || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if l != nil {
+		l.entries += len(entries)
+		if l.entries > l.MaxEntries {
+			return ErrListingTooLarge
+		}
 	}
 
 	var listing []any
@@ -413,7 +468,9 @@ func PopulateDirListing(dirObj map[string]any, depth string) {
 				"basename": entry.Name(),
 			}
 			if depth == "deep_listing" {
-				PopulateDirListing(child, depth)
+				if err := populateDirListing(child, depth, l, level+1); err != nil {
+					return err
+				}
 			}
 			listing = append(listing, child)
 		} else {
@@ -433,6 +490,7 @@ func PopulateDirListing(dirObj map[string]any, depth string) {
 		}
 	}
 	dirObj["listing"] = listing
+	return nil
 }
 
 // DetectContainerRuntime probes the system for available container runtimes.

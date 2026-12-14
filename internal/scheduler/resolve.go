@@ -236,7 +236,8 @@ func MergeWorkflowInputDefaults(wf *model.Workflow, submissionInputs map[string]
 
 // ResolveWorkflowSecondaryFiles resolves secondaryFiles for workflow inputs based
 // on the workflow's input declarations. This should be called after MergeWorkflowInputDefaults.
-func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cwlDir string) map[string]any {
+// Files are looked up only as files allows: one it may not see is not added.
+func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cwlDir string, files *serverfs.Policy) map[string]any {
 	if wf == nil || wf.RawCWL == "" {
 		return inputs
 	}
@@ -269,7 +270,7 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 
 		// Handle secondaryFiles at the input level.
 		if len(inputDef.SecondaryFiles) > 0 {
-			result[inputID] = secondaryfiles.ResolveForValue(val, inputDef.SecondaryFiles, cwlDir)
+			result[inputID] = secondaryfiles.ResolveForValueStat(val, inputDef.SecondaryFiles, cwlDir, nil, files.Stat)
 			continue
 		}
 
@@ -292,7 +293,7 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 					continue
 				}
 				if fieldVal, exists := resolvedRecord[field.Name]; exists && fieldVal != nil {
-					resolvedRecord[field.Name] = secondaryfiles.ResolveForValue(fieldVal, field.SecondaryFiles, cwlDir)
+					resolvedRecord[field.Name] = secondaryfiles.ResolveForValueStat(fieldVal, field.SecondaryFiles, cwlDir, nil, files.Stat)
 				}
 			}
 			result[inputID] = resolvedRecord
