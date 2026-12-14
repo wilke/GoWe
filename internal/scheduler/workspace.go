@@ -125,6 +125,12 @@ func (l *Loop) prestageWorkspaceInputs(ctx context.Context, affected map[string]
 		var stageErr error
 		for _, loc := range wsLocations {
 			basename := filepath.Base(loc.Path)
+			if err := staging.CheckPlainFileName(basename); err != nil {
+				allOK = false
+				failedLoc = loc
+				stageErr = fmt.Errorf("stage-in name: %w", err)
+				break
+			}
 			destPath := filepath.Join(stageDir, basename)
 
 			l.logger.Info("pre-staging workspace input",

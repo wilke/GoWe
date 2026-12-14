@@ -28,6 +28,7 @@ import (
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 	"gopkg.in/yaml.v3"
 )
 
@@ -2902,6 +2903,11 @@ func stageRenamedFileOrDirectory(obj map[string]any, stageDir string) error {
 	// nothing to do.
 	if !needsRename && !secondaryStaged {
 		return nil
+	}
+	// The link is made at stageDir/basename: basename must name a file
+	// directly in stageDir.
+	if err := staging.CheckPlainFileName(basename); err != nil {
+		return fmt.Errorf("stage %s: %w", path, err)
 	}
 
 	// If secondary files were staged but this file doesn't need renaming,

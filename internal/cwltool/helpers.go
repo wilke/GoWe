@@ -689,6 +689,11 @@ func stageRenamedFileOrDirectory(obj map[string]any, stageDir string) error {
 	if !needsRename && !secondaryStaged {
 		return nil
 	}
+	// The link is made at stageDir/basename: basename must name a file
+	// directly in stageDir.
+	if err := staging.CheckPlainFileName(basename); err != nil {
+		return fmt.Errorf("stage %s: %w", path, err)
+	}
 
 	if !needsRename && secondaryStaged {
 		linkPath := filepath.Join(stageDir, basename)

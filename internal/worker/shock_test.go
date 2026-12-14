@@ -765,7 +765,7 @@ func (s *shockInStager) StageIn(_ context.Context, loc, dest string, _ staging.S
 // a fresh directory below the task's staging dir (never the tool's working
 // directory), so two inputs with the same basename never meet. An unusable
 // basename falls back to the node id. Other schemes keep the last URI
-// segment.
+// segment, in a fresh directory below the task's staging dir too.
 func TestStageRemoteInputs_ShockBasename(t *testing.T) {
 	workDir := t.TempDir()
 	locA := "shock://shock.example.org/node/" + shockInNode
@@ -798,8 +798,8 @@ func TestStageRemoteInputs_ShockBasename(t *testing.T) {
 	if p := inputs["bad"].(map[string]any)["path"].(string); !strings.HasPrefix(p, stagingPrefix) || filepath.Base(p) != "9f8e7d6c-5b4a-4321-9876-0fedcba98765" {
 		t.Errorf("unsafe basename used: %s", p)
 	}
-	if p := inputs["http"].(map[string]any)["path"].(string); p != filepath.Join(workDir, "file.bin") {
-		t.Errorf("http input staged at %s, want the last URI segment as before", p)
+	if p := inputs["http"].(map[string]any)["path"].(string); !strings.HasPrefix(p, stagingPrefix) || filepath.Base(p) != "file.bin" {
+		t.Errorf("http input staged at %s, want the last URI segment below %s", p, stagingPrefix)
 	}
 }
 
