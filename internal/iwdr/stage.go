@@ -384,7 +384,7 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
 		if err := copyFile(srcPath, destPath); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("stage %q: %w", destName, err)
 		}
 		stageIWDSecondaryFiles(fileObj, workDir, destName, writable, stagedPaths, copyForContainer, inplaceUpdate)
 		return nil, nil
@@ -514,7 +514,10 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 	// With InplaceUpdateRequirement: dirs MUST be symlinked so mutations affect the original.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
-		return nil, copyTree(srcPath, destPath, policy.trust)
+		if err := copyTree(srcPath, destPath); err != nil {
+			return nil, fmt.Errorf("stage %q: %w", destName, err)
+		}
+		return nil, nil
 	}
 
 	// Non-writable or inplaceUpdate: symlink.
@@ -590,7 +593,7 @@ func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir
 		return nil, err
 	}
 	if isDir {
-		err = copyTree(src, dest, policy.trust)
+		err = copyTree(src, dest)
 	} else {
 		err = copyFile(src, dest)
 	}

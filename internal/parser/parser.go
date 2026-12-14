@@ -64,12 +64,23 @@ func (p *Parser) ParseGraph(data []byte) (*cwl.GraphDocument, error) {
 
 // checkFiniteNumbers refuses a NaN or infinite number anywhere in a decoded
 // document (YAML .nan / .inf): JSON cannot represent one, so such a tool
-// could be registered but never dispatched.
+// could be registered but never dispatched. A mapping with a key that is not
+// a string (YAML `1: x`, decoded as map[any]any) is refused for the same
+// reason.
 func checkFiniteNumbers(v any, path string) error {
 	switch val := v.(type) {
 	case float64:
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			return fmt.Errorf("%s: number %v is not finite", path, val)
+		}
+	case map[any]any:
+		for k, nested := range val {
+			if _, ok := k.(string); !ok {
+				return fmt.Errorf("%s: mapping key %v is not a string", path, k)
+			}
+			if err := checkFiniteNumbers(nested, fmt.Sprintf("%s.%v", path, k)); err != nil {
+				return err
+			}
 		}
 	case map[string]any:
 		for k, nested := range val {

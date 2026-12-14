@@ -1,6 +1,7 @@
 package iwdr
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,15 +150,15 @@ func checkGoodCopy(t *testing.T, dst string) {
 	}
 }
 
-// checkRefused checks a confined copy's error: it names the entry, never
-// the link's target.
-func checkRefused(t *testing.T, err error, name, victim string) {
+// checkRefused checks a refused copy's error: it names the entry and holds
+// no host path (neither the link's target nor the directories copied).
+func checkRefused(t *testing.T, err error, name string) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("%s: expected an error", name)
 	}
-	if !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), filepath.Dir(victim)) {
-		t.Errorf("%s: error %q should name the entry and not its target", name, err)
+	if !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), os.TempDir()) {
+		t.Errorf("%s: error %q should name the entry and hold no host path", name, err)
 	}
 }
 
@@ -168,26 +169,29 @@ func TestCopyDirContentsConfined(t *testing.T) {
 	}
 	checkGoodCopy(t, workDir)
 
+	// A tool-written output directory: every entry leaving the tree or not
+	// a regular file / directory fails the copy-back.
 	for name, add := range badEntries {
 		t.Run(name, func(t *testing.T) {
 			_, workDir, victim := fakeTask(t)
 			src := goodTree(t)
 			add(t, filepath.Join(src, "sub", name), victim)
 			err := withTimeout(t, func() error { return CopyDirContents(src, workDir) })
-			checkRefused(t, err, name, victim)
+			checkRefused(t, err, name)
 			if _, err := os.Lstat(filepath.Join(workDir, "sub", name)); err == nil {
 				t.Errorf("%s was copied", name)
 			}
 		})
 	}
 
-	// A source root that is itself a symlink is refused.
+	// A source root that is itself a symlink is refused, without a path.
 	link := filepath.Join(t.TempDir(), "out")
 	if err := os.Symlink(filepath.Dir(victim), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := CopyDirContents(link, t.TempDir()); err == nil {
-		t.Error("expected an error for a symlinked source root")
+	err := CopyDirContents(link, t.TempDir())
+	if err == nil || strings.Contains(err.Error(), os.TempDir()) {
+		t.Errorf("symlinked source root: err = %v, want an error without a host path", err)
 	}
 }
 
@@ -195,7 +199,7 @@ func TestCopyFileSpecialNotOpened(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "x")
 	for _, src := range []string{"/dev/zero", "/dev/null"} {
 		err := withTimeout(t, func() error { return copyFile(src, dst) })
-		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") || strings.Contains(err.Error(), src) {
 			t.Errorf("copyFile(%s) = %v", src, err)
 		}
 	}
@@ -206,70 +210,60 @@ func TestCopyFileSpecialNotOpened(t *testing.T) {
 	if err := withTimeout(t, func() error { return copyFile(fifo, dst) }); err == nil {
 		t.Error("copyFile(fifo) succeeded")
 	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	if err := copyFile(missing, dst); err == nil || strings.Contains(err.Error(), missing) {
+		t.Errorf("copyFile(missing) = %v, want an error without the path", err)
+	}
 }
 
-func TestStageWritableDirectoryCopyConfined(t *testing.T) {
+// TestStageWritableDirectoryCopyInput checks writable copies of a Directory
+// input, in strict and trusted mode alike: a link to a regular file outside
+// the input is followed and the file copied; a link to a directory outside,
+// to a special file, a dangling link and a FIFO fail the copy.
+func TestStageWritableDirectoryCopyInput(t *testing.T) {
 	entries := map[string]map[string]any{
 		"absolute": {"entryname": "/mnt/d", "entry": "$(inputs.d)", "writable": true},
 		"relative": {"entryname": "d", "entry": "$(inputs.d)", "writable": true},
 	}
-	for kind, entry := range entries {
-		t.Run(kind+"/good", func(t *testing.T) {
-			_, workDir, _ := fakeTask(t)
-			inputs := map[string]any{"d": map[string]any{"class": "Directory", "path": goodTree(t)}}
-			res, err := Stage(iwdTool(true, entry), inputs, workDir, StageOptions{CopyForContainer: true})
-			if err != nil {
-				t.Fatalf("Stage: %v", err)
-			}
-			dst := filepath.Join(workDir, "d")
-			if len(res.ContainerMounts) == 1 {
-				dst = res.ContainerMounts[0].HostPath
-			}
-			checkGoodCopy(t, dst)
-		})
-		for name, add := range badEntries {
-			t.Run(kind+"/"+name, func(t *testing.T) {
+	for _, trust := range []bool{false, true} {
+		opts := StageOptions{CopyForContainer: true, TrustSources: trust}
+		for kind, entry := range entries {
+			prefix := fmt.Sprintf("trust=%v/%s/", trust, kind)
+			t.Run(prefix+"good", func(t *testing.T) {
 				_, workDir, victim := fakeTask(t)
 				src := goodTree(t)
-				add(t, filepath.Join(src, name), victim)
+				badEntries["leak"](t, filepath.Join(src, "leak"), victim)
 				inputs := map[string]any{"d": map[string]any{"class": "Directory", "path": src}}
-				err := withTimeout(t, func() error {
-					_, err := Stage(iwdTool(true, entry), inputs, workDir, StageOptions{CopyForContainer: true})
-					return err
-				})
-				checkRefused(t, err, name, victim)
+				res, err := Stage(iwdTool(true, entry), inputs, workDir, opts)
+				if err != nil {
+					t.Fatalf("Stage: %v", err)
+				}
+				dst := filepath.Join(workDir, "d")
+				if len(res.ContainerMounts) == 1 {
+					dst = res.ContainerMounts[0].HostPath
+				}
+				checkGoodCopy(t, dst)
+				if data, err := os.ReadFile(filepath.Join(dst, "leak")); err != nil || string(data) != "original" {
+					t.Errorf("out-of-tree file link: %q, %v", data, err)
+				}
+				if fi, err := os.Lstat(filepath.Join(dst, "leak")); err != nil || !fi.Mode().IsRegular() {
+					t.Errorf("out-of-tree file link not copied as a regular file: %v", err)
+				}
 			})
+			for _, name := range []string{"leakdir", "zero", "dangling", "fifo"} {
+				t.Run(prefix+name, func(t *testing.T) {
+					_, workDir, victim := fakeTask(t)
+					src := goodTree(t)
+					badEntries[name](t, filepath.Join(src, name), victim)
+					inputs := map[string]any{"d": map[string]any{"class": "Directory", "path": src}}
+					err := withTimeout(t, func() error {
+						_, err := Stage(iwdTool(true, entry), inputs, workDir, opts)
+						return err
+					})
+					checkRefused(t, err, name)
+				})
+			}
 		}
-	}
-}
-
-func TestStageWritableDirectoryCopyTrusted(t *testing.T) {
-	// The standalone runner's own files: a link to a file outside the
-	// input directory is followed, as before.
-	_, workDir, victim := fakeTask(t)
-	src := goodTree(t)
-	badEntries["leak"](t, filepath.Join(src, "leak"), victim)
-	inputs := map[string]any{"d": map[string]any{"class": "Directory", "path": src}}
-	tool := iwdTool(true, map[string]any{"entryname": "d", "entry": "$(inputs.d)", "writable": true})
-	opts := StageOptions{CopyForContainer: true, TrustSources: true}
-	if _, err := Stage(tool, inputs, workDir, opts); err != nil {
-		t.Fatalf("Stage: %v", err)
-	}
-	dst := filepath.Join(workDir, "d")
-	checkGoodCopy(t, dst)
-	if data, err := os.ReadFile(filepath.Join(dst, "leak")); err != nil || string(data) != "original" {
-		t.Errorf("trusted out-of-tree file link: %q, %v", data, err)
-	}
-
-	// A link to a directory outside, a dangling link and a FIFO still fail
-	// (a directory link failed before too).
-	for _, name := range []string{"leakdir", "dangling", "fifo"} {
-		_, workDir, victim := fakeTask(t)
-		src := goodTree(t)
-		badEntries[name](t, filepath.Join(src, name), victim)
-		inputs := map[string]any{"d": map[string]any{"class": "Directory", "path": src}}
-		err := withTimeout(t, func() error { _, err := Stage(tool, inputs, workDir, opts); return err })
-		checkRefused(t, err, name, victim)
 	}
 }
 
