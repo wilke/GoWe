@@ -5,10 +5,13 @@ package fileliteral
 
 import (
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/me/gowe/pkg/staging"
 )
@@ -262,7 +265,11 @@ func MaterializeRecursive(value any) (any, error) {
 
 // MaterializeOutputs processes ExpressionTool outputs to materialize file/directory
 // literals and add required metadata (checksum, size, location).
-// outDir is where materialized files should be written.
+// outDir is where materialized files should be written: every File or
+// Directory written at the top level of an output gets its own fresh
+// subdirectory of outDir, so outputs with the same basename never meet.
+// Nothing is written outside outDir: names must be plain file names and no
+// entry is written over or through an existing one.
 func MaterializeOutputs(outputs map[string]any, outDir string) (map[string]any, error) {
 	result := make(map[string]any)
 	for k, v := range outputs {
@@ -281,11 +288,22 @@ func materializeOutputValue(value any, outDir string) (any, error) {
 	case map[string]any:
 		class, _ := v["class"].(string)
 
-		if class == "File" {
-			return materializeFileOutput(v, outDir)
-		}
-		if class == "Directory" {
-			return materializeDirOutput(v, outDir)
+		if class == "File" || class == "Directory" {
+			if err := checkOutputName(v); err != nil {
+				return nil, err
+			}
+			dir := outDir
+			if writesEntry(v) {
+				fresh, err := os.MkdirTemp(outDir, "out-")
+				if err != nil {
+					return nil, entryError(class, "create output directory", err)
+				}
+				dir = fresh
+			}
+			if class == "File" {
+				return materializeFileOutput(v, dir)
+			}
+			return materializeDirOutput(v, dir)
 		}
 
 		// Recursively process other map values.
@@ -315,8 +333,66 @@ func materializeOutputValue(value any, outDir string) (any, error) {
 	}
 }
 
+// writesEntry reports whether materializing the File or Directory object
+// creates an entry on disk (a file literal, or a Directory with a listing).
+func writesEntry(obj map[string]any) bool {
+	_, hasPath := obj["path"].(string)
+	_, hasLocation := obj["location"].(string)
+	if hasPath || hasLocation {
+		return false
+	}
+	if obj["class"] == "File" {
+		_, hasContents := obj["contents"].(string)
+		return hasContents
+	}
+	_, hasListing := obj["listing"].([]any)
+	return hasListing
+}
+
+// checkOutputName refuses a basename that is not a plain file name.
+func checkOutputName(obj map[string]any) error {
+	b, ok := obj["basename"].(string)
+	if !ok {
+		return nil
+	}
+	return staging.CheckPlainFileName(b)
+}
+
+// entryError reports a failure by the entry's name, without the host path
+// the os error carries.
+func entryError(name, what string, err error) error {
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("entry %q: already exists", name)
+	}
+	var pe *fs.PathError
+	var le *os.LinkError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	} else if errors.As(err, &le) {
+		err = le.Err
+	}
+	return fmt.Errorf("entry %q: %s: %v", name, what, err)
+}
+
+// createNewFile writes data to a new file at path; an existing entry (file,
+// directory or link) is never written over or through.
+func createNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // materializeFileOutput materializes a File output.
 func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, error) {
+	if err := checkOutputName(obj); err != nil {
+		return nil, err
+	}
 	result := make(map[string]any)
 	for k, v := range obj {
 		result[k] = v
@@ -330,13 +406,13 @@ func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, e
 
 	if hasContents && !hasPath && !hasLocation {
 		basename := "cwl_file"
-		if b, ok := result["basename"].(string); ok && b != "" {
+		if b, ok := result["basename"].(string); ok {
 			basename = b
 		}
 
 		filePath := filepath.Join(outDir, basename)
-		if err := os.WriteFile(filePath, []byte(contents), 0644); err != nil {
-			return nil, fmt.Errorf("write file literal: %w", err)
+		if err := createNewFile(filePath, []byte(contents)); err != nil {
+			return nil, entryError(basename, "write file literal", err)
 		}
 
 		result["path"] = filePath
@@ -359,6 +435,9 @@ func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, e
 
 // materializeDirOutput materializes a Directory output.
 func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, error) {
+	if err := checkOutputName(obj); err != nil {
+		return nil, err
+	}
 	result := make(map[string]any)
 	for k, v := range obj {
 		result[k] = v
@@ -367,7 +446,7 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 
 	// Get directory name.
 	basename := "cwl_dir"
-	if b, ok := result["basename"].(string); ok && b != "" {
+	if b, ok := result["basename"].(string); ok {
 		basename = b
 	}
 
@@ -378,20 +457,41 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 	listing, hasListing := result["listing"].([]any)
 	if !hasPath && !hasLocation && hasListing {
 		dirPath := filepath.Join(outDir, basename)
-		if err := os.MkdirAll(dirPath, 0755); err != nil {
-			return nil, fmt.Errorf("create directory: %w", err)
+		if err := os.Mkdir(dirPath, 0755); err != nil {
+			return nil, entryError(basename, "create directory", err)
 		}
 
-		// Process listing items and symlink them into the directory.
+		// Process listing items and symlink them into the directory. A name
+		// is used once per listing, so no item reaches an entry (or link)
+		// an earlier one created.
+		seen := make(map[string]bool)
 		newListing := make([]any, 0, len(listing))
 		for _, item := range listing {
 			fileObj, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
+			if name, ok := fileObj["basename"].(string); ok {
+				if err := staging.CheckPlainFileName(name); err != nil {
+					return nil, err
+				}
+				if seen[name] {
+					return nil, fmt.Errorf("entry %q: duplicate name in listing", name)
+				}
+				seen[name] = true
+			}
 
-			// Materialize each item.
-			processed, err := materializeOutputValue(item, dirPath)
+			// Materialize each item directly inside dirPath.
+			var processed any
+			var err error
+			switch fileObj["class"] {
+			case "File":
+				processed, err = materializeFileOutput(fileObj, dirPath)
+			case "Directory":
+				processed, err = materializeDirOutput(fileObj, dirPath)
+			default:
+				processed, err = materializeOutputValue(item, dirPath)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -414,17 +514,22 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 				}
 
 				if srcPath != "" {
-					// Create symlink.
+					// Create symlink; the name must not exist yet.
 					linkPath := filepath.Join(dirPath, itemBasename)
-					_ = os.Remove(linkPath)
+					if _, err := os.Lstat(linkPath); err == nil {
+						return nil, fmt.Errorf("entry %q: already exists", itemBasename)
+					}
 					if err := os.Symlink(srcPath, linkPath); err != nil {
+						if errors.Is(err, fs.ErrExist) {
+							return nil, entryError(itemBasename, "link", err)
+						}
 						// Fallback to copy.
 						data, err := os.ReadFile(srcPath)
 						if err != nil {
-							return nil, fmt.Errorf("read source file: %w", err)
+							return nil, entryError(itemBasename, "read source file", err)
 						}
-						if err := os.WriteFile(linkPath, data, 0644); err != nil {
-							return nil, fmt.Errorf("copy file: %w", err)
+						if err := createNewFile(linkPath, data); err != nil {
+							return nil, entryError(itemBasename, "copy file", err)
 						}
 					}
 
