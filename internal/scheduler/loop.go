@@ -1077,6 +1077,10 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// ExpressionTool dispatch.
 	if isExpressionTool(tmpTask.Tool) {
 		outputs, err := l.executeExpressionTool(tmpTask)
+		if err == nil {
+			// Materialize file/directory literals in expression tool outputs.
+			outputs, err = materializeExpressionOutputs(outputs, "exprtool-"+si.ID+"-")
+		}
 		now := time.Now().UTC()
 		if err != nil {
 			si.State = model.StepStateFailed
@@ -1084,15 +1088,6 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 			si.CompletedAt = &now
 			l.logger.Error("expression tool failed", "si_id", si.ID, "error", err)
 		} else {
-			// Materialize file/directory literals in expression tool outputs.
-			tmpDir, mkErr := os.MkdirTemp("", "exprtool-"+si.ID+"-")
-			if mkErr == nil {
-				if materialized, matErr := fileliteral.MaterializeOutputs(outputs, tmpDir); matErr == nil {
-					outputs = materialized
-				} else {
-					l.logger.Warn("failed to materialize expression tool outputs", "si_id", si.ID, "error", matErr)
-				}
-			}
 			si.State = model.StepStateCompleted
 			si.Outputs = outputs
 			si.CompletedAt = &now
@@ -1500,18 +1495,16 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 			iterTask := *tmpTask
 			iterTask.Job = combo
 			outputs, err := l.executeExpressionTool(&iterTask)
+			if err == nil {
+				// Materialize file/directory literals in scatter iteration outputs.
+				outputs, err = materializeExpressionOutputs(outputs, fmt.Sprintf("exprtool-%s-%d-", si.ID, i))
+			}
 			if err != nil {
 				now := time.Now().UTC()
 				si.State = model.StepStateFailed
 				si.Error = fmt.Sprintf("scatter iteration %d expression tool: %v", i, err)
 				si.CompletedAt = &now
 				return l.updateStepInstance(ctx, si)
-			}
-			// Materialize file/directory literals in scatter iteration outputs.
-			if tmpDir, mkErr := os.MkdirTemp("", fmt.Sprintf("exprtool-%s-%d-", si.ID, i)); mkErr == nil {
-				if materialized, matErr := fileliteral.MaterializeOutputs(outputs, tmpDir); matErr == nil {
-					outputs = materialized
-				}
 			}
 			results = append(results, outputs)
 		}
@@ -4261,6 +4254,23 @@ func isExpressionTool(tool map[string]any) bool {
 
 // executeExpressionTool executes an ExpressionTool directly in the scheduler.
 // ExpressionTools evaluate JavaScript expressions and don't need external execution.
+// materializeExpressionOutputs writes the file/directory literals of an
+// ExpressionTool's outputs into a fresh temporary directory (named by
+// pattern, one per call). A failure fails the step; what was written is
+// removed.
+func materializeExpressionOutputs(outputs map[string]any, pattern string) (map[string]any, error) {
+	tmpDir, err := os.MkdirTemp("", pattern)
+	if err != nil {
+		return nil, errors.New("materialize outputs: cannot create output directory")
+	}
+	materialized, err := fileliteral.MaterializeOutputs(outputs, tmpDir)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("materialize outputs: %w", err)
+	}
+	return materialized, nil
+}
+
 func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
 	// Convert task.Tool map back to cwl.ExpressionTool.
 	data, err := json.Marshal(task.Tool)
