@@ -289,6 +289,13 @@ func lookupWorkspaceListing(result map[string][]bvbrc.WorkspaceObject, dir strin
 // The destination path is determined from opts.Metadata["destination"] + filename.
 // Returns the ws:// URI of the uploaded object.
 func (s *WorkspaceStager) StageOut(ctx context.Context, srcPath string, taskID string, opts StageOptions) (string, error) {
+	return s.StageOutFrom(ctx, func() (*os.File, error) { return os.Open(srcPath) }, filepath.Base(srcPath), taskID, opts)
+}
+
+// StageOutFrom is StageOut for a source the caller opens: open is called
+// once per upload attempt, and the object is named filename. The server
+// uses it to upload only files its policy lets it open.
+func (s *WorkspaceStager) StageOutFrom(ctx context.Context, open func() (*os.File, error), filename string, taskID string, opts StageOptions) (string, error) {
 	token := s.resolveToken(opts)
 	if token == "" {
 		return "", fmt.Errorf("workspace stager: no authentication token available")
@@ -315,7 +322,6 @@ func (s *WorkspaceStager) StageOut(ctx context.Context, srcPath string, taskID s
 		return "", fmt.Errorf("workspace stager: ensure dir: %w", err)
 	}
 
-	filename := filepath.Base(srcPath)
 	destPath := strings.TrimRight(destDir, "/") + "/" + filename
 
 	// Upload with retries. Each attempt re-opens the source and streams it:
@@ -331,7 +337,7 @@ func (s *WorkspaceStager) StageOut(ctx context.Context, srcPath string, taskID s
 			}
 		}
 
-		err := s.uploadFile(ctx, destPath, srcPath, token)
+		err := s.uploadFile(ctx, destPath, filename, open, token)
 		if err == nil {
 			return "ws://" + destPath, nil
 		}
@@ -472,8 +478,8 @@ func (s *WorkspaceStager) newClient(token string) *bvbrc.Client {
 // JSON string field — that field runs the content through encoding/json, which
 // replaces every byte that is not valid UTF-8 with U+FFFD and silently corrupts
 // every binary output. See issue #172 and bvbrc.Client.WorkspaceUploadReader.
-func (s *WorkspaceStager) uploadFile(ctx context.Context, wsPath, srcPath, token string) error {
-	f, err := os.Open(srcPath)
+func (s *WorkspaceStager) uploadFile(ctx context.Context, wsPath, filename string, open func() (*os.File, error), token string) error {
+	f, err := open()
 	if err != nil {
 		return fmt.Errorf("open source: %w", err)
 	}
@@ -484,7 +490,7 @@ func (s *WorkspaceStager) uploadFile(ctx context.Context, wsPath, srcPath, token
 		return fmt.Errorf("stat source: %w", err)
 	}
 
-	obj, err := s.newClient(token).WorkspaceUploadReader(ctx, wsPath, filepath.Base(srcPath), f, st.Size(), bvbrc.WorkspaceTypeUnspecified)
+	obj, err := s.newClient(token).WorkspaceUploadReader(ctx, wsPath, filename, f, st.Size(), bvbrc.WorkspaceTypeUnspecified)
 	if err != nil {
 		return fmt.Errorf("upload to %s: %w", wsPath, err)
 	}

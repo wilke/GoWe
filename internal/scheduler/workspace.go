@@ -2,12 +2,14 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
 )
@@ -289,6 +291,18 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 		stager := l.wsStager.WithToken(sub.UserToken)
 		baseDest := parseWSPath(sub.OutputDestination)
 
+		// The server uploads only local files the submission's policy lets
+		// it open (serverFilePolicy). Every output is checked before the
+		// first upload: with one refused, nothing is uploaded and the output
+		// state names each refused file.
+		files := l.serverFilePolicy(ctx, sub)
+		if reason := refusedOutputs(sub.Outputs, files); reason != "" {
+			l.logger.Warn("post-stage refused", "submission_id", sub.ID, "reason", reason)
+			l.failOutputStaging(ctx, sub, reason)
+			affected[sub.ID] = true
+			continue
+		}
+
 		allOK := true
 		stageFileInTree(sub.Outputs, "", func(filePath, location, subPath string) bool {
 			dest := baseDest
@@ -306,7 +320,8 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 				Metadata: map[string]string{"destination": dest},
 			}
 
-			wsURI, err := stager.StageOut(ctx, filePath, sub.ID, opts)
+			open := func() (*os.File, error) { return files.Open(filePath) }
+			wsURI, err := stager.StageOutFrom(ctx, open, filepath.Base(filePath), sub.ID, opts)
 			if err != nil {
 				l.logger.Error("post-stage workspace output failed",
 					"submission_id", sub.ID,
@@ -348,6 +363,30 @@ func (l *Loop) poststageWorkspaceOutputs(ctx context.Context, affected map[strin
 	}
 
 	return nil
+}
+
+// refusedOutputs opens every local output file as files allows and returns
+// "" when all can be uploaded, else a message naming each one that cannot,
+// with the reason (a refusal is the fixed serverfs text).
+func refusedOutputs(outputs map[string]any, files *serverfs.Policy) string {
+	var refused []string
+	stageFileInTree(outputs, "", func(filePath, location, _ string) bool {
+		f, err := files.Open(filePath)
+		if err != nil {
+			reason := serverfs.ErrNotPermitted.Error()
+			if !errors.Is(err, serverfs.ErrNotPermitted) {
+				reason = "cannot be read"
+			}
+			refused = append(refused, location+" ("+reason+")")
+			return true
+		}
+		f.Close()
+		return true
+	})
+	if len(refused) == 0 {
+		return ""
+	}
+	return "workspace output upload refused, nothing uploaded: " + strings.Join(refused, ", ")
 }
 
 // failPrestage FAILs sub after prestageFailThreshold consecutive tick-level
