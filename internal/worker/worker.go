@@ -1168,6 +1168,15 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
+	// A task without a tool (legacy _base_command) runs only in its plain
+	// shape: the server sends one only for a workflow without a CWL
+	// document.
+	if !task.HasTool() {
+		if err := legacyTaskRefusal(task); err != nil {
+			w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+			return w.reportFailure(runCtx, task, err)
+		}
+	}
 
 	// GPU access for this task: the worker's static config, or devices of its
 	// own (possibly after a wait), or none.
@@ -1214,8 +1223,51 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		return w.executeWithCWLTool(runCtx, task, taskDir, gpu, releaseGPU)
 	}
 
-	// Legacy path: use _base_command from task.Inputs.
+	// Legacy path: use _base_command from task.Inputs (legacyTaskRefusal
+	// checked its shape before anything ran).
 	return w.executeLegacy(runCtx, task, taskDir, gpu, releaseGPU)
+}
+
+// legacyTaskRefusal returns why a task without a tool is not run, or nil:
+// a File or Directory anywhere in its inputs (the legacy path neither stages
+// nor confines them), or an output glob that is not a local path.
+func legacyTaskRefusal(task *model.Task) error {
+	for k, v := range task.Inputs {
+		if isReservedKey(k) {
+			continue
+		}
+		if hasFileOrDirectory(v) {
+			return fmt.Errorf("task without a tool: input %q holds a File or Directory, which only a task with a tool may use", k)
+		}
+	}
+	for id, pattern := range extractOutputGlobs(task.Inputs) {
+		if !filepath.IsLocal(pattern) {
+			return fmt.Errorf("task without a tool: output %q glob must stay inside the task directory", id)
+		}
+	}
+	return nil
+}
+
+// hasFileOrDirectory reports whether v holds a CWL File or Directory object.
+func hasFileOrDirectory(v any) bool {
+	switch val := v.(type) {
+	case map[string]any:
+		if class, _ := val["class"].(string); class == "File" || class == "Directory" {
+			return true
+		}
+		for _, nested := range val {
+			if hasFileOrDirectory(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if hasFileOrDirectory(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // gpuAcquireWait bounds how long a task waits for its GPU devices to be

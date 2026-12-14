@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+
+	"github.com/me/gowe/internal/runtimearg"
 )
 
 // Apptainer executes commands inside Apptainer (Singularity) containers.
@@ -53,7 +55,11 @@ func (r *Apptainer) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 
 	// Environment variables.
 	for k, v := range spec.Env {
-		args = append(args, "--env", k+"="+v)
+		kv, err := runtimearg.ApptainerEnv(k + "=" + v)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("apptainer runtime: %w", err)
+		}
+		args = append(args, "--env", kv)
 	}
 
 	// Bind mounts. /tmp gets a per-task directory: under --containall it
@@ -62,8 +68,14 @@ func (r *Apptainer) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return RunResult{}, fmt.Errorf("apptainer runtime: create tmp dir: %w", err)
 	}
+	if err := checkBindPaths(spec.WorkDir, tmpDir); err != nil {
+		return RunResult{}, fmt.Errorf("apptainer runtime: %w", err)
+	}
 	args = append(args, "--bind", spec.WorkDir+":/work", "--bind", tmpDir+":/tmp", "--pwd", "/work")
 	for hostPath, containerPath := range spec.Volumes {
+		if err := checkBindPaths(hostPath, containerPath); err != nil {
+			return RunResult{}, fmt.Errorf("apptainer runtime: %w", err)
+		}
 		args = append(args, "--bind", hostPath+":"+containerPath)
 	}
 

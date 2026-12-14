@@ -948,6 +948,18 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 
 	var populateErr error
 	if err := l.populateToolAndJob(tmpTask, step, wf, mergedInputs, tasksByStep); err != nil {
+		// A workflow with a CWL document always runs through the parsed
+		// tool: a step whose tool cannot be resolved fails. Only a workflow
+		// without one (built in-process, never registered through the API)
+		// falls back to the legacy _base_command task.
+		if wf.RawCWL != "" {
+			now := time.Now().UTC()
+			si.State = model.StepStateFailed
+			si.Error = fmt.Sprintf("resolve tool: %v", err)
+			si.CompletedAt = &now
+			l.logger.Error("failed to resolve tool for step", "si_id", si.ID, "error", err)
+			return l.updateStepInstance(ctx, si)
+		}
 		populateErr = err
 		l.logger.Warn("failed to populate Tool/Job, falling back to legacy mode",
 			"si_id", si.ID, "error", err)
