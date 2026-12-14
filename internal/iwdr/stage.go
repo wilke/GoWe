@@ -56,7 +56,7 @@ func resolveIWDListing(listingRaw any, inputs map[string]any, evaluator *cwlexpr
 // Returns ContainerMounts for items with absolute entryname paths.
 // allowAbsoluteEntryname controls whether absolute paths in entryname are permitted.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	switch v := item.(type) {
 	case map[string]any:
 		// Check if this is a File or Directory object (has "class" field).
@@ -64,14 +64,14 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 			switch class {
 			case "File":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDFile(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDFile(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			case "Directory":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDDirectory(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDDirectory(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			}
 		}
 		// Otherwise treat as Dirent.
-		return stageIWDDirent(v, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+		return stageIWDDirent(v, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 
 	case []any:
 		// An array in listing — flatten and stage each item.
@@ -80,7 +80,7 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 			if sub == nil {
 				continue
 			}
-			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			if err != nil {
 				return nil, err
 			}
@@ -96,7 +96,7 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 			if err != nil {
 				return nil, fmt.Errorf("evaluate listing item: %w", err)
 			}
-			return stageIWDEvaluatedResult(result, "", false, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+			return stageIWDEvaluatedResult(result, "", false, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 		}
 		return nil, nil
 
@@ -139,7 +139,7 @@ func resolveIWDObjectPaths(obj map[string]any, cwlDir string) {
 // Returns ContainerMounts for items with absolute entryname paths.
 // allowAbsoluteEntryname controls whether absolute paths in entryname are permitted.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	entryname, _ := dirent["entryname"].(string)
 	entryRaw := dirent["entry"]
 	writable, _ := dirent["writable"].(bool)
@@ -147,15 +147,6 @@ func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string
 	// entry can be nil (e.g., $(null)).
 	if entryRaw == nil {
 		return nil, nil
-	}
-
-	// Validate entryname: must not contain path traversal (../).
-	// Absolute paths (starting with /) are only allowed when DockerRequirement is a requirement.
-	if entryname != "" && !strings.HasPrefix(entryname, "/") {
-		cleaned := filepath.Clean(entryname)
-		if strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, "/../") {
-			return nil, fmt.Errorf("entryname %q is invalid: must not reference parent directory", entryname)
-		}
 	}
 
 	// Evaluate entryname if it's an expression.
@@ -168,23 +159,32 @@ func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string
 		entryname = fmt.Sprintf("%v", evaluated)
 	}
 
-	// Validate absolute entryname: only allowed when DockerRequirement is in requirements.
-	if strings.HasPrefix(entryname, "/") && !allowAbsoluteEntryname {
-		return nil, fmt.Errorf("absolute entryname %q requires DockerRequirement in requirements (not hints)", entryname)
+	// Validate the evaluated entryname. Absolute paths are only allowed when
+	// DockerRequirement is in requirements; a relative one must stay inside
+	// the working directory.
+	if strings.HasPrefix(entryname, "/") {
+		if !allowAbsoluteEntryname {
+			return nil, fmt.Errorf("absolute entryname %q requires DockerRequirement in requirements (not hints)", entryname)
+		}
+		if !copyForContainer && !filepath.IsLocal(relativeEntryname(entryname)) {
+			return nil, fmt.Errorf("entryname %q is invalid: must stay inside the working directory", entryname)
+		}
+	} else if entryname != "" && !filepath.IsLocal(entryname) {
+		return nil, fmt.Errorf("entryname %q is invalid: must stay inside the working directory", entryname)
 	}
 
 	// Evaluate entry.
 	switch v := entryRaw.(type) {
 	case string:
-		return stageIWDStringEntry(v, entryname, writable, inputs, workDir, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+		return stageIWDStringEntry(v, entryname, writable, inputs, workDir, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 	case map[string]any:
 		// File/Directory object literal.
 		if class, ok := v["class"].(string); ok {
 			switch class {
 			case "File":
-				return stageIWDFile(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDFile(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			case "Directory":
-				return stageIWDDirectory(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDDirectory(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			}
 		}
 		return nil, nil
@@ -196,7 +196,7 @@ func stageIWDDirent(dirent map[string]any, inputs map[string]any, workDir string
 // stageIWDStringEntry handles a Dirent entry that is a string (literal or expression).
 // Returns ContainerMounts for items with absolute entryname paths.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDStringEntry(entry, entryname string, writable bool, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDStringEntry(entry, entryname string, writable bool, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	if !cwlexpr.IsExpression(entry) {
 		// Pure literal string content — unescape \$( to $(.
 		content := strings.ReplaceAll(entry, "\\$(", "$(")
@@ -221,7 +221,7 @@ func stageIWDStringEntry(entry, entryname string, writable bool, inputs map[stri
 
 	if isSoleExpr {
 		// Single expression — result could be File, Directory, array, string, number, etc.
-		return stageIWDEvaluatedResult(evaluated, entryname, writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+		return stageIWDEvaluatedResult(evaluated, entryname, writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 	}
 
 	// String interpolation — result is usually string content.
@@ -236,7 +236,7 @@ func stageIWDStringEntry(entry, entryname string, writable bool, inputs map[stri
 	case map[string]any:
 		// Object result — check if it's a File/Directory.
 		if class, ok := v["class"].(string); ok && (class == "File" || class == "Directory") {
-			return stageIWDEvaluatedResult(evaluated, entryname, writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+			return stageIWDEvaluatedResult(evaluated, entryname, writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 		}
 		content = iwdResultToString(v) + "\n"
 	case string:
@@ -256,7 +256,7 @@ func stageIWDStringEntry(entry, entryname string, writable bool, inputs map[stri
 // The result can be a File, Directory, array, string, number, null, etc.
 // Returns ContainerMounts for items with absolute entryname paths.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDir string, inputs map[string]any, evaluator *cwlexpr.Evaluator, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDir string, inputs map[string]any, evaluator *cwlexpr.Evaluator, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	if result == nil {
 		return nil, nil
 	}
@@ -266,9 +266,9 @@ func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDi
 		if class, ok := v["class"].(string); ok {
 			switch class {
 			case "File":
-				return stageIWDFile(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDFile(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			case "Directory":
-				return stageIWDDirectory(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+				return stageIWDDirectory(v, entryname, writable, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			}
 		}
 		// Object that isn't File/Directory — serialize to JSON.
@@ -285,7 +285,7 @@ func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDi
 					// Array of File/Directory objects — stage each.
 					var mounts []ContainerMount
 					for _, item := range v {
-						itemMounts, err := stageIWDEvaluatedResult(item, "", writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+						itemMounts, err := stageIWDEvaluatedResult(item, "", writable, workDir, inputs, evaluator, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 						if err != nil {
 							return nil, err
 						}
@@ -322,7 +322,7 @@ func stageIWDEvaluatedResult(result any, entryname string, writable bool, workDi
 // for the file to be mounted at that path inside the container.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
 // literalDir: where a file literal is materialized (StageOptions.LiteralDir).
-func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	// Handle file literals: File objects with "contents" but no path/location.
 	// These need to be materialized as actual files before staging.
 	if _, err := fileliteral.MaterializeFileObjectIn(fileObj, literalDir); err != nil {
@@ -344,36 +344,17 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	// Handle absolute entryname for container execution.
 	// Per CWL spec: "When executing in a container, entryname may be an absolute path."
 	if copyForContainer && entryname != "" && strings.HasPrefix(entryname, "/") {
-		// Get absolute source path.
-		absSrc, err := filepath.Abs(srcPath)
-		if err != nil {
-			absSrc = srcPath
-		}
-		// Return a container mount for this file.
-		return []ContainerMount{{
-			HostPath:      absSrc,
-			ContainerPath: entryname,
-			IsDirectory:   false,
-		}}, nil
+		return absoluteEntryMount(srcPath, entryname, false, writable, workDir, inplaceUpdate, policy)
 	}
 
 	// Determine destination name (for non-absolute entrynames).
-	destName := entryname
-	if destName == "" {
-		if bn, ok := fileObj["basename"].(string); ok {
-			destName = bn
-		} else {
-			destName = filepath.Base(srcPath)
-		}
+	destName, err := iwdDestName(entryname, fileObj, srcPath)
+	if err != nil {
+		return nil, err
 	}
-
-	destPath := filepath.Join(workDir, destName)
-
-	// Create parent directory if needed (for nested paths).
-	if dir := filepath.Dir(destPath); dir != workDir {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, fmt.Errorf("create parent dir for %q: %w", destName, err)
-		}
+	destPath, err := localDest(workDir, destName)
+	if err != nil {
+		return nil, err
 	}
 
 	// Record the staging for input path updates.
@@ -406,6 +387,9 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	// When inplaceUpdate + container: the symlink target must be bind-mounted
 	// so the container can follow the symlink and write to the original file.
 	if inplaceUpdate && copyForContainer {
+		if _, err := policy.mountSource(filepath.Dir(absSrc), false); err != nil {
+			return nil, fmt.Errorf("InplaceUpdateRequirement: %w", err)
+		}
 		return []ContainerMount{{
 			HostPath:      filepath.Dir(absSrc),
 			ContainerPath: filepath.Dir(absSrc),
@@ -435,8 +419,10 @@ func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, wr
 		if sfPath == "" {
 			continue
 		}
-		sfBasename := filepath.Base(sfPath)
-		sfDest := filepath.Join(workDir, sfBasename)
+		sfDest, err := localDest(workDir, filepath.Base(sfPath))
+		if err != nil {
+			continue
+		}
 		// If the primary file was renamed with entryname, don't rename secondaryFiles.
 		// Copy when writable or container, but NOT when inplaceUpdate is active.
 		shouldCopy := !inplaceUpdate && (writable || copyForContainer)
@@ -453,7 +439,7 @@ func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, wr
 // When copyForContainer is true, directories are copied instead of symlinked (for Docker/Apptainer).
 // If entryname is an absolute path and copyForContainer is true, returns a ContainerMount.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, workDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool) ([]ContainerMount, error) {
+func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, workDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
 	// Get source path.
 	srcPath := ""
 	if p, ok := dirObj["path"].(string); ok {
@@ -464,28 +450,21 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 
 	// Handle absolute entryname for container execution.
 	if copyForContainer && entryname != "" && strings.HasPrefix(entryname, "/") && srcPath != "" {
-		absSrc, err := filepath.Abs(srcPath)
-		if err != nil {
-			absSrc = srcPath
-		}
-		return []ContainerMount{{
-			HostPath:      absSrc,
-			ContainerPath: entryname,
-			IsDirectory:   true,
-		}}, nil
+		return absoluteEntryMount(srcPath, entryname, true, writable, workDir, inplaceUpdate, policy)
 	}
 
-	// Determine destination name.
-	destName := entryname
-	if destName == "" {
-		if bn, ok := dirObj["basename"].(string); ok {
-			destName = bn
-		} else if srcPath != "" {
-			destName = filepath.Base(srcPath)
+	// Determine destination name. A synthetic directory without a name
+	// stages its listing into workDir itself.
+	destName, destPath := "", workDir
+	if _, hasBasename := dirObj["basename"]; entryname != "" || hasBasename || srcPath != "" {
+		var err error
+		if destName, err = iwdDestName(entryname, dirObj, srcPath); err != nil {
+			return nil, err
+		}
+		if destPath, err = localDest(workDir, destName); err != nil {
+			return nil, err
 		}
 	}
-
-	destPath := filepath.Join(workDir, destName)
 
 	// Handle Directory with listing but no source path (synthetic directory).
 	if srcPath == "" {
@@ -498,13 +477,13 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 			for _, item := range listing {
 				if fileObj, ok := item.(map[string]any); ok {
 					if class, _ := fileObj["class"].(string); class == "File" {
-						itemMounts, err := stageIWDFile(fileObj, "", writable, destPath, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+						itemMounts, err := stageIWDFile(fileObj, "", writable, destPath, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 						if err != nil {
 							return nil, err
 						}
 						mounts = append(mounts, itemMounts...)
 					} else if class == "Directory" {
-						itemMounts, err := stageIWDDirectory(fileObj, "", writable, destPath, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname)
+						itemMounts, err := stageIWDDirectory(fileObj, "", writable, destPath, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 						if err != nil {
 							return nil, err
 						}
@@ -534,12 +513,73 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 
 	// When inplaceUpdate + container: bind-mount the original directory.
 	if inplaceUpdate && copyForContainer {
+		if _, err := policy.mountSource(absSrc, false); err != nil {
+			return nil, fmt.Errorf("InplaceUpdateRequirement: %w", err)
+		}
 		return []ContainerMount{{
 			HostPath:      absSrc,
 			ContainerPath: absSrc,
 		}}, nil
 	}
 	return nil, nil
+}
+
+// iwdDestName returns the name, relative to the working directory, at which a
+// File or Directory entry is staged: the entryname when given, else the
+// object's basename (a plain file name), else the source's base name.
+func iwdDestName(entryname string, obj map[string]any, srcPath string) (string, error) {
+	if entryname != "" {
+		name := relativeEntryname(entryname)
+		if !filepath.IsLocal(name) {
+			return "", fmt.Errorf("entryname %q is invalid: must stay inside the working directory", entryname)
+		}
+		return name, nil
+	}
+	name := ""
+	if bn, ok := obj["basename"].(string); ok {
+		name = bn
+	} else if srcPath != "" {
+		name = filepath.Base(srcPath)
+	}
+	if err := checkPlainName(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// absoluteEntryMount returns the container mount for a File or Directory
+// entry with an absolute entryname. The source is checked by policy; a
+// writable entry is copied into the working directory and the copy mounted
+// read-write (unless updated in place), anything else is mounted read-only.
+func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir string, inplaceUpdate bool, policy *sourcePolicy) ([]ContainerMount, error) {
+	containerPath := filepath.Clean(entryname)
+	if writable && inplaceUpdate {
+		src, err := policy.mountSource(srcPath, false)
+		if err != nil {
+			return nil, fmt.Errorf("InplaceUpdateRequirement entry %q: %w", entryname, err)
+		}
+		return []ContainerMount{{HostPath: src, ContainerPath: containerPath, IsDirectory: isDir}}, nil
+	}
+	src, err := policy.mountSource(srcPath, true)
+	if err != nil {
+		return nil, fmt.Errorf("entry %q: %w", entryname, err)
+	}
+	if !writable {
+		return []ContainerMount{{HostPath: src, ContainerPath: containerPath, IsDirectory: isDir, ReadOnly: true}}, nil
+	}
+	dest, err := localDest(workDir, "_mount_"+filepath.Base(containerPath))
+	if err != nil {
+		return nil, err
+	}
+	if isDir {
+		err = copyDir(src, dest)
+	} else {
+		err = copyFile(src, dest)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("copy writable entry %q: %w", entryname, err)
+	}
+	return []ContainerMount{{HostPath: dest, ContainerPath: containerPath, IsDirectory: isDir}}, nil
 }
 
 // updateInputPathValue recursively updates paths for staged files.

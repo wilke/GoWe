@@ -13,6 +13,7 @@ type ContainerMount struct {
 	HostPath      string // Absolute path on the host
 	ContainerPath string // Absolute path inside the container
 	IsDirectory   bool   // True if this is a directory mount
+	ReadOnly      bool   // Mount read-only (File/Directory entries that are not writable)
 }
 
 // StageOptions configures staging behavior.
@@ -22,6 +23,13 @@ type StageOptions struct {
 	ExpressionLib    []string // JS from InlineJavascriptRequirement
 	InplaceUpdate    bool     // true if InplaceUpdateRequirement is enabled (don't copy writable files)
 	LiteralDir       string   // Base dir for file literals without a path (empty = shared $TMPDIR/cwl-literals)
+	// TrustSources accepts any host path as the source of a container mount
+	// (absolute entryname, InplaceUpdateRequirement). Set only by the
+	// standalone cwl-runner, whose tool and job are the local user's own.
+	// When false (worker and server executors), a source must resolve inside
+	// the task's directories or, for entries that are not updated in place,
+	// inside an input of the job.
+	TrustSources bool
 }
 
 // StageResult contains staging results.
@@ -62,6 +70,9 @@ func Stage(tool *cwl.CommandLineTool, inputs map[string]any, workDir string, opt
 	// permitted when DockerRequirement is in the requirements section (not hints).
 	allowAbsoluteEntryname := HasDockerRequirement(tool)
 
+	// Collected before any expression is evaluated.
+	policy := newSourcePolicy(opts, workDir, inputs)
+
 	// The listing can itself be an expression (e.g., "$(inputs.indir.listing)").
 	listing, err := resolveIWDListing(listingRaw, inputs, evaluator)
 	if err != nil {
@@ -72,7 +83,7 @@ func Stage(tool *cwl.CommandLineTool, inputs map[string]any, workDir string, opt
 		if item == nil {
 			continue
 		}
-		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname)
+		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname, policy)
 		if err != nil {
 			return nil, err
 		}

@@ -8,13 +8,11 @@ import (
 )
 
 // writeIWDFile writes content to a file in the work directory.
+// name must stay inside workDir (see localDest).
 func writeIWDFile(workDir, name, content string) error {
-	outPath := filepath.Join(workDir, name)
-	// Create parent directory if needed.
-	if dir := filepath.Dir(outPath); dir != workDir {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("create parent dir for %q: %w", name, err)
-		}
+	outPath, err := localDest(workDir, name)
+	if err != nil {
+		return err
 	}
 	return os.WriteFile(outPath, []byte(content), 0644)
 }
@@ -28,30 +26,37 @@ func writeIWDFileWithMounts(workDir, name, content string, copyForContainer bool
 	if copyForContainer && strings.HasPrefix(name, "/") {
 		// Write to a staging file in workDir, return mount for container.
 		// Use the basename for local storage.
-		stageName := "_mount_" + filepath.Base(name)
-		stagePath := filepath.Join(workDir, stageName)
+		containerPath := filepath.Clean(name)
+		stagePath, err := localDest(workDir, "_mount_"+filepath.Base(containerPath))
+		if err != nil {
+			return nil, err
+		}
 		if err := os.WriteFile(stagePath, []byte(content), 0644); err != nil {
 			return nil, fmt.Errorf("write staged file for %q: %w", name, err)
 		}
 		return []ContainerMount{{
 			HostPath:      stagePath,
-			ContainerPath: name,
+			ContainerPath: containerPath,
 			IsDirectory:   false,
 		}}, nil
 	}
 
 	// Normal case: write to workDir with the given name.
-	if err := writeIWDFile(workDir, name, content); err != nil {
+	if err := writeIWDFile(workDir, relativeEntryname(name), content); err != nil {
 		return nil, err
 	}
 	return nil, nil
 }
 
 // copyFile copies a file from src to dst with write permissions.
+// A symlink at dst is replaced, never written through.
 func copyFile(src, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", src, err)
+	}
+	if err := removeSymlink(dst); err != nil {
+		return err
 	}
 	return os.WriteFile(dst, data, 0644)
 }
@@ -63,6 +68,9 @@ func copyDir(src, dst string) error {
 		return err
 	}
 
+	if err := removeSymlink(dst); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dst, srcInfo.Mode()|0755); err != nil {
 		return err
 	}
@@ -113,5 +121,16 @@ func CopyDirContents(src, dst string) error {
 		}
 	}
 
+	return nil
+}
+
+// removeSymlink removes path when it is a symlink, so that a copy never
+// writes through a link placed in the destination tree.
+func removeSymlink(path string) error {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("replace symlink %s: %w", path, err)
+		}
+	}
 	return nil
 }

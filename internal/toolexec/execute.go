@@ -459,12 +459,12 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 				// Use volume-subpath to mount from the named volume.
 				subpath := strings.TrimPrefix(m.HostPath, volumeMountPoint+"/")
 				dockerArgs = append(dockerArgs, "--mount",
-					fmt.Sprintf("type=volume,source=%s,target=%s,volume-subpath=%s",
-						opts.DockerVolume, m.ContainerPath, subpath))
+					fmt.Sprintf("type=volume,source=%s,target=%s,volume-subpath=%s%s",
+						opts.DockerVolume, m.ContainerPath, subpath, dockerReadOnly(m)))
 				continue
 			}
 			absHostPath := translateDockerPath(ResolveSymlinks(m.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", absHostPath, m.ContainerPath))
+			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s%s", absHostPath, m.ContainerPath, dockerReadOnly(m)))
 		}
 
 		// Extra bind mounts (pre-staged datasets, admin paths).
@@ -502,7 +502,7 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 		// Mount files/directories at absolute paths (from InitialWorkDirRequirement with absolute entryname).
 		for _, m := range containerMounts {
 			absHostPath := translateDockerPath(ResolveSymlinks(m.HostPath), opts.DockerHostPathMap)
-			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", absHostPath, m.ContainerPath))
+			dockerArgs = append(dockerArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s%s", absHostPath, m.ContainerPath, dockerReadOnly(m)))
 		}
 
 		// Extra bind mounts (pre-staged datasets, admin paths).
@@ -758,7 +758,11 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Mount files/directories at absolute paths (from InitialWorkDirRequirement with absolute entryname).
 	for _, m := range containerMounts {
 		absHostPath := ResolveSymlinks(m.HostPath)
-		apptainerArgs = append(apptainerArgs, apptainerMount(absHostPath, m.ContainerPath, "")...)
+		mountOpts := ""
+		if m.ReadOnly {
+			mountOpts = "ro"
+		}
+		apptainerArgs = append(apptainerArgs, apptainerMount(absHostPath, m.ContainerPath, mountOpts)...)
 	}
 
 	// Extra bind mounts (pre-staged datasets, admin paths).
@@ -993,6 +997,14 @@ func moveFile(src, dst string) error {
 // apptainerMount returns the arguments for an Apptainer bind mount.
 // Uses --mount instead of --bind to correctly handle colons in paths
 // (--bind uses colons as delimiters, which breaks on paths like "A:Gln2Cys").
+// dockerReadOnly returns the --mount option suffix for a read-only IWDR mount.
+func dockerReadOnly(m iwdr.ContainerMount) string {
+	if m.ReadOnly {
+		return ",readonly"
+	}
+	return ""
+}
+
 func apptainerMount(src, dst, opts string) []string {
 	spec := "type=bind,source=" + src + ",destination=" + dst
 	if opts != "" {

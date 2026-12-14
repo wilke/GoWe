@@ -1,0 +1,182 @@
+package iwdr
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// sourcePolicy decides which host paths may be bind-mounted into a container
+// for InitialWorkDirRequirement entries (absolute entrynames and
+// InplaceUpdateRequirement). With trust set (StageOptions.TrustSources: the
+// standalone runner, whose tool and job are the local user's own) every source
+// is accepted. Otherwise a source must resolve inside one of the task's own
+// directories or, for read-only and copied entries, inside an input of the job.
+type sourcePolicy struct {
+	trust      bool
+	taskRoots  []string // real paths of the task's own directories
+	inputRoots []string // real paths of the job's File/Directory inputs
+}
+
+// newSourcePolicy builds the policy for one Stage call. The task's own
+// directories are workDir and its "_tmp", "_output" and "_staging" siblings,
+// plus literalDir when set. Inputs are collected before any expression is
+// evaluated.
+func newSourcePolicy(opts StageOptions, workDir string, inputs map[string]any) *sourcePolicy {
+	p := &sourcePolicy{trust: opts.TrustSources}
+	if p.trust {
+		return p
+	}
+	roots := []string{workDir, workDir + "_tmp", workDir + "_output", workDir + "_staging"}
+	if opts.LiteralDir != "" {
+		roots = append(roots, opts.LiteralDir)
+	}
+	for _, r := range roots {
+		if real, err := realPath(r); err == nil {
+			p.taskRoots = append(p.taskRoots, real)
+		}
+	}
+	for _, in := range inputs {
+		collectInputPaths(in, &p.inputRoots)
+	}
+	return p
+}
+
+// collectInputPaths appends the real paths of every File/Directory in v
+// (records, arrays, listings, secondaryFiles).
+func collectInputPaths(v any, out *[]string) {
+	switch val := v.(type) {
+	case map[string]any:
+		class, _ := val["class"].(string)
+		if class == "File" || class == "Directory" {
+			if p := objectPath(val); p != "" {
+				if real, err := realPath(p); err == nil {
+					*out = append(*out, real)
+				}
+			}
+			for _, key := range []string{"listing", "secondaryFiles"} {
+				if items, ok := val[key].([]any); ok {
+					for _, item := range items {
+						collectInputPaths(item, out)
+					}
+				}
+			}
+			return
+		}
+		for _, nested := range val {
+			collectInputPaths(nested, out)
+		}
+	case []any:
+		for _, item := range val {
+			collectInputPaths(item, out)
+		}
+	}
+}
+
+// objectPath returns the host path of a File/Directory object.
+func objectPath(obj map[string]any) string {
+	if p, ok := obj["path"].(string); ok && p != "" {
+		return p
+	}
+	if loc, ok := obj["location"].(string); ok {
+		return strings.TrimPrefix(loc, "file://")
+	}
+	return ""
+}
+
+// mountSource checks src as the host side of a container mount and returns the
+// path to mount. allowInputs accepts sources inside the job's inputs as well as
+// inside the task's directories.
+func (p *sourcePolicy) mountSource(src string, allowInputs bool) (string, error) {
+	if p.trust {
+		abs, err := filepath.Abs(src)
+		if err != nil {
+			return src, nil
+		}
+		return abs, nil
+	}
+	real, err := realPath(src)
+	if err != nil {
+		return "", fmt.Errorf("source %q: %w", src, err)
+	}
+	if withinAny(p.taskRoots, real) || (allowInputs && withinAny(p.inputRoots, real)) {
+		return real, nil
+	}
+	if allowInputs {
+		return "", fmt.Errorf("source %q is neither in the task directory nor an input of the job", src)
+	}
+	return "", fmt.Errorf("source %q is not in the task directory", src)
+}
+
+func realPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func withinAny(roots []string, p string) bool {
+	for _, r := range roots {
+		if rel, err := filepath.Rel(r, p); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkPlainName checks a name taken from a File/Directory object's basename:
+// not empty, not "." or "..", no path separator, no NUL byte.
+func checkPlainName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) ||
+		strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) {
+		return fmt.Errorf("basename %q is not a plain file name", name)
+	}
+	return nil
+}
+
+// localDest returns the path for name inside dir, where an entry is about to
+// be written, linked or created. name must be a local relative path; parents
+// below dir that are missing are created, and every existing one must be a
+// real directory, not a symlink. An existing final entry must not be a
+// symlink either, so nothing is placed outside dir.
+func localDest(dir, name string) (string, error) {
+	if !filepath.IsLocal(name) {
+		return "", fmt.Errorf("entryname %q must stay inside the working directory", name)
+	}
+	parts := strings.Split(filepath.Clean(name), string(filepath.Separator))
+	cur := dir
+	for _, part := range parts[:len(parts)-1] {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Mkdir(cur, 0755); err != nil {
+				return "", fmt.Errorf("create parent dir for %q: %w", name, err)
+			}
+		case err != nil:
+			return "", fmt.Errorf("entryname %q: %w", name, err)
+		case fi.Mode()&os.ModeSymlink != 0:
+			return "", fmt.Errorf("entryname %q: %q is a symlink", name, part)
+		case !fi.IsDir():
+			return "", fmt.Errorf("entryname %q: %q is not a directory", name, part)
+		}
+	}
+	dest := filepath.Join(dir, filepath.Clean(name))
+	if fi, err := os.Lstat(dest); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("entryname %q: already exists as a symlink", name)
+	}
+	return dest, nil
+}
+
+// relativeEntryname maps an absolute entryname that is not mounted into a
+// container (no container runtime) to the relative path below the working
+// directory it is staged at.
+func relativeEntryname(name string) string {
+	if filepath.IsAbs(name) {
+		return strings.TrimLeft(name, "/")
+	}
+	return name
+}

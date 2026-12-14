@@ -449,6 +449,8 @@ func (r *Runner) executeToolWithStepID(ctx context.Context, graph *cwl.GraphDocu
 		InheritHostEnv:   r.PreserveEntireEnv,
 		ExtraBinds:       r.ExtraBinds,
 		EnvVars:          r.EnvVars,
+		// The standalone runner's tool and job are the local user's own.
+		TrustIWDSources: true,
 	}
 
 	result, execErr := cwltool.ExecuteTool(ctx, cfg, tool, inputs, workDir)
@@ -741,6 +743,7 @@ func (r *Runner) executeToolInternal(ctx context.Context, graph *cwl.GraphDocume
 		CWLDir:           r.cwlDir,
 		ExpressionLib:    expressionLib,
 		InplaceUpdate:    inplaceUpdate,
+		TrustSources:     true, // the local user's own tool and job
 	})
 	if err != nil {
 		return nil, fmt.Errorf("stage InitialWorkDirRequirement: %w", err)
