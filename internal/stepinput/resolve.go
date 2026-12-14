@@ -39,6 +39,11 @@ type Options struct {
 
 	// Files decides which local files loadContents reads (nil: none).
 	Files *serverfs.Policy
+	// LiteralDir, when set, gives the directory below which a file literal
+	// in a step input default is materialized (each in a fresh
+	// subdirectory) instead of the shared $TMPDIR/cwl-literals; on error
+	// the literal is left with its contents only (tool execution writes it).
+	LiteralDir func() (string, error)
 }
 
 // ResolveInputs resolves step inputs following CWL semantics:
@@ -115,7 +120,7 @@ func ResolveInputs(
 
 		// Apply default if source resolved to nil.
 		if value == nil && inp.Default != nil {
-			value = ResolveDefaultValue(inp.Default, opts.CWLDir)
+			value = resolveDefaultValueIn(inp.Default, opts.CWLDir, opts.LiteralDir)
 		}
 
 		resolved[inp.ID] = value
@@ -173,24 +178,30 @@ func ResolveSource(source string, workflowInputs map[string]any, stepOutputs map
 // ResolveDefaultValue resolves a default value, handling File/Directory objects specially.
 // File and Directory paths are resolved relative to the CWL file directory.
 func ResolveDefaultValue(v any, cwlDir string) any {
+	return resolveDefaultValueIn(v, cwlDir, nil)
+}
+
+// resolveDefaultValueIn is ResolveDefaultValue with literals materialized
+// below literalDir (Options.LiteralDir) when it is set.
+func resolveDefaultValueIn(v any, cwlDir string, literalDir func() (string, error)) any {
 	switch val := v.(type) {
 	case map[string]any:
 		if class, ok := val["class"].(string); ok {
 			if class == "File" || class == "Directory" {
 				// Resolve File/Directory paths relative to CWL file.
-				return resolveFileObject(val, cwlDir)
+				return resolveFileObject(val, cwlDir, literalDir)
 			}
 		}
 		// Recursively resolve nested maps.
 		resolved := make(map[string]any)
 		for k, v := range val {
-			resolved[k] = ResolveDefaultValue(v, cwlDir)
+			resolved[k] = resolveDefaultValueIn(v, cwlDir, literalDir)
 		}
 		return resolved
 	case []any:
 		resolved := make([]any, len(val))
 		for i, item := range val {
-			resolved[i] = ResolveDefaultValue(item, cwlDir)
+			resolved[i] = resolveDefaultValueIn(item, cwlDir, literalDir)
 		}
 		return resolved
 	default:
@@ -200,7 +211,7 @@ func ResolveDefaultValue(v any, cwlDir string) any {
 
 // resolveFileObject resolves paths in a File or Directory object relative to cwlDir.
 // It also handles file literals (File objects with contents but no path/location).
-func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
+func resolveFileObject(obj map[string]any, cwlDir string, literalDir func() (string, error)) map[string]any {
 	result := make(map[string]any, len(obj))
 	for k, v := range obj {
 		result[k] = v
@@ -208,7 +219,11 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 
 	// Handle file literals: File objects with "contents" but no path/location.
 	// These need to be materialized as actual files before execution.
-	if _, err := fileliteral.MaterializeFileObject(result); err != nil {
+	if literalDir != nil {
+		if dir, err := literalDir(); err == nil {
+			_, _ = fileliteral.MaterializeRecursiveIn(result, dir)
+		}
+	} else if _, err := fileliteral.MaterializeFileObject(result); err != nil {
 		// Log error but continue - file literals are not critical.
 		_ = err
 	}
@@ -239,7 +254,7 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 	if listing, ok := result["listing"].([]any); ok {
 		for i, item := range listing {
 			if itemMap, ok := item.(map[string]any); ok {
-				listing[i] = resolveFileObject(itemMap, cwlDir)
+				listing[i] = resolveFileObject(itemMap, cwlDir, literalDir)
 			}
 		}
 	}
@@ -249,7 +264,7 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 		resolved := make([]any, len(sf))
 		for i, f := range sf {
 			if fmap, ok := f.(map[string]any); ok {
-				resolved[i] = resolveFileObject(fmap, cwlDir)
+				resolved[i] = resolveFileObject(fmap, cwlDir, literalDir)
 			} else {
 				resolved[i] = f
 			}

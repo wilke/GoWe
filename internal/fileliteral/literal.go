@@ -264,6 +264,62 @@ func MaterializeRecursive(value any) (any, error) {
 	}
 }
 
+// MaterializeRecursiveIn is MaterializeRecursive writing each file literal
+// into a fresh private subdirectory of baseDir (MaterializeFileObjectIn),
+// instead of the shared $TMPDIR/cwl-literals, so literals of the same
+// basename never meet and nothing else can have created the name.
+func MaterializeRecursiveIn(value any, baseDir string) (any, error) {
+	switch v := value.(type) {
+	case map[string]any:
+		class, _ := v["class"].(string)
+		if class == "File" {
+			if err := materializeFileObjectFresh(v, baseDir); err != nil {
+				return nil, err
+			}
+		}
+		for _, key := range []string{"listing", "secondaryFiles"} {
+			if items, ok := v[key].([]any); ok {
+				for i, item := range items {
+					resolved, err := MaterializeRecursiveIn(item, baseDir)
+					if err != nil {
+						return nil, err
+					}
+					items[i] = resolved
+				}
+			}
+		}
+		return v, nil
+	case []any:
+		for i, item := range v {
+			resolved, err := MaterializeRecursiveIn(item, baseDir)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = resolved
+		}
+		return v, nil
+	default:
+		return value, nil
+	}
+}
+
+// materializeFileObjectFresh materializes obj, when it is a file literal,
+// below a new private subdirectory of baseDir.
+func materializeFileObjectFresh(obj map[string]any, baseDir string) error {
+	_, hasContents := obj["contents"].(string)
+	_, hasPath := obj["path"]
+	_, hasLocation := obj["location"]
+	if !hasContents || hasPath || hasLocation {
+		return nil
+	}
+	dir, err := os.MkdirTemp(baseDir, "lit-")
+	if err != nil {
+		return err
+	}
+	_, err = MaterializeFileObjectIn(obj, dir)
+	return err
+}
+
 // MaterializeOutputs processes ExpressionTool outputs to materialize file/directory
 // literals and add required metadata (checksum, size, location).
 // outDir is where materialized files should be written: every File or

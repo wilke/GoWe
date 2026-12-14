@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/me/gowe/internal/cwltool"
+	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 )
@@ -57,7 +58,85 @@ func (l *Loop) serverFilePolicy(ctx context.Context, sub *model.Submission) *ser
 			p = p.WithRoots(wsStageDir(id))
 		}
 	}
+	if checkPrivateDir(literalParent()) == nil {
+		for _, id := range lineage {
+			p = p.WithRoots(literalRoot(id))
+		}
+	}
 	return p
+}
+
+// literalParent holds one directory per submission for the file literals
+// the server materializes (submission inputs, step input defaults).
+func literalParent() string {
+	return filepath.Join(os.TempDir(), "gowe-literals")
+}
+
+func literalRoot(submissionID string) string {
+	return filepath.Join(literalParent(), submissionID)
+}
+
+// literalDir returns the literal directory of submissionID, created private
+// to the server account.
+func literalDir(submissionID string) (string, error) {
+	if err := ensurePrivateDir(literalParent()); err != nil {
+		return "", err
+	}
+	root := literalRoot(submissionID)
+	if err := ensurePrivateDir(root); err != nil {
+		return "", err
+	}
+	return root, nil
+}
+
+// MaterializeInputLiterals writes the file literals (File objects with
+// contents and no path or location) of a new submission's inputs into the
+// submission's own literal directory, private to the server account and a
+// root of its server file policy, each in a fresh subdirectory.
+func MaterializeInputLiterals(submissionID string, inputs map[string]any) error {
+	if !hasFileLiteral(inputs) {
+		return nil
+	}
+	dir, err := literalDir(submissionID)
+	if err != nil {
+		return fmt.Errorf("literal directory: %w", err)
+	}
+	for k, v := range inputs {
+		materialized, err := fileliteral.MaterializeRecursiveIn(v, dir)
+		if err != nil {
+			return fmt.Errorf("input %s: %w", k, err)
+		}
+		inputs[k] = materialized
+	}
+	return nil
+}
+
+// hasFileLiteral reports whether v holds a File with contents and neither
+// path nor location.
+func hasFileLiteral(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if class, _ := x["class"].(string); class == "File" {
+			_, c := x["contents"].(string)
+			_, p := x["path"]
+			_, l := x["location"]
+			if c && !p && !l {
+				return true
+			}
+		}
+		for _, item := range x {
+			if hasFileLiteral(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if hasFileLiteral(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // submissionLineage returns the ids of sub and of the submissions above it

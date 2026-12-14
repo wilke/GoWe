@@ -3998,7 +3998,8 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	// (loadcontents.UnavailableKey): an expression evaluated here that reads
 	// its contents fails the step; a worker task loads them itself
 	// (leaveContentsToWorker); a sub-workflow passes the mark to its child.
-	opts := stepinput.Options{Files: files}
+	opts := stepinput.Options{Files: files,
+		LiteralDir: func() (string, error) { return literalDir(task.SubmissionID) }}
 	if len(step.Scatter) > 0 {
 		opts.SkipAllValueFrom = true
 	}
