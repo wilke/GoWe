@@ -1807,6 +1807,14 @@ func (e *stageInError) Unwrap() error { return e.err }
 // reports; a stage-in failure is a *stageInError. Shared by
 // executeWithCWLTool and executeService.
 func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig) (*cwlJob, error) {
+	// A File/Directory basename names a local path in several steps below:
+	// refuse one that is not a plain file name before anything is written.
+	for k, v := range task.Job {
+		if err := checkJobBasenames(k, v); err != nil {
+			return nil, err
+		}
+	}
+
 	// Rematerialize file literals in job inputs if paths don't exist locally.
 	for k, v := range task.Job {
 		if rematerialized, err := fileliteral.RematerializeRecursive(v, taskDir); err != nil {

@@ -252,7 +252,11 @@ loopback one without `--shock-use-http`.
   below `_staging` too and linked with the File into one fresh directory
   there, never written next to the File's own path. The name a remote File
   is staged under (the last segment of its location, or its Shock basename)
-  and a file literal's basename must be plain file names, or the task fails.
+  and a file literal's basename must be plain file names, or the task fails;
+  so must every non-empty `basename` of a File or Directory anywhere in the
+  job (checked before anything is staged). A Directory rebuilt from its
+  listing goes into a fresh directory of its own below `_staging`; two
+  entries of one listing may not share a name (the task fails).
 - **Outputs**: uploaded only when the submission's `output_destination` is
   `shock://<host>` (host on `--shock-host`); `--stage-out shock://` is
   refused at start-up, and so is an `--http-credentials` entry for a Shock

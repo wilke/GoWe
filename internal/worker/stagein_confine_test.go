@@ -16,7 +16,7 @@ import (
 )
 
 // dirSnapshot maps every entry below dir (relative path) to its contents
-// ("<dir>" for a directory).
+// ("<dir>" for a directory, "<link>" for a symbolic link, not followed).
 func dirSnapshot(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	snap := map[string]string{}
@@ -27,6 +27,10 @@ func dirSnapshot(t *testing.T, dir string) map[string]string {
 		rel, _ := filepath.Rel(dir, p)
 		if fi.IsDir() {
 			snap[rel] = "<dir>"
+			return nil
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			snap[rel] = "<link>"
 			return nil
 		}
 		b, err := os.ReadFile(p)
