@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -68,10 +69,18 @@ func newStepContents(step *model.Step, workflowContents map[string]bool, workflo
 				sc.eligible[in.ID] = true
 			}
 			for _, sf := range workflowSecondary {
-				if sf.Input == src {
-					sf.Input = in.ID
-					sc.secondary = append(sc.secondary, sf)
+				if sf.Input != src {
+					continue
 				}
+				// The workflow input's patterns apply to its own files:
+				// only a step input that passes it on unchanged is listed.
+				if len(sources) != 1 || in.ValueFrom != "" || in.PickValue != "" || in.LinkMerge != "" {
+					slog.Debug("secondaryFiles not left to the worker: the step input is not the workflow input unchanged",
+						"step", step.ID, "input", in.ID, "source", src)
+					continue
+				}
+				sf.Input = in.ID
+				sc.secondary = append(sc.secondary, sf)
 			}
 		}
 		if in.LoadContents {
@@ -215,5 +224,15 @@ func (l *Loop) inheritedSecondaryFiles(ctx context.Context, sub *model.Submissio
 	if err != nil || t == nil || t.RuntimeHints == nil {
 		return nil
 	}
-	return t.RuntimeHints.SecondaryFilesInputs
+	// A child input may be declared differently: record-field entries are
+	// not carried into it (their companions are not resolved).
+	var out []model.SecondaryFilesInput
+	for _, e := range t.RuntimeHints.SecondaryFilesInputs {
+		if e.Field != "" {
+			l.logger.Debug("secondaryFiles of a record field not passed to the sub-workflow", "input", e.Input, "field", e.Field)
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }

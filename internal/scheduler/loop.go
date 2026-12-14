@@ -4316,14 +4316,21 @@ func isExpressionTool(tool map[string]any) bool {
 // ExpressionTool's outputs into a fresh directory (named by pattern, one per
 // call) below the submission tree's expression output root. A failure fails
 // the step; what was written is removed. Metadata of an existing file is
-// computed only for a file files allows.
+// computed only for a file files allows, and its checksum only within the
+// server's limits and never below a reference directory.
 func (l *Loop) materializeExpressionOutputs(ctx context.Context, sub *model.Submission, outputs map[string]any, pattern string, files *serverfs.Policy) (map[string]any, error) {
 	tmpDir, err := l.exprOutputDir(ctx, sub, pattern)
 	if err != nil {
 		l.logger.Warn("expression tool output directory", "submission_id", sub.ID, "error", err)
 		return nil, errors.New("materialize outputs: cannot create output directory")
 	}
-	materialized, err := fileliteral.MaterializeOutputs(outputs, tmpDir, files)
+	// Checksums are bounded per result; reference data is never hashed.
+	materialized, err := fileliteral.MaterializeOutputsLimited(outputs, tmpDir, files, fileliteral.MetadataLimits{
+		NoHashDirs:    l.referenceDirs,
+		MaxFileBytes:  fileliteral.ServerMaxHashFileBytes,
+		MaxFiles:      fileliteral.ServerMaxHashFiles,
+		MaxTotalBytes: fileliteral.ServerMaxHashTotalBytes,
+	})
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("materialize outputs: %w", err)

@@ -483,6 +483,10 @@ func main() {
 		logger.Warn("worker API (/api/v1/workers) is running WITHOUT authentication: any client can register workers and receive task checkouts; set --worker-keys to require a worker key")
 	}
 
+	// Allowed download directories (also checked against --reference-dirs
+	// below).
+	downloadDirs := parseDownloadDirs(*uploadDownloadDirs, *uploadLocalDir)
+
 	// Configure file upload proxy.
 	if *uploadBackend != "" {
 		// Resolve S3 credentials from env if not provided
@@ -493,21 +497,6 @@ func main() {
 		}
 		if s3SecretKey == "" {
 			s3SecretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-		}
-
-		// Parse allowed download directories.
-		var downloadDirs []string
-		if *uploadDownloadDirs != "" {
-			for _, d := range strings.Split(*uploadDownloadDirs, ",") {
-				d = strings.TrimSpace(d)
-				if d != "" {
-					downloadDirs = append(downloadDirs, d)
-				}
-			}
-		}
-		// If no download dirs specified, default to the local upload dir.
-		if len(downloadDirs) == 0 && *uploadLocalDir != "" {
-			downloadDirs = []string{*uploadLocalDir}
 		}
 
 		uploadCfg := &server.FileUploadConfig{
@@ -633,9 +622,15 @@ func main() {
 	}
 
 	if len(referenceDirFlags) > 0 {
-		writable := append([]string{*uploadLocalDir}, strings.Split(*uploadDownloadDirs, ",")...)
+		writable := append([]string{*uploadLocalDir}, downloadDirs...)
 		writable = append(writable, scheduler.StagingParents()...)
-		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable)
+		// Server files a reference dir must not contain (SQLite: the
+		// database and its -wal/-shm files).
+		sensitive := []string{*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile}
+		if dbPath != "" && dbPath != ":memory:" {
+			sensitive = append(sensitive, dbPath, dbPath+"-wal", dbPath+"-shm")
+		}
+		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable, sensitive)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
 			os.Exit(2)
@@ -741,6 +736,21 @@ func main() {
 // withHSTS wraps a handler to emit a Strict-Transport-Security header, telling
 // browsers to use HTTPS for future visits. Only applied when the client reaches
 // the server over TLS (native or via a TLS-terminating proxy).
+// parseDownloadDirs returns the --upload-download-dirs entries, trimmed;
+// none given: the local upload directory, when set.
+func parseDownloadDirs(raw, uploadLocalDir string) []string {
+	var dirs []string
+	for _, d := range strings.Split(raw, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 && uploadLocalDir != "" {
+		dirs = []string{uploadLocalDir}
+	}
+	return dirs
+}
+
 // listFlag is a repeatable flag whose values may also be comma-separated.
 type listFlag []string
 

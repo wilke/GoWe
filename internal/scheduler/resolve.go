@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -285,14 +286,21 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 		denied := false
 		stat := func(path string) (fs.FileInfo, error) {
 			info, err := files.Stat(path)
-			if errors.Is(err, serverfs.ErrNotPermitted) {
+			// Only a refused local absolute path is left to the worker.
+			if errors.Is(err, serverfs.ErrNotPermitted) && filepath.IsAbs(path) && !strings.Contains(path, "://") {
 				denied = true
 			}
 			return info, err
 		}
 		out := secondaryfiles.ResolveForValueStat(val, schemas, cwlDir, nil, stat)
 		if denied {
-			refused = append(refused, model.SecondaryFilesInput{Input: inputID, Field: field, Patterns: toModelPatterns(schemas)})
+			if hasRemoteFile(val) {
+				// Remote files are staged alone on the worker: as before,
+				// their companions are not resolved.
+				slog.Debug("secondaryFiles not left to the worker: the input holds a remote file", "input", inputID)
+			} else {
+				refused = append(refused, model.SecondaryFilesInput{Input: inputID, Field: field, Patterns: toModelPatterns(schemas)})
+			}
 		}
 		return out
 	}
@@ -338,6 +346,30 @@ func ResolveWorkflowSecondaryFiles(wf *model.Workflow, inputs map[string]any, cw
 	}
 
 	return result, refused
+}
+
+// hasRemoteFile reports whether v (a File, or an array of them) holds a
+// File whose location or path is not a local path (a scheme other than
+// file://).
+func hasRemoteFile(v any) bool {
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if hasRemoteFile(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		if x["class"] != "File" {
+			return false
+		}
+		for _, k := range []string{"location", "path"} {
+			if s, ok := x[k].(string); ok && strings.Contains(s, "://") && !strings.HasPrefix(s, "file://") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // withInherited returns schemas with the patterns of inherited for

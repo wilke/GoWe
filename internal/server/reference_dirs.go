@@ -27,9 +27,10 @@ func WithReferenceDirs(dirs []string) Option {
 // of an existing directory that is not itself a symbolic link and does not
 // resolve to /; it must neither contain nor lie below one of writable
 // (directories submissions can write into: the upload directory, the
-// download directories, the scheduler's staging directories). Empty
-// entries are ignored.
-func ResolveReferenceDirs(entries []string, writable []string) ([]string, error) {
+// download directories, the scheduler's staging directories), and must not
+// contain one of sensitive (the server's own secret-bearing files: keys,
+// config, database, TLS files, denylist). Empty entries are ignored.
+func ResolveReferenceDirs(entries, writable, sensitive []string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool)
 	for _, e := range entries {
@@ -64,6 +65,13 @@ func ResolveReferenceDirs(entries []string, writable []string) ([]string, error)
 				}
 			}
 		}
+		for _, sf := range sensitive {
+			for _, sp := range pathForms(sf) {
+				if rel, err := filepath.Rel(real, sp); err == nil && filepath.IsLocal(rel) {
+					return nil, fmt.Errorf("reference dir %q contains the server file %s; reference data must not hold server secrets", e, sf)
+				}
+			}
+		}
 		if !seen[real] {
 			seen[real] = true
 			out = append(out, real)
@@ -72,8 +80,8 @@ func ResolveReferenceDirs(entries []string, writable []string) ([]string, error)
 	return out, nil
 }
 
-// pathForms returns p as an absolute path and, when it exists, its real
-// path.
+// pathForms returns p as an absolute path and its real path: of p when it
+// exists, else of its parent directory joined with its name.
 func pathForms(p string) []string {
 	if strings.TrimSpace(p) == "" {
 		return nil
@@ -83,7 +91,13 @@ func pathForms(p string) []string {
 		return nil
 	}
 	forms := []string{abs}
-	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		if dir, derr := filepath.EvalSymlinks(filepath.Dir(abs)); derr == nil {
+			real, err = filepath.Join(dir, filepath.Base(abs)), nil
+		}
+	}
+	if err == nil && real != abs {
 		forms = append(forms, real)
 	}
 	return forms

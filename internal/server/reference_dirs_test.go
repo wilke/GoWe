@@ -62,7 +62,7 @@ func TestResolveReferenceDirs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ResolveReferenceDirs(tt.entries, writable)
+			got, err := ResolveReferenceDirs(tt.entries, writable, nil)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want one with %q", err, tt.wantErr)
@@ -74,6 +74,51 @@ func TestResolveReferenceDirs(t *testing.T) {
 			}
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A reference dir must not contain a server secret file (by real path,
+// also one that does not exist yet such as a database's -wal file); one
+// next to it, or above it, is fine.
+func TestResolveReferenceDirs_SensitiveFiles(t *testing.T) {
+	base := t.TempDir()
+	refs := filepath.Join(base, "refs")
+	if err := os.MkdirAll(filepath.Join(refs, "keys"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(refs, "keys", "token.key")
+	if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "token.key")
+	if err := os.WriteFile(outside, []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A secret reached through a symlink that leads into the reference dir.
+	linkDir := filepath.Join(base, "etc")
+	if err := os.Symlink(filepath.Join(refs, "keys"), linkDir); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name      string
+		sensitive []string
+		wantErr   bool
+	}{
+		{"secret inside", []string{key}, true},
+		{"secret through a symlink into it", []string{filepath.Join(linkDir, "token.key")}, true},
+		{"database -wal not created yet", []string{filepath.Join(refs, "gowe.db-wal")}, true},
+		{"secret elsewhere", []string{outside, ""}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ResolveReferenceDirs([]string{refs}, nil, tt.sensitive)
+			if tt.wantErr != (err != nil) {
+				t.Fatalf("err = %v, want error %v", err, tt.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), refs) {
+				t.Errorf("err = %v, want it to name the reference dir", err)
 			}
 		})
 	}
