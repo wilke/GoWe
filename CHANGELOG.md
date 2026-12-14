@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.1](https://github.com/wilke/GoWe/compare/v0.40.0...v0.40.1) (2026-12-13)
+
+
+### Security
+
+* restrict server-host executors to admins ([#422](https://github.com/wilke/GoWe/issues/422)) ([6b22f89](https://github.com/wilke/GoWe/commit/6b22f89ba4a15400269f022b67321002310dddb6))
+
 ## [0.40.0](https://github.com/wilke/GoWe/compare/v0.39.0...v0.40.0) (2026-12-12)
 
 
