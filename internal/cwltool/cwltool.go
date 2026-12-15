@@ -115,12 +115,13 @@ type Config struct {
 	// cwl-runner sets this explicitly to enforce (its standalone default).
 	InputValidation validate.Mode
 
-	// TrustIWDSources accepts any host path as the source of an
-	// InitialWorkDirRequirement container mount (iwdr.StageOptions.TrustSources).
+	// TrustLocalPaths accepts any host path as the source of an
+	// InitialWorkDirRequirement container mount (iwdr.StageOptions.TrustSources),
+	// as the tool's stdin and as a collected output (toolexec.Options.TrustPaths).
 	// Only the standalone cwl-runner sets it; worker and server executors
-	// leave it false, which confines sources to the task's directories and
-	// the job's inputs.
-	TrustIWDSources bool
+	// leave it false, which confines all of them to the task's directories
+	// and the job's inputs.
+	TrustLocalPaths bool
 
 	// Service, when set, starts the tool as a long-running service under
 	// Apptainer (worker --service-mode) and returns at once with
@@ -138,6 +139,11 @@ type Result struct {
 
 	// Service is the running service's handle when Config.Service was set.
 	Service toolexec.ServiceHandle
+
+	// Inputs is the job as the tool ran with it: defaults merged, paths of
+	// InitialWorkDirRequirement entries updated. Outputs may pass these
+	// through.
+	Inputs map[string]any
 }
 
 // ResolveResources validates CWL resource requirements against worker limits
@@ -290,7 +296,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		ExpressionLib:    expressionLib,
 		InplaceUpdate:    inplaceUpdate,
 		LiteralDir:       cfg.LiteralDir,
-		TrustSources:     cfg.TrustIWDSources,
+		TrustSources:     cfg.TrustLocalPaths,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("stage InitialWorkDirRequirement: %w", err)
@@ -396,6 +402,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			SecretEnvVars:     cfg.SecretEnvVars,
 			EnvVars:           cfg.EnvVars,
 			MaskSecrets:       cfg.SecretValues,
+			TrustPaths:        cfg.TrustLocalPaths,
 		})
 
 	case "apptainer":
@@ -444,6 +451,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 
 			ApptainerNoContainall: cfg.ApptainerNoContainall,
 			Service:               cfg.Service,
+			TrustPaths:            cfg.TrustLocalPaths,
 		})
 
 	default:
@@ -478,6 +486,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 
 			InheritHostEnv: cfg.InheritHostEnv,
 			PreserveEnv:    cfg.PreserveEnv,
+			TrustPaths:     cfg.TrustLocalPaths,
 		})
 	}
 
@@ -491,5 +500,6 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		Stdout:   execResult.Stdout,
 		Stderr:   execResult.Stderr,
 		Service:  execResult.Service,
+		Inputs:   mergedInputs,
 	}, nil
 }

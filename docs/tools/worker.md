@@ -39,7 +39,7 @@ gowe-worker [flags]
 | `--apptainer-no-containall` | `false` | Degraded: run Apptainer without `--containall` (`--cleanenv` is kept). WARN at start; registered as label `apptainer_containall=false` |
 | `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none |
 | `--workdir` | `$TMPDIR/gowe-worker` | Local working directory for task execution |
-| `--stage-out` | `local` | Output staging mode (local, file://, http://, https://) |
+| `--stage-out` | `local` | Output staging mode (local, file://, http://, https://). Whatever the destination, an output is staged out only when its real path is inside the task's own directories (task dir, `_tmp`, `_staging`, `_output`) or inside an input of the job; otherwise the task fails (permanent) before anything is staged out, naming the output. A Directory output copied as a tree must not hold a symbolic link leaving them either. See [CWL-Specs](../CWL-Specs.md#322-commandoutputbinding) for the same rule at output collection and for `stdin`/`stdout`/`stderr` |
 | `--poll` | `5s` | Poll interval for checking new tasks |
 | `--stage-mode` | `copy` | File staging mode (`copy`, `symlink`, `reference`) |
 | `--keep-task-dirs` | `false` | Retain task working directories after successful completion (failed tasks are always kept) |

@@ -143,14 +143,20 @@ func checkPlainName(name string) error {
 	return nil
 }
 
-// localDest returns the path for name inside dir, where an entry is about to
-// be written, linked or created. name must be a local relative path; parents
-// below dir that are missing are created, and every existing one must be a
-// real directory, not a symlink. An existing final entry must not be a
-// symlink either, so nothing is placed outside dir.
+// localDest returns the path for an InitialWorkDirRequirement entryname
+// inside dir (LocalDest).
 func localDest(dir, name string) (string, error) {
+	return LocalDest(dir, name, "entryname")
+}
+
+// LocalDest returns the path for name inside dir, where an entry is about to
+// be written, linked or created; what names the value in errors. name must be
+// a local relative path; parents below dir that are missing are created, and
+// every existing one must be a real directory, not a symlink. An existing
+// final entry must not be a symlink either, so nothing is placed outside dir.
+func LocalDest(dir, name, what string) (string, error) {
 	if !filepath.IsLocal(name) {
-		return "", fmt.Errorf("entryname %q must stay inside the working directory", name)
+		return "", fmt.Errorf("%s %q must stay inside the working directory", what, name)
 	}
 	parts := strings.Split(filepath.Clean(name), string(filepath.Separator))
 	cur := dir
@@ -163,18 +169,40 @@ func localDest(dir, name string) (string, error) {
 				return "", fmt.Errorf("create parent dir for %q: %w", name, err)
 			}
 		case err != nil:
-			return "", fmt.Errorf("entryname %q: %w", name, err)
+			return "", fmt.Errorf("%s %q: %w", what, name, err)
 		case fi.Mode()&os.ModeSymlink != 0:
-			return "", fmt.Errorf("entryname %q: %q is a symlink", name, part)
+			return "", fmt.Errorf("%s %q: %q is a symlink", what, name, part)
 		case !fi.IsDir():
-			return "", fmt.Errorf("entryname %q: %q is not a directory", name, part)
+			return "", fmt.Errorf("%s %q: %q is not a directory", what, name, part)
 		}
 	}
 	dest := filepath.Join(dir, filepath.Clean(name))
 	if fi, err := os.Lstat(dest); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("entryname %q: already exists as a symlink", name)
+		return "", fmt.Errorf("%s %q: already exists as a symlink", what, name)
 	}
 	return dest, nil
+}
+
+// TaskScope holds the real paths of a task's own directories (workDir and
+// its "_tmp", "_output" and "_staging" siblings) and of the File/Directory
+// inputs of its job (records, arrays, listings, secondaryFiles).
+type TaskScope struct{ p *sourcePolicy }
+
+// NewTaskScope builds the scope of the task run in workDir with inputs.
+func NewTaskScope(workDir string, inputs map[string]any) *TaskScope {
+	return &TaskScope{p: newSourcePolicy(StageOptions{}, workDir, inputs)}
+}
+
+// Outside reports whether p resolves (symlinks followed) to a real path that
+// is neither inside one of the task's directories nor inside an input of the
+// job. A path that does not resolve (missing, dangling link) is not reported:
+// nothing can be read through it.
+func (s *TaskScope) Outside(p string) bool {
+	real, err := realPath(p)
+	if err != nil {
+		return false
+	}
+	return !withinAny(s.p.taskRoots, real) && !withinAny(s.p.inputRoots, real)
 }
 
 // containerEntryPath validates an absolute entryname used as a mount target

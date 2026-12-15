@@ -219,13 +219,9 @@ func (e *Executor) executeLocal(ctx context.Context, opts *Options) (*Result, er
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin %s: %w", stdinPath, err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -307,14 +303,20 @@ func (e *Executor) executeLocal(ctx context.Context, opts *Options) (*Result, er
 	// Move stdout/stderr from temp files to the workDir after command completion.
 	if stdoutCapture != "" && stdoutTempPath != "" {
 		stdoutFile.Close()
-		stdoutFinalPath := filepath.Join(workDir, stdoutCapture)
+		stdoutFinalPath, err := iwdr.LocalDest(workDir, stdoutCapture, "stdout")
+		if err != nil {
+			return nil, err
+		}
 		if err := moveFile(stdoutTempPath, stdoutFinalPath); err != nil {
 			return nil, fmt.Errorf("move stdout file: %w", err)
 		}
 	}
 	if stderrCapture != "" && stderrTempPath != "" {
 		stderrFile.Close()
-		stderrFinalPath := filepath.Join(workDir, stderrCapture)
+		stderrFinalPath, err := iwdr.LocalDest(workDir, stderrCapture, "stderr")
+		if err != nil {
+			return nil, err
+		}
 		if err := moveFile(stderrTempPath, stderrFinalPath); err != nil {
 			return nil, fmt.Errorf("move stderr file: %w", err)
 		}
@@ -617,13 +619,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin: %w", err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -640,11 +638,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 	stdoutBuf := newTailBuffer(maxLogCapture)
 	var stdoutFile *os.File
 	if stdoutCapture != "" {
-		stdoutPath := filepath.Join(workDir, stdoutCapture)
 		var err error
-		stdoutFile, err = os.Create(stdoutPath)
+		stdoutFile, err = createCapture(workDir, stdoutCapture, "stdout")
 		if err != nil {
-			return nil, fmt.Errorf("create stdout file: %w", err)
+			return nil, err
 		}
 		defer stdoutFile.Close()
 		cmd.Stdout = io.MultiWriter(stdoutFile, stdoutBuf)
@@ -663,11 +660,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 	stderrBuf := newTailBuffer(maxLogCapture)
 	var stderrFile *os.File
 	if stderrCapture != "" {
-		stderrPath := filepath.Join(workDir, stderrCapture)
 		var err error
-		stderrFile, err = os.Create(stderrPath)
+		stderrFile, err = createCapture(workDir, stderrCapture, "stderr")
 		if err != nil {
-			return nil, fmt.Errorf("create stderr file: %w", err)
+			return nil, err
 		}
 		defer stderrFile.Close()
 		cmd.Stderr = io.MultiWriter(stderrFile, stderrBuf)
@@ -958,13 +954,9 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin: %w", err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -981,11 +973,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	stdoutBuf := newTailBuffer(maxLogCapture)
 	var stdoutFile *os.File
 	if stdoutCapture != "" {
-		stdoutPath := filepath.Join(workDir, stdoutCapture)
 		var err error
-		stdoutFile, err = os.Create(stdoutPath)
+		stdoutFile, err = createCapture(workDir, stdoutCapture, "stdout")
 		if err != nil {
-			return nil, fmt.Errorf("create stdout file: %w", err)
+			return nil, err
 		}
 		defer stdoutFile.Close()
 		cmd.Stdout = io.MultiWriter(stdoutFile, stdoutBuf)
@@ -1004,11 +995,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	stderrBuf := newTailBuffer(maxLogCapture)
 	var stderrFile *os.File
 	if stderrCapture != "" {
-		stderrPath := filepath.Join(workDir, stderrCapture)
 		var err error
-		stderrFile, err = os.Create(stderrPath)
+		stderrFile, err = createCapture(workDir, stderrCapture, "stderr")
 		if err != nil {
-			return nil, fmt.Errorf("create stderr file: %w", err)
+			return nil, err
 		}
 		defer stderrFile.Close()
 		cmd.Stderr = io.MultiWriter(stderrFile, stderrBuf)

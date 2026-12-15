@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/me/gowe/internal/execution"
+	"github.com/me/gowe/internal/iwdr"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
@@ -35,6 +36,11 @@ type outputStager struct {
 
 	// shockDest: the outputs go to a shock:// output destination.
 	shockDest bool
+
+	// scope: the task's own directories and the inputs of the job the tool
+	// ran with. Under any other destination an output must resolve inside
+	// it (outsideScope). Nil: only the task's own directories count.
+	scope *iwdr.TaskScope
 
 	// roots: the real paths of the task's own directories (taskRoots),
 	// computed on first use under a shock:// destination.
@@ -108,6 +114,148 @@ func (s *outputStager) inTaskDirs(p string) bool {
 // does not take: its real path is outside the task's own directories.
 func (s *outputStager) refuseOutside(kind, rel string) {
 	s.refused = append(s.refused, fmt.Sprintf("stage-out: %s output %s resolves outside the task's own directories; a shock:// output_destination takes only what the task produced or staged in", kind, rel))
+}
+
+// outsideScope reports whether p resolves (symbolic links followed) outside
+// the task's own directories and is not an input of the job. A path that
+// does not resolve is not reported: its stage-out fails on its own.
+func (s *outputStager) outsideScope(p string) bool {
+	if s.scope != nil {
+		return s.scope.Outside(p)
+	}
+	if _, err := filepath.EvalSymlinks(p); err != nil {
+		return false
+	}
+	return !s.inTaskDirs(p)
+}
+
+// refuseOutsideScope records an output (destination rel) that is staged
+// out nowhere: it resolves outside the task's own directories and is not an
+// input of the job (outsideScope).
+func (s *outputStager) refuseOutsideScope(kind, rel string) {
+	s.refused = append(s.refused, fmt.Sprintf("stage-out: %s output %s resolves outside the task's own directories and is not an input of the task", kind, rel))
+}
+
+// refuseFile records a File output (destination rel, source src) that is
+// not staged out, and reports whether it did: under a shock:// destination
+// refuseShockFile, under any other one a File outside the scope.
+func (s *outputStager) refuseFile(src, rel string) bool {
+	if s.shockDest {
+		return s.refuseShockFile(src, rel)
+	}
+	if s.outsideScope(src) {
+		s.refuseOutsideScope("File", rel)
+		return true
+	}
+	return false
+}
+
+// linkOutsideScope returns the first symbolic link below dir (not followed
+// during the walk) that resolves outside the scope, or "" when there is
+// none: a Directory copied as a tree (no listing) would copy its target.
+func (s *outputStager) linkOutsideScope(dir string) (string, error) {
+	var found string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 && s.outsideScope(p) {
+			found = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}
+
+// refuseDirectory records a Directory output (local path p, destination
+// rel) that is not staged out, and reports whether it did, under a
+// destination other than shock://: a Directory outside the scope, or one
+// copied as a tree (no listing, inside the output directory) holding a
+// symbolic link outside the scope.
+func (s *outputStager) refuseDirectory(p, rel string, hasListing bool) bool {
+	if s.outsideScope(p) {
+		s.refuseOutsideScope("Directory", rel)
+		return true
+	}
+	if hasListing || !s.insideOutDir(p) {
+		return false
+	}
+	link, err := s.linkOutsideScope(p)
+	switch {
+	case err != nil:
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %v", rel, err))
+		return true
+	case link != "":
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %s is a symbolic link that resolves outside the task's own directories and is not an input of the task", rel, link))
+		return true
+	}
+	return false
+}
+
+// precheck runs over all outputs before the first stage-out and records
+// every refusal: precheckShock under a shock:// destination, else
+// precheckScope.
+func (s *outputStager) precheck(v any) {
+	if s.shockDest {
+		s.precheckShock(v, "")
+		return
+	}
+	s.precheckScope(v, "")
+}
+
+// precheckScope records every File (Directory listings and secondaryFiles
+// included) and Directory output that a destination other than shock://
+// does not take (refuseFile, refuseDirectory).
+func (s *outputStager) precheckScope(v any, destSubPath string) {
+	switch val := v.(type) {
+	case map[string]any:
+		switch class, _ := val["class"].(string); class {
+		case "File":
+			if p, ok := val["path"].(string); ok && p != "" {
+				src := filepath.Clean(p)
+				basename, _ := val["basename"].(string)
+				s.refuseFile(src, s.relPath(src, destSubPath, basename))
+			}
+			if secFiles, ok := val["secondaryFiles"].([]any); ok {
+				for _, sf := range secFiles {
+					s.precheckScope(sf, destSubPath)
+				}
+			}
+			return
+		case "Directory":
+			basename, _ := val["basename"].(string)
+			childSubPath := destSubPath
+			if basename != "" {
+				childSubPath = path.Join(destSubPath, basename)
+			}
+			hasListing := false
+			switch listing := val["listing"].(type) {
+			case []any:
+				hasListing = true
+				s.precheckScope(listing, childSubPath)
+			case []map[string]any:
+				hasListing = true
+				s.precheckScope(listing, childSubPath)
+			}
+			if p, _ := val["path"].(string); p != "" {
+				p = filepath.Clean(p)
+				s.refuseDirectory(p, s.relPath(p, destSubPath, basename), hasListing)
+			}
+			return
+		}
+		for _, item := range val {
+			s.precheckScope(item, destSubPath)
+		}
+	case []any:
+		for _, item := range val {
+			s.precheckScope(item, destSubPath)
+		}
+	case []map[string]any:
+		for _, item := range val {
+			s.precheckScope(item, destSubPath)
+		}
+	}
 }
 
 // refuseShockFile records a File output (destination rel, source src) a
@@ -362,8 +510,9 @@ func (s *outputStager) stageFilePath(val map[string]any, p, destSubPath string) 
 		return
 	}
 	// Under a shock:// destination only what lies in the task's own
-	// directories is uploaded (precheckShock finds this before any upload).
-	if s.shockDest && s.refuseShockFile(src, rel) {
+	// directories is uploaded, under any other one only what lies there or
+	// is an input of the job (precheck finds this before any stage-out).
+	if s.refuseFile(src, rel) {
 		return
 	}
 
@@ -455,6 +604,9 @@ func (s *outputStager) stageDirectory(val map[string]any, destSubPath string) {
 	p = filepath.Clean(p)
 	if s.shockDest {
 		s.stageShockDirectory(val, p, destSubPath, basename, hasListing, failedBefore)
+		return
+	}
+	if s.refuseDirectory(p, s.relPath(p, destSubPath, basename), hasListing) {
 		return
 	}
 	// Only directories produced inside the task output directory are staged
