@@ -332,6 +332,11 @@ gowe-worker --server http://localhost:8080 --runtime apptainer \
 | `--shared-path-map` | `""` | Path mapping: `host1=local1:host2=local2` |
 | `--shared-stage-out-dir` | `""` | Shared filesystem stage-out directory |
 
+Files uploaded to a server with `--upload-backend local` live in the server's upload directory, which the server keeps
+private to its own Unix account (mode 0700, and a 0700 folder per upload). A worker that reads such uploads as
+`file://` inputs from a shared file system must run under the server's Unix account (same uid); under another account
+the stage-in of an upload fails with a permission error.
+
 ## Examples
 
 ### Basic worker

@@ -4,6 +4,15 @@ Version-specific operator guidance. Routine upgrades (stop server, replace binar
 restart) need no special steps — schema migrations run automatically at startup. Entries
 below cover the exceptions.
 
+## 0.40.x → next
+
+- **Behaviour change**: with `--upload-backend local` the upload directory (`--upload-local-dir`) is restricted to
+  the server's Unix account (mode 0700) and each upload gets its own 0700 folder; the server refuses to start when the
+  directory (symbolic links resolved) is not a directory owned by its account. Workers that read uploads as `file://`
+  inputs from a shared file system must run under the server's Unix account (same uid).
+- **Behaviour change**: `GET /api/v1/files/download` serves non-admins only their own uploads and outputs of a
+  submission they may read (with `submission_id`); see [server.md](tools/server.md#get-apiv1filesdownload).
+
 ## 0.32.x → next
 
 GoWe-issued service tokens give programs such as the model router an identity of their own (`<name>@service.gowe`;

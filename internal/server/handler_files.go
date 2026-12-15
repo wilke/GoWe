@@ -520,8 +520,8 @@ type downloadGrant struct {
 //     one of its outputs (submission or task outputs) or lies below an
 //     output Directory, and whose outermost task-named ancestor (<task id>,
 //     or its _output, _staging, _tmp siblings; taskDirOf) is a directory,
-//     not a link, of one of the submission tree's tasks; that directory
-//     becomes the root. Only a directory at or below an
+//     not a link, of one of the submission tree's tasks or of a task of
+//     another submission they may read; that directory becomes the root. Only a directory at or below an
 //     output Directory or an upload folder is listed.
 func (s *Server) downloadGrant(ctx context.Context, uc *UserContext, path, submissionID string) (*downloadGrant, error) {
 	if uc == nil || uc.User == nil {
@@ -583,7 +583,7 @@ func (s *Server) downloadGrant(ctx context.Context, uc *UserContext, path, submi
 	if !ok {
 		return nil, nil
 	}
-	dir, err := s.taskDirOf(ctx, path, sub.ID, taskIDs)
+	dir, err := s.taskDirOf(ctx, uc, path, sub.ID, taskIDs)
 	if err != nil || dir == "" {
 		return nil, err
 	}
@@ -652,12 +652,12 @@ var taskDirSuffixes = []string{"", "_output", "_staging", "_tmp"}
 
 // taskDirOf returns the outermost directory at or above path named like a
 // task's own directory (taskDirSuffixes), when that task belongs to the
-// submission tree of top ("" otherwise). Outermost, so that whatever a
-// tool can create in its directory, links named like a task directory
-// included, lies below the returned directory. taskIDs are the tasks of top
-// itself; another name is looked up only when it has the scheduler's task
-// id form.
-func (s *Server) taskDirOf(ctx context.Context, path, top string, taskIDs map[string]bool) (string, error) {
+// submission tree of top or to a submission the caller uc may read ("" otherwise).
+// Outermost, so that whatever a tool can create in its directory, links
+// named like a task directory included, lies below the returned directory.
+// taskIDs are the tasks of top itself; another name is looked up only when
+// it has the scheduler's task id form, and at most maxTaskLookups times.
+func (s *Server) taskDirOf(ctx context.Context, uc *UserContext, path, top string, taskIDs map[string]bool) (string, error) {
 	var dirs []string
 	for p := path; ; p = filepath.Dir(p) {
 		dirs = append(dirs, p)
@@ -665,6 +665,7 @@ func (s *Server) taskDirOf(ctx context.Context, path, top string, taskIDs map[st
 			break
 		}
 	}
+	lookups := 0
 	for i := len(dirs) - 1; i >= 0; i-- {
 		name := filepath.Base(dirs[i])
 		for _, suffix := range taskDirSuffixes {
@@ -675,8 +676,11 @@ func (s *Server) taskDirOf(ctx context.Context, path, top string, taskIDs map[st
 			if taskIDs[id] {
 				return dirs[i], nil
 			}
-			if !strings.HasPrefix(id, "task_") {
+			if !isTaskIDForm(id) {
 				continue
+			}
+			if lookups++; lookups > maxTaskLookups {
+				return "", nil
 			}
 			t, err := s.store.GetTask(ctx, id)
 			if err != nil {
@@ -685,17 +689,51 @@ func (s *Server) taskDirOf(ctx context.Context, path, top string, taskIDs map[st
 			if t == nil {
 				continue
 			}
-			// The outermost task directory decides: another tree's
-			// directory is never entered.
+			// The outermost task directory decides: a directory of a task
+			// the caller may not read is never entered.
 			in, err := s.taskInTree(ctx, t, top)
-			if err != nil || !in {
+			if err != nil {
 				return "", err
+			}
+			if !in {
+				// An output passed through from another submission of
+				// the caller (an earlier one, say).
+				sub, err := s.store.GetSubmission(ctx, t.SubmissionID)
+				if err != nil || sub == nil || !requireSubmissionAccess(sub, uc) {
+					return "", err
+				}
 			}
 			return dirs[i], nil
 		}
 	}
 	return "", nil
 }
+
+// isTaskIDForm reports whether id has the scheduler's task id form:
+// "task_" and a UUID in lower case.
+func isTaskIDForm(id string) bool {
+	u, ok := strings.CutPrefix(id, "task_")
+	if !ok || len(u) != 36 {
+		return false
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// maxTaskLookups bounds the task lookups of one download check.
+const maxTaskLookups = 8
 
 // maxTreeDepth bounds the walk up a submission tree.
 const maxTreeDepth = 64
