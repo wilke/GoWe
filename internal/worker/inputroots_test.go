@@ -125,3 +125,38 @@ func TestPrepareCWLJob_InputOutsideRoots(t *testing.T) {
 		t.Errorf("cfg.InputRoots = %v, want the worker's roots", cj.cfg.InputRoots)
 	}
 }
+
+// With input roots set, a local path or location in a worker task's job
+// must be absolute: it is not resolved against the tool's directory (which
+// is not where later steps would open it). Without roots nothing changes.
+func TestPrepareCWLJob_RelativeLocalInput(t *testing.T) {
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(data, "x.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := map[string]any{
+		"cwlVersion": "v1.2", "class": "CommandLineTool", "baseCommand": "true",
+		"inputs":  map[string]any{"f": map[string]any{"type": "File"}},
+		"outputs": map[string]any{},
+	}
+	for name, f := range map[string]map[string]any{
+		"path":              {"class": "File", "path": "x.txt"},
+		"location":          {"class": "File", "location": "x.txt"},
+		"file location":     {"class": "File", "location": "file:x.txt"},
+		"secondary file":    {"class": "File", "path": filepath.Join(data, "x.txt"), "secondaryFiles": []any{map[string]any{"class": "File", "path": "x.txt"}}},
+		"missing below dir": {"class": "File", "path": "sub/missing.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := quietWorker(t)
+			w.parser = parser.New(slog.Default())
+			w.inputRoots = toolexec.NewInputRoots(w.workDir, data)
+			taskDir := filepath.Join(w.workDir, "task_1")
+			task := &model.Task{ID: "task_1", StepInstanceID: "si_1", Tool: tool, Job: map[string]any{"f": f},
+				RuntimeHints: &model.RuntimeHints{CWLDir: data}}
+			_, err := w.prepareCWLJob(context.Background(), task, taskDir, GPUConfig{})
+			if err == nil || !strings.Contains(err.Error(), "input f") || !strings.Contains(err.Error(), "not absolute") {
+				t.Fatalf("err = %v, want the relative-path refusal naming input f", err)
+			}
+		})
+	}
+}

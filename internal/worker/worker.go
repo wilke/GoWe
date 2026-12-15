@@ -1896,8 +1896,16 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 
 	// Rematerialize file literals in job inputs if paths don't exist locally.
+	// With input roots, job paths must be absolute (toolexec.CheckJobInputs),
+	// so literals go below the absolute task dir even with a relative --workdir.
+	literalBase := taskDir
+	if len(w.inputRoots) > 0 {
+		if abs, err := filepath.Abs(taskDir); err == nil {
+			literalBase = abs
+		}
+	}
 	for k, v := range task.Job {
-		if rematerialized, err := fileliteral.RematerializeRecursive(v, taskDir); err != nil {
+		if rematerialized, err := fileliteral.RematerializeRecursive(v, literalBase); err != nil {
 			w.logger.Warn("rematerialize file literal", "input", k, "error", err)
 		} else {
 			task.Job[k] = rematerialized
@@ -1996,7 +2004,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	// Local inputs must lie below the worker's input roots (when set)
 	// before stage-in reads or links any of them.
 	for k, v := range job {
-		if err := toolexec.CheckLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
+		if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
 			return nil, err
 		}
 	}
@@ -2021,7 +2029,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		}
 		// The companions just resolved, before loadContents reads any file.
 		for k, v := range job {
-			if err := toolexec.CheckLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
+			if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
 				return nil, err
 			}
 		}

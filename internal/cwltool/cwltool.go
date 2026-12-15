@@ -292,6 +292,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		InplaceUpdate:    inplaceUpdate,
 		LiteralDir:       cfg.LiteralDir,
 		TrustSources:     cfg.TrustIWDSources,
+		CheckSource:      iwdSourceCheck(cfg.InputRoots),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("stage InitialWorkDirRequirement: %w", err)
@@ -495,4 +496,13 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		Stderr:   execResult.Stderr,
 		Service:  execResult.Service,
 	}, nil
+}
+
+// iwdSourceCheck returns the InitialWorkDirRequirement source check for the
+// worker's input roots (toolexec.CheckInputPath); nil without roots.
+func iwdSourceCheck(roots []string) func(string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	return func(p string) error { return toolexec.CheckInputPath(p, roots) }
 }

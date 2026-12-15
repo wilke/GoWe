@@ -76,12 +76,24 @@ func CheckLocalInputs(inputID string, v any, roots []string, baseDir string) err
 	if len(roots) == 0 {
 		return nil
 	}
-	return checkLocalValue(inputID, v, roots, baseDir, false)
+	return checkLocalValue(inputID, v, roots, baseDir, false, false)
+}
+
+// CheckJobInputs is CheckLocalInputs for the job of a worker task, whose
+// local paths the server always sends absolute: with roots, a local path or
+// location that is not absolute is refused as well, instead of being
+// resolved against a directory other than the one later code opens it in.
+// No roots: nothing is checked.
+func CheckJobInputs(inputID string, v any, roots []string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	return checkLocalValue(inputID, v, roots, "", false, true)
 }
 
 // checkLocalValue is CheckLocalInputs; fileEntry marks v as an entry of a
-// listing or secondaryFiles.
-func checkLocalValue(inputID string, v any, roots []string, baseDir string, fileEntry bool) error {
+// listing or secondaryFiles; requireAbs refuses a relative local path.
+func checkLocalValue(inputID string, v any, roots []string, baseDir string, fileEntry, requireAbs bool) error {
 	switch val := v.(type) {
 	case map[string]any:
 		class, _ := val["class"].(string)
@@ -103,6 +115,9 @@ func checkLocalValue(inputID string, v any, roots []string, baseDir string, file
 					continue
 				}
 				if !filepath.IsAbs(p) {
+					if requireAbs {
+						return fmt.Errorf("input %s: local %s %q is not absolute (a worker with --input-root accepts only absolute local paths)", inputID, key, s)
+					}
 					if baseDir != "" {
 						p = filepath.Join(baseDir, p)
 					} else if abs, err := filepath.Abs(p); err == nil {
@@ -116,13 +131,13 @@ func checkLocalValue(inputID string, v any, roots []string, baseDir string, file
 		}
 		for k, nested := range val {
 			entries := fileObj && (k == "listing" || k == "secondaryFiles")
-			if err := checkLocalValue(inputID+"."+k, nested, roots, baseDir, entries); err != nil {
+			if err := checkLocalValue(inputID+"."+k, nested, roots, baseDir, entries, requireAbs); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for i, item := range val {
-			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir, fileEntry); err != nil {
+			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir, fileEntry, requireAbs); err != nil {
 				return err
 			}
 		}
