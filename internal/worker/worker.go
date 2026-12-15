@@ -1996,7 +1996,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	// Local inputs must lie below the worker's input roots (when set)
 	// before stage-in reads or links any of them.
 	for k, v := range job {
-		if err := checkLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
+		if err := toolexec.CheckLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 			return nil, err
 		}
 	}
@@ -2021,7 +2021,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		}
 		// The companions just resolved, before loadContents reads any file.
 		for k, v := range job {
-			if err := checkLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
+			if err := toolexec.CheckLocalInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 				return nil, err
 			}
 		}

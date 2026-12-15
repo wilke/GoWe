@@ -209,3 +209,33 @@ func tailSuffix(s string, n int) string {
 	}
 	return s[len(s)-n:]
 }
+
+// TestApptainerLaunch_ImageDirForms checks that an operator's --image-dir
+// that is relative (with "..") or contains white space still resolves a
+// relative .sif name, launched as an absolute path below that directory.
+func TestApptainerLaunch_ImageDirForms(t *testing.T) {
+	spaced := filepath.Join(t.TempDir(), "my images")
+	if err := os.Mkdir(spaced, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relDir, err := filepath.Rel(cwd, t.TempDir())
+	if err != nil || !strings.HasPrefix(relDir, "..") {
+		t.Skipf("no relative path with .. to a temp dir: %q, %v", relDir, err)
+	}
+	for _, imageDir := range []string{spaced, relDir} {
+		t.Run(imageDir, func(t *testing.T) {
+			args, _ := runFakeApptainer(t, func(o *Options) {
+				o.DockerImage = "x.sif"
+				o.ImageDir = imageDir
+			})
+			want, _ := filepath.Abs(filepath.Join(imageDir, "x.sif"))
+			if indexOf(args, want) < 0 {
+				t.Errorf("image %q not launched: %q", want, args)
+			}
+		})
+	}
+}

@@ -22,9 +22,9 @@ import (
 // ResolveApptainerImage resolves a DockerRequirement image name for Apptainer.
 // If the image ends with ".sif", it is treated as a local SIF file:
 //   - Absolute paths are used as-is.
-//   - Relative paths are resolved against imageDir (from --image-dir flag)
-//     and must stay below it, also with symlinks resolved; without imageDir
-//     a relative path is refused.
+//   - Relative paths are resolved against imageDir (from --image-dir flag,
+//     made absolute) and must stay below it, also with symlinks resolved;
+//     without imageDir a relative path is refused.
 //
 // Non-.sif images are prefixed with "docker://" for registry pulls. Every
 // reference must pass runtimearg.Image. A missing file is not an error here
@@ -41,6 +41,10 @@ func ResolveApptainerImage(dockerImage, imageDir string) (string, error) {
 	}
 	if imageDir == "" {
 		return "", fmt.Errorf("container image %q is a relative .sif path: the worker needs --image-dir to resolve it", dockerImage)
+	}
+	imageDir, err := filepath.Abs(imageDir)
+	if err != nil {
+		return "", fmt.Errorf("container image %q: image dir: %w", dockerImage, err)
 	}
 	p := filepath.Join(imageDir, dockerImage)
 	real, err := filepath.EvalSymlinks(p)
@@ -477,7 +481,8 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			if strings.HasPrefix(hostPath, volumeMountPoint+"/") {
 				continue // Already accessible via the named volume.
 			}
-			if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+			// The resolved host path is what gets mounted: check that one.
+			if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
 				return nil, fmt.Errorf("input mount: %w", err)
 			}
 			// Out-of-volume files: use host path translation.
@@ -560,7 +565,8 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 		// Mount input files that are outside working directory.
 		mounts := CollectInputMounts(inputs)
 		for containerPath, hostPath := range mounts {
-			if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+			// The resolved host path is what gets mounted: check that one.
+			if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
 				return nil, fmt.Errorf("input mount: %w", err)
 			}
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
@@ -851,7 +857,8 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Use --mount instead of --bind to handle colons in paths.
 	mounts := CollectInputMounts(inputs)
 	for containerPath, hostPath := range mounts {
-		if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+		// The resolved host path is what gets mounted: check that one.
+		if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
 			return nil, fmt.Errorf("input mount: %w", err)
 		}
 		mountArgs, err := apptainerMount(hostPath, containerPath, "ro")
@@ -958,8 +965,11 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 		}
 	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
-	if err := runtimearg.Image(resolvedImage); err != nil {
-		return nil, err
+	// The submitted reference passed runtimearg.Image in the resolution; the
+	// resolved path may hold the operator's --image-dir (white space
+	// allowed), so only the option form is refused here.
+	if strings.HasPrefix(resolvedImage, "-") {
+		return nil, fmt.Errorf("container image %q starts with '-'", resolvedImage)
 	}
 	apptainerArgs = append(apptainerArgs, resolvedImage)
 

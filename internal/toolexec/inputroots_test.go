@@ -101,3 +101,51 @@ func TestContainerLaunch_InputOutsideRootsRefused(t *testing.T) {
 		t.Errorf("input below the roots not mounted: %q", args)
 	}
 }
+
+func TestCheckLocalInputs(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	roots := NewInputRoots(root)
+	in := filepath.Join(root, "a.txt")
+	out := filepath.Join(outside, "b.txt")
+	tests := []struct {
+		name string
+		v    any
+		ok   bool
+	}{
+		{"file path inside", map[string]any{"class": "File", "path": in}, true},
+		{"file location inside", map[string]any{"class": "File", "location": "file://" + in}, true},
+		{"remote location", map[string]any{"class": "File", "location": "https://example.org/b.txt"}, true},
+		{"literal", map[string]any{"class": "File", "location": "_:lit", "contents": "x"}, true},
+		{"file path outside", map[string]any{"class": "File", "path": out}, false},
+		{"file location outside", map[string]any{"class": "File", "location": "file://" + out}, false},
+		{"secondary file outside", map[string]any{"class": "File", "path": in,
+			"secondaryFiles": []any{map[string]any{"class": "File", "path": out}}}, false},
+		{"listing entry outside", map[string]any{"class": "Directory", "basename": "d",
+			"listing": []any{map[string]any{"class": "File", "location": out}}}, false},
+		{"listing entry without class outside", map[string]any{"class": "Directory", "basename": "d",
+			"listing": []any{map[string]any{"path": out, "basename": "x"}}}, false},
+		{"nested listing entry without class outside", map[string]any{"class": "Directory", "basename": "d",
+			"listing": []any{map[string]any{"basename": "e", "listing": []any{map[string]any{"location": "file://" + out}}}}}, false},
+		{"secondary file without class outside", map[string]any{"class": "File", "path": in,
+			"secondaryFiles": []any{map[string]any{"class": "file", "path": out}}}, false},
+		{"record field named path", map[string]any{"path": out, "listing": []any{map[string]any{"path": out}}}, true},
+		{"record field outside", map[string]any{"r": []any{map[string]any{"class": "Directory", "path": outside}}}, false},
+		{"relative path below base", map[string]any{"class": "File", "path": "a.txt"}, true},
+		{"relative path leaving base", map[string]any{"class": "File", "path": "../" + filepath.Base(outside) + "/b.txt"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckLocalInputs("x", tt.v, roots, root)
+			if (err == nil) != tt.ok {
+				t.Fatalf("err = %v, want ok %v", err, tt.ok)
+			}
+			if err != nil && (!errors.Is(err, ErrInputOutsideRoots) || !strings.HasPrefix(err.Error(), "input x")) {
+				t.Errorf("error %q must name the input and wrap ErrInputOutsideRoots", err)
+			}
+			if err := CheckLocalInputs("x", tt.v, nil, root); err != nil {
+				t.Errorf("no roots: %v", err)
+			}
+		})
+	}
+}

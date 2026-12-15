@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
+
+	"github.com/me/gowe/pkg/cwl"
 )
 
 // ErrInputOutsideRoots is wrapped by the error for a local input path that
@@ -59,4 +62,70 @@ func belowRoot(path string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+// CheckLocalInputs checks every local path of the File and Directory
+// objects in v (records, arrays, listings and secondaryFiles at any depth;
+// "path" and a file:// or scheme-less "location") against roots
+// (CheckInputPath). Every entry of a listing or secondaryFiles counts as a
+// File or Directory object whatever its class, as stage-in treats it. A
+// relative path is taken below baseDir (the tool's directory, as
+// loadContents resolves it), else the current directory. No roots: nothing
+// is checked.
+func CheckLocalInputs(inputID string, v any, roots []string, baseDir string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	return checkLocalValue(inputID, v, roots, baseDir, false)
+}
+
+// checkLocalValue is CheckLocalInputs; fileEntry marks v as an entry of a
+// listing or secondaryFiles.
+func checkLocalValue(inputID string, v any, roots []string, baseDir string, fileEntry bool) error {
+	switch val := v.(type) {
+	case map[string]any:
+		class, _ := val["class"].(string)
+		fileObj := fileEntry || class == "File" || class == "Directory"
+		if fileObj {
+			for _, key := range []string{"path", "location"} {
+				s, _ := val[key].(string)
+				if s == "" || strings.HasPrefix(s, "_:") { // literal: written by the worker
+					continue
+				}
+				p := s
+				if key == "location" {
+					var scheme string
+					if scheme, p = cwl.ParseLocationScheme(s); scheme != cwl.SchemeFile && scheme != "" {
+						continue
+					}
+				}
+				if p == "" {
+					continue
+				}
+				if !filepath.IsAbs(p) {
+					if baseDir != "" {
+						p = filepath.Join(baseDir, p)
+					} else if abs, err := filepath.Abs(p); err == nil {
+						p = abs
+					}
+				}
+				if err := CheckInputPath(p, roots); err != nil {
+					return fmt.Errorf("input %s: %w", inputID, err)
+				}
+			}
+		}
+		for k, nested := range val {
+			entries := fileObj && (k == "listing" || k == "secondaryFiles")
+			if err := checkLocalValue(inputID+"."+k, nested, roots, baseDir, entries); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, item := range val {
+			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir, fileEntry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

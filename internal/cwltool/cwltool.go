@@ -87,7 +87,7 @@ type Config struct {
 	OutDir                string               // Output directory for resolved output paths
 	RemoveDefaultListings bool                 // Remove listings when loadListing is default (for worker/executor mode)
 	ExtraBinds            []toolexec.ExtraBind // Extra bind mounts for containers (pre-staged datasets, admin paths)
-	InputRoots            []string             // Allow-list for input mounts (toolexec.NewInputRoots); empty = none
+	InputRoots            []string             // Allow-list for local inputs and input mounts (toolexec.NewInputRoots); empty = none
 	SecretEnvVars         map[string]string    // Secret env vars injected into containers (never logged, delivered via cmd.Env not argv)
 	EnvVars               map[string]string    // Non-secret env vars injected into containers
 	PreserveEnv           []string             // Host env var names local tools may inherit besides the allow-list
@@ -224,7 +224,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 	}
 
 	// Merge tool input defaults with resolved inputs.
-	mergedInputs, err := mergeToolDefaults(tool, resolvedInputs, cfg.CWLDir, cfg.LiteralDir)
+	mergedInputs, err := mergeToolDefaults(tool, resolvedInputs, cfg.CWLDir, cfg.LiteralDir, cfg.InputRoots)
 	if err != nil {
 		return nil, fmt.Errorf("process inputs: %w", err)
 	}

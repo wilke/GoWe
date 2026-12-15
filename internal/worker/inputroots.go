@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/pkg/cwl"
@@ -50,59 +49,4 @@ func workerInputRoots(cfg Config, extraBinds []toolexec.ExtraBind, datasets map[
 	roots := toolexec.NewInputRoots(dirs...)
 	logger.Info("local job inputs confined to input roots", "roots", roots)
 	return roots, nil
-}
-
-// checkLocalInputs checks every local path of the File and Directory
-// objects in v (records, arrays, listings and secondaryFiles at any depth;
-// "path" and a file:// or scheme-less "location") against roots
-// (toolexec.CheckInputPath). A relative path is taken below baseDir (the
-// tool's directory, as loadContents resolves it), else the worker's
-// current directory. No roots: nothing is checked.
-func checkLocalInputs(inputID string, v any, roots []string, baseDir string) error {
-	if len(roots) == 0 {
-		return nil
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		if class, _ := val["class"].(string); class == "File" || class == "Directory" {
-			for _, key := range []string{"path", "location"} {
-				s, _ := val[key].(string)
-				if s == "" || strings.HasPrefix(s, "_:") { // literal: written by the worker
-					continue
-				}
-				p := s
-				if key == "location" {
-					var scheme string
-					if scheme, p = cwl.ParseLocationScheme(s); scheme != cwl.SchemeFile && scheme != "" {
-						continue
-					}
-				}
-				if p == "" {
-					continue
-				}
-				if !filepath.IsAbs(p) {
-					if baseDir != "" {
-						p = filepath.Join(baseDir, p)
-					} else if abs, err := filepath.Abs(p); err == nil {
-						p = abs
-					}
-				}
-				if err := toolexec.CheckInputPath(p, roots); err != nil {
-					return fmt.Errorf("input %s: %w", inputID, err)
-				}
-			}
-		}
-		for k, nested := range val {
-			if err := checkLocalInputs(inputID+"."+k, nested, roots, baseDir); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for i, item := range val {
-			if err := checkLocalInputs(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
