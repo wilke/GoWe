@@ -73,7 +73,7 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-backend` | `""` | Enable file upload proxy: `shock`, `s3`, `local` |
 | `--upload-max-size` | `1073741824` (1 GB) | Maximum upload size in bytes, for the file proxy and for web UI workspace uploads (oversized bodies get 413) |
-| `--upload-local-dir` | `""` | Local directory for file uploads. Must be a directory (not a symbolic link) owned by the server account; the server restricts it to that account (0700) and gives each upload its own 0700 folder naming the uploader, so only the server account (and processes of the same uid, such as workers run as that user) can read uploads |
+| `--upload-local-dir` | `""` | Local directory for file uploads (created if missing). Must be, symbolic links resolved, a directory owned by the server account, checked at start-up (the server refuses to start otherwise); the server restricts it to that account (0700) and gives each upload its own 0700 folder naming the uploader, so only the server account (and processes of the same uid, such as workers run as that user) can read uploads |
 | `--upload-download-dirs` | `""` | Comma-separated directories allowed for file download |
 
 **S3 backend flags:**
@@ -1573,7 +1573,7 @@ What a caller may read:
 - A server admin: any file below a download directory, and a listing of any directory there.
 - Anyone else (the anonymous user and service identities included, each as its own user):
   - their own local uploads (`--upload-backend local`): the folder of each upload records the uploader, and that folder may be listed. Uploads made before this rule (folders without an uploader) are readable by admins only.
-  - with `submission_id` naming a submission they may read (their own): a location that is one of its outputs (submission outputs, or outputs of its tasks) or lies below an output `Directory`, and that lies in the directory of a task of the submission or of one of its child submissions (`<task id>`, or its `_output`, `_staging`, `_tmp` siblings: worker and server executor task directories, stage-out directories). Only a directory at or below an output `Directory` may be listed.
+  - with `submission_id` naming a submission they may read (their own): a location that is one of its outputs (submission outputs, or outputs of its tasks) or lies below an output `Directory`, and whose outermost ancestor named like a task directory (`<task id>`, or its `_output`, `_staging`, `_tmp` siblings: worker and server executor task directories, stage-out directories) is the directory, not a symbolic link, of a task of the submission or of one of its child submissions (another task's directory there refuses the request). Only a directory at or below an output `Directory` may be listed.
 
 Anything else is `403 DOWNLOAD_FORBIDDEN`. The path is opened through `os.Root` at the granted directory (the upload folder, the task directory, or for admins the download directory), so a symbolic link never leads out of it; only regular files are served, and FIFOs or devices are refused. `gowe run` sends `submission_id` when it downloads outputs; an older `gowe` does not, so its output download is refused for non-admins and it falls back to the local path.
 

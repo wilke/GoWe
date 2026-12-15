@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -110,6 +112,27 @@ func TestDownloadFile_PerCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Links named like a task directory of the tree, inside another task
+	// directory of the tree (not itself a download directory).
+	work := filepath.Join(base, "work")
+	linkDir := filepath.Join(work, "task_a2", "x")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stageLink, upLink := filepath.Join(linkDir, "task_a1_tmp"), filepath.Join(linkDir, "task_a1_output")
+	if err := os.Symlink(stage, stageLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(uploads, upLink); err != nil {
+		t.Fatal(err)
+	}
+	bobUpRel, _ := filepath.Rel(uploads, strings.TrimPrefix(bobUp, "file://"))
+	// The same, with the task's own directory in a download directory.
+	stageLink2 := filepath.Join(stage, "task_a1", "task_a1_tmp")
+	if err := os.Symlink(stage, stageLink2); err != nil {
+		t.Fatal(err)
+	}
+
 	now := time.Now().UTC()
 	seed := func(id, owner, parentTask string, outputs map[string]any, taskIDs ...string) {
 		t.Helper()
@@ -138,8 +161,11 @@ func TestDownloadFile_PerCaller(t *testing.T) {
 		"res":   map[string]any{"class": "Directory", "location": "file://" + outDir},
 		"child": dlFile(childOut),
 		// An output naming another user's file is not a grant.
-		"foreign": dlFile(bobOut),
-	}, "task_a1", "task_proxy_a")
+		"foreign":    dlFile(bobOut),
+		"stage_link": map[string]any{"class": "Directory", "location": "file://" + stageLink},
+		"up_link":    map[string]any{"class": "Directory", "location": "file://" + upLink},
+		"own_link":   map[string]any{"class": "Directory", "location": "file://" + stageLink2},
+	}, "task_a1", "task_a2", "task_proxy_a")
 	seed("sub_c", "alice", "task_proxy_a", map[string]any{"c": dlFile(childOut)}, "task_c1")
 	seed("sub_b", "bob", "", map[string]any{"secret": dlFile(bobOut)}, "task_b1")
 	seed("sub_n", model.AnonymousUser.Username, "", map[string]any{"foreign": dlFile(bobOut)}, "task_n1")
@@ -174,6 +200,12 @@ func TestDownloadFile_PerCaller(t *testing.T) {
 		{"dot-dot out of an output directory", "file://" + outDir + "/../../task_b1/secret.txt", "sub_a", alice, 403, ""},
 		{"owner", "file://" + bobOut, "sub_b", bob, 200, "bob-secret"},
 		{"missing output file", "file://" + filepath.Join(outDir, "nope.txt"), "sub_a", alice, 404, ""},
+		{"link named like a task directory: listing", "file://" + stageLink, "sub_a", alice, 403, ""},
+		{"link named like a task directory: file", "file://" + filepath.Join(stageLink, "task_b1", "secret.txt"), "sub_a", alice, 403, ""},
+		{"link named like a task directory: upload listing", "file://" + upLink, "sub_a", alice, 403, ""},
+		{"link named like a task directory: upload file", "file://" + filepath.Join(upLink, bobUpRel), "sub_a", alice, 403, ""},
+		{"link named like a task directory in a download dir: listing", "file://" + stageLink2, "sub_a", alice, 403, ""},
+		{"link named like a task directory in a download dir: file", "file://" + filepath.Join(stageLink2, "task_b1", "secret.txt"), "sub_a", alice, 403, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -188,5 +220,100 @@ func TestDownloadFile_PerCaller(t *testing.T) {
 				t.Errorf("refused answer carries content: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+// An upload directory configured as a symlink to a private directory works;
+// one that cannot be used is reported by PrepareLocalUploadDir (start-up).
+func TestPrepareLocalUploadDir(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareLocalUploadDir(link); err != nil {
+		t.Errorf("symlinked directory: %v", err)
+	}
+	if err := PrepareLocalUploadDir(filepath.Join(base, "new", "uploads")); err != nil {
+		t.Errorf("missing directory: %v", err)
+	}
+	file := dlWrite(t, filepath.Join(base, "file"), "x")
+	if err := PrepareLocalUploadDir(file); err == nil {
+		t.Error("a regular file was accepted")
+	}
+
+	srv, _ := testServerWithStore(WithFileUploadConfig(&FileUploadConfig{
+		Enabled: true, Backend: "local", MaxSize: 1 << 20, TempDir: t.TempDir(),
+		Local:               LocalUploadConfig{Dir: link},
+		AllowedDownloadDirs: []string{link},
+	}))
+	loc := dlUpload(t, srv, "a.txt", "content", dlToken("alice"))
+	if w := dlGet(t, srv, loc, "", dlToken("alice")); w.Code != 200 || w.Body.String() != "content" {
+		t.Errorf("download of own upload: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// countingStore counts the task-list reads of the download check.
+type countingStore struct {
+	store.Store
+	lists int
+}
+
+func (c *countingStore) ListTasksBySubmission(ctx context.Context, id string) ([]*model.Task, error) {
+	c.lists++
+	return c.Store.ListTasksBySubmission(ctx, id)
+}
+
+// The download check of a child submission's output reads the task named by
+// the path and its ancestors, not every task of the tree.
+func TestDownloadFile_ChildOutputLookup(t *testing.T) {
+	ctx := context.Background()
+	stage := t.TempDir()
+	srv, st := testServerWithStore(WithFileUploadConfig(&FileUploadConfig{
+		Enabled: true, Backend: "local", MaxSize: 1 << 20, AllowedDownloadDirs: []string{stage},
+	}))
+	now := time.Now().UTC()
+	mkSub := func(id, parent string, outputs map[string]any) {
+		if err := st.CreateSubmission(ctx, &model.Submission{
+			ID: id, WorkflowID: "wf_x", WorkflowName: "x", State: model.SubmissionStateCompleted,
+			SubmittedBy: "alice", ParentTaskID: parent, Inputs: map[string]any{}, Outputs: outputs,
+			Labels: map[string]string{}, CreatedAt: now, CompletedAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkTask := func(id, sub string, exec model.ExecutorType) {
+		if err := st.CreateTask(ctx, &model.Task{
+			ID: id, SubmissionID: sub, StepID: "s", State: model.TaskStateSuccess, ExecutorType: exec,
+			Inputs: map[string]any{}, Outputs: map[string]any{}, Job: map[string]any{}, ScatterIndex: -1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n = 8
+	var outs []any
+	for i := range n {
+		outs = append(outs, dlFile(dlWrite(t, filepath.Join(stage, fmt.Sprintf("task_c%d", i), "c.txt"), fmt.Sprint("child-", i))))
+	}
+	mkSub("sub_top", "", map[string]any{"cs": outs})
+	for i := range n {
+		proxy, child := fmt.Sprintf("task_proxy%d", i), fmt.Sprintf("sub_c%d", i)
+		mkTask(proxy, "sub_top", model.ExecutorTypeSubworkflow)
+		mkSub(child, proxy, map[string]any{})
+		mkTask(fmt.Sprintf("task_c%d", i), child, model.ExecutorTypeWorker)
+	}
+	cs := &countingStore{Store: st}
+	srv.store = cs
+	loc := outs[n-1].(map[string]any)["location"].(string)
+	if w := dlGet(t, srv, loc, "sub_top", dlToken("alice")); w.Code != 200 || w.Body.String() != fmt.Sprint("child-", n-1) {
+		t.Fatalf("download: %d %s", w.Code, w.Body.String())
+	}
+	// The submission named and the child's submission.
+	if cs.lists > 2 {
+		t.Errorf("%d task-list reads, want at most 2", cs.lists)
 	}
 }

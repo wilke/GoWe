@@ -527,6 +527,12 @@ func main() {
 				Dir: *uploadLocalDir,
 			},
 		}
+		if *uploadBackend == "local" && *uploadLocalDir != "" {
+			if err := server.PrepareLocalUploadDir(*uploadLocalDir); err != nil {
+				fmt.Fprintf(os.Stderr, "--upload-local-dir: %v\n", err)
+				os.Exit(1)
+			}
+		}
 		serverOpts = append(serverOpts, server.WithFileUploadConfig(uploadCfg))
 		logger.Info("file upload proxy enabled", "backend", *uploadBackend)
 	}

@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/me/gowe/internal/serverfs"
-	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
 )
@@ -328,6 +327,21 @@ func isOwnUploadDir(name, username string) bool {
 	return err == nil
 }
 
+// PrepareLocalUploadDir creates the local upload directory if missing and
+// checks that it, symlinks resolved, is a directory owned by the server
+// account, restricting it to that account (0700). The server calls it at
+// start-up (an unusable directory stops it) and before each upload.
+func PrepareLocalUploadDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	return serverfs.CheckPrivateDir(real)
+}
+
 // uploadToLocal copies a file to local storage and returns a file:// URI.
 // The upload directory is private to the server account; each upload gets
 // its own folder (0700) whose name records the uploader (uploadOwnerTag).
@@ -339,10 +353,7 @@ func (s *Server) uploadToLocal(ctx context.Context, tmpPath, filename, owner str
 	// Each upload gets its own folder, created atomically, so concurrent
 	// uploads of the same file name never share a path (#349). The file keeps
 	// its name because CWL derives File.basename from the location.
-	if err := os.MkdirAll(cfg.Local.Dir, 0o700); err != nil {
-		return "", fmt.Errorf("create dir: %w", err)
-	}
-	if err := serverfs.CheckPrivateDir(filepath.Clean(cfg.Local.Dir)); err != nil {
+	if err := PrepareLocalUploadDir(cfg.Local.Dir); err != nil {
 		return "", fmt.Errorf("upload directory: %w", err)
 	}
 	destDir, err := os.MkdirTemp(cfg.Local.Dir, time.Now().UTC().Format(uploadTimeLayout)+"-"+uploadOwnerTag(owner)+"-*")
@@ -419,7 +430,19 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	// The granted directory, symlinks resolved, must lie in a download
 	// directory; below it the path is opened through os.Root, so no link
-	// leads out of it.
+	// leads out of it. A task or upload folder must itself be no link, and
+	// still the directory opened.
+	var rootInfo os.FileInfo
+	if grant.plainRoot {
+		if rootInfo, err = os.Lstat(grant.root); err != nil || !rootInfo.IsDir() {
+			if errors.Is(err, fs.ErrNotExist) {
+				notFound()
+			} else {
+				forbidden()
+			}
+			return
+		}
+	}
 	rootDir, err := filepath.EvalSymlinks(grant.root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -439,6 +462,12 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
+	if rootInfo != nil {
+		if opened, err := root.Stat("."); err != nil || !os.SameFile(rootInfo, opened) {
+			forbidden()
+			return
+		}
+	}
 	f, err := root.OpenFile(grant.rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -475,6 +504,9 @@ type downloadGrant struct {
 	root string
 	rel  string
 	list bool
+	// plainRoot: root itself must not be a symlink (a task or upload
+	// folder; a configured download directory may be one).
+	plainRoot bool
 }
 
 // downloadGrant decides what the caller may read at path (absolute,
@@ -486,9 +518,10 @@ type downloadGrant struct {
 //     local uploads (the upload's folder records the uploader); and, with
 //     submissionID naming a submission they may read, a location that is
 //     one of its outputs (submission or task outputs) or lies below an
-//     output Directory, and lies in the directory of one of the
-//     submission tree's tasks (<task id>, or its _output, _staging, _tmp
-//     siblings), which becomes the root. Only a directory at or below an
+//     output Directory, and whose outermost task-named ancestor (<task id>,
+//     or its _output, _staging, _tmp siblings; taskDirOf) is a directory,
+//     not a link, of one of the submission tree's tasks; that directory
+//     becomes the root. Only a directory at or below an
 //     output Directory or an upload folder is listed.
 func (s *Server) downloadGrant(ctx context.Context, uc *UserContext, path, submissionID string) (*downloadGrant, error) {
 	if uc == nil || uc.User == nil {
@@ -524,7 +557,7 @@ func (s *Server) downloadGrant(ctx context.Context, uc *UserContext, path, submi
 					if rest == "" {
 						rest = "."
 					}
-					return &downloadGrant{root: filepath.Join(up, folder), rel: rest, list: true}, nil
+					return &downloadGrant{root: filepath.Join(up, folder), rel: rest, list: true, plainRoot: true}, nil
 				}
 			}
 		}
@@ -550,28 +583,12 @@ func (s *Server) downloadGrant(ctx context.Context, uc *UserContext, path, submi
 	if !ok {
 		return nil, nil
 	}
-	dir, ok := taskDirOf(path, taskIDs)
-	if !ok {
-		// A task of a child submission (sub-workflow step).
-		ids, err := store.SubmissionTreeIDs(ctx, s.store, sub.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range ids[1:] {
-			tasks, err := s.store.ListTasksBySubmission(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			for _, t := range tasks {
-				taskIDs[t.ID] = true
-			}
-		}
-		if dir, ok = taskDirOf(path, taskIDs); !ok {
-			return nil, nil
-		}
+	dir, err := s.taskDirOf(ctx, path, sub.ID, taskIDs)
+	if err != nil || dir == "" {
+		return nil, err
 	}
 	rel, _ := relBelow(dir, path)
-	return &downloadGrant{root: dir, rel: rel, list: listable}, nil
+	return &downloadGrant{root: dir, rel: rel, list: listable, plainRoot: true}, nil
 }
 
 // relBelow returns p relative to dir when p is dir or lies below it
@@ -628,22 +645,78 @@ func matchOutput(path string, values []any) (listable, ok bool) {
 	return listable, ok
 }
 
-// taskDirOf returns the nearest directory at or above path that is a
-// task's own directory: named after one of taskIDs, or after one with an
-// _output, _staging or _tmp suffix (worker and server executor task
+// taskDirSuffixes name a task's own directories: <task id> and its
+// _output, _staging and _tmp siblings (worker and server executor task
 // directories, stage-out directories).
-func taskDirOf(path string, taskIDs map[string]bool) (string, bool) {
+var taskDirSuffixes = []string{"", "_output", "_staging", "_tmp"}
+
+// taskDirOf returns the outermost directory at or above path named like a
+// task's own directory (taskDirSuffixes), when that task belongs to the
+// submission tree of top ("" otherwise). Outermost, so that whatever a
+// tool can create in its directory, links named like a task directory
+// included, lies below the returned directory. taskIDs are the tasks of top
+// itself; another name is looked up only when it has the scheduler's task
+// id form.
+func (s *Server) taskDirOf(ctx context.Context, path, top string, taskIDs map[string]bool) (string, error) {
+	var dirs []string
 	for p := path; ; p = filepath.Dir(p) {
-		name := filepath.Base(p)
-		for _, suffix := range []string{"", "_output", "_staging", "_tmp"} {
-			if id, ok := strings.CutSuffix(name, suffix); ok && taskIDs[id] {
-				return p, true
-			}
-		}
+		dirs = append(dirs, p)
 		if filepath.Dir(p) == p {
-			return "", false
+			break
 		}
 	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		name := filepath.Base(dirs[i])
+		for _, suffix := range taskDirSuffixes {
+			id, ok := strings.CutSuffix(name, suffix)
+			if !ok || id == "" {
+				continue
+			}
+			if taskIDs[id] {
+				return dirs[i], nil
+			}
+			if !strings.HasPrefix(id, "task_") {
+				continue
+			}
+			t, err := s.store.GetTask(ctx, id)
+			if err != nil {
+				return "", err
+			}
+			if t == nil {
+				continue
+			}
+			// The outermost task directory decides: another tree's
+			// directory is never entered.
+			in, err := s.taskInTree(ctx, t, top)
+			if err != nil || !in {
+				return "", err
+			}
+			return dirs[i], nil
+		}
+	}
+	return "", nil
+}
+
+// maxTreeDepth bounds the walk up a submission tree.
+const maxTreeDepth = 64
+
+// taskInTree reports whether t belongs to the submission top or to one of
+// its descendants, walking up from t's submission through the parent
+// (sub-workflow proxy) tasks.
+func (s *Server) taskInTree(ctx context.Context, t *model.Task, top string) (bool, error) {
+	for range maxTreeDepth {
+		if t.SubmissionID == top {
+			return true, nil
+		}
+		sub, err := s.store.GetSubmission(ctx, t.SubmissionID)
+		if err != nil || sub == nil || sub.ParentTaskID == "" {
+			return false, err
+		}
+		if t, err = s.store.GetTask(ctx, sub.ParentTaskID); err != nil || t == nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // serveDirectoryListing returns a JSON listing of the entries of dir,
