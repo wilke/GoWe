@@ -76,7 +76,7 @@ func TestCanMatchTask_Capacity(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ok, reason := canMatchTask(tt.caps, tt.hints)
+			ok, reason := canMatchTask(tt.caps, tt.hints, false)
 			if ok != tt.want {
 				t.Fatalf("ok = %v (reason %q), want %v", ok, reason, tt.want)
 			}
@@ -148,7 +148,7 @@ func TestCanMatchTask_HostBoundsEffectiveCapacity(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			ok, reason := canMatchTask(sched.workerCapabilities(), tt.hints)
+			ok, reason := canMatchTask(sched.workerCapabilities(), tt.hints, false)
 			if ok != tt.want {
 				t.Fatalf("ok = %v (reason %q), want %v", ok, reason, tt.want)
 			}
