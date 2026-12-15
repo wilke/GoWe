@@ -82,6 +82,42 @@ type Worker struct {
 	Incarnation string `json:"-"`
 }
 
+// FleetView returns a new Worker holding only the fields of the fleet roster
+// that every signed-in user may see (GET /api/v1/fleet, and the UI workers
+// page for non-admins): id, name, state, group, runtime, version, GPU
+// enabled, last seen, current task and the degraded-mode labels. Hostname,
+// GPU device, datasets, host and capacity details, key id and peer address
+// are left out. w is not modified.
+func (w *Worker) FleetView() *Worker {
+	return &Worker{
+		ID:          w.ID,
+		Name:        w.Name,
+		State:       w.State,
+		Group:       w.Group,
+		Runtime:     w.Runtime,
+		Version:     w.Version,
+		GPUEnabled:  w.GPUEnabled,
+		LastSeen:    w.LastSeen,
+		CurrentTask: w.CurrentTask,
+		Labels:      fleetDegradedLabels(w.Labels),
+	}
+}
+
+// fleetDegradedLabels filters a worker's labels down to the degraded-mode
+// flags exposed in the fleet roster.
+func fleetDegradedLabels(labels map[string]string) map[string]string {
+	var out map[string]string
+	for _, k := range []string{"inherit_host_env", "apptainer_containall"} {
+		if v, ok := labels[k]; ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // WorkerRemovalSilence is how long a worker must have sent no heartbeat
 // before it may be removed (the server's removal routes, the UI delete and
 // purge), given the server reaper's heartbeat timeout: 3 x timeout. The

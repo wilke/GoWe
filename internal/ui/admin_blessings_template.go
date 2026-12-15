@@ -192,7 +192,7 @@ const adminBlessingsTemplate = `{{define "content"}}
                             <button type="submit" class="text-indigo-600 hover:text-indigo-900 font-medium">Add image</button>
                         </form>
                         <form method="POST" action="{{base}}/admin/tool-blessings/{{.ID}}/revoke" class="flex gap-1 justify-end"
-                              onsubmit="return confirm('Revoke this blessing?');">
+                              data-confirm="Revoke this blessing?">
                             <input type="text" name="reason" required placeholder="reason" class="w-40 rounded-md border-gray-300 text-xs px-2 py-1 border">
                             <button type="submit" class="text-red-600 hover:text-red-900 font-medium">Revoke</button>
                         </form>

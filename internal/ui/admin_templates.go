@@ -333,7 +333,7 @@ const adminOutputsTemplate = `{{define "content"}}
                     </button>
                 </form>
                 <form method="POST" action="{{base}}/admin/outputs/redeliver" class="space-y-3"
-                      onsubmit="return confirm('Re-deliver mismatched outputs for this submission? This re-uploads files and updates submission state.');">
+                      data-confirm="Re-deliver mismatched outputs for this submission? This re-uploads files and updates submission state.">
                     <div>
                         <label class="block text-xs font-medium text-gray-500 mb-1">Submission ID</label>
                         <input type="text" name="submission_id" required value="{{.SubmissionID}}" placeholder="sub_..."

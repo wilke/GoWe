@@ -52,7 +52,7 @@ const adminWorkerGroupsTemplate = `{{define "content"}}
                 <p class="mt-1 text-sm text-gray-500">When on, a worker group without a rule (other than <code>default</code>) may be used by server admins only; when off, such a group is open to everyone.</p>
             </div>
             <form method="POST" action="{{base}}/admin/worker-groups/default-deny"
-                  onsubmit="return confirm('{{if .DefaultDeny}}Turn default_deny off? Every group without a rule becomes open to everyone.{{else}}Turn default_deny on? Every group without a rule (except default) becomes usable by server admins only.{{end}}');">
+                  data-confirm="{{if .DefaultDeny}}Turn default_deny off? Every group without a rule becomes open to everyone.{{else}}Turn default_deny on? Every group without a rule (except default) becomes usable by server admins only.{{end}}">
                 <input type="hidden" name="default_deny" value="{{if .DefaultDeny}}false{{else}}true{{end}}">
                 <button type="submit"
                         class="inline-flex items-center px-4 py-1.5 border border-transparent text-sm font-medium rounded-md shadow-sm text-white {{if .DefaultDeny}}bg-gray-600 hover:bg-gray-700{{else}}bg-red-600 hover:bg-red-700{{end}}">
@@ -135,7 +135,7 @@ const adminWorkerGroupsTemplate = `{{define "content"}}
                     <td class="px-6 py-4 whitespace-nowrap text-right text-sm">
                         <a href="{{base}}/admin/worker-groups?edit={{.Rule.Group}}" class="text-indigo-600 hover:text-indigo-900 font-medium mr-3">Edit</a>
                         <form method="POST" action="{{base}}/admin/worker-groups/delete" class="inline"
-                              onsubmit="return confirm('Delete the rule of worker group {{.Rule.Group}}? The group becomes open to everyone (to server admins only under default_deny); its worker keys stay valid.');">
+                              data-confirm="Delete the rule of worker group {{.Rule.Group}}? The group becomes open to everyone (to server admins only under default_deny); its worker keys stay valid.">
                             <input type="hidden" name="group" value="{{.Rule.Group}}">
                             <button type="submit" class="text-red-600 hover:text-red-900 font-medium">Delete</button>
                         </form>
@@ -236,7 +236,7 @@ const workerGroupDetailTemplate = `{{define "content"}}
                 <li class="py-2 flex items-center justify-between">
                     <span class="text-sm text-gray-900 font-mono">{{.}}</span>
                     <form method="POST" action="{{base}}/worker-groups/{{$.Group}}/users/remove"
-                          onsubmit="return confirm('Remove {{.}} from the users of {{$.Group}}?');">
+                          data-confirm="Remove {{.}} from the users of {{$.Group}}?">
                         <input type="hidden" name="username" value="{{.}}">
                         <button type="submit" class="text-red-600 hover:text-red-900 text-sm font-medium">Remove</button>
                     </form>
@@ -308,7 +308,7 @@ const workerGroupDetailTemplate = `{{define "content"}}
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{formatTimePtr .LastUsedAt}}</td>
                         <td class="px-6 py-4 whitespace-nowrap text-right">
                             <form method="POST" action="{{base}}/worker-groups/{{$.Group}}/keys/revoke"
-                                  onsubmit="return confirm('Revoke key {{if .Label}}{{.Label}}{{else}}{{.KeyPrefix}}{{end}}? This permanently deletes it; a worker using it can no longer authenticate.');">
+                                  data-confirm="Revoke key {{if .Label}}{{.Label}}{{else}}{{.KeyPrefix}}{{end}}? This permanently deletes it; a worker using it can no longer authenticate.">
                                 <input type="hidden" name="id" value="{{.ID}}">
                                 <button type="submit" class="text-red-600 hover:text-red-900 text-sm font-medium">Revoke</button>
                             </form>
@@ -362,7 +362,7 @@ const workerGroupDetailTemplate = `{{define "content"}}
                         <td class="px-3 py-4 whitespace-nowrap text-right text-sm">
                             {{if .Removable}}
                             <form method="POST" action="{{base}}/worker-groups/{{$.Group}}/workers/remove"
-                                  onsubmit="return confirm('Remove worker {{.Name}}? Its running tasks are queued again.');">
+                                  data-confirm="Remove worker {{.Name}}? Its running tasks are queued again.">
                                 <input type="hidden" name="id" value="{{.ID}}">
                                 <button type="submit" class="text-red-600 hover:text-red-900 font-medium">Remove</button>
                             </form>

@@ -8,6 +8,9 @@ import (
 
 // RegisterRoutes registers all UI routes on the given router.
 func (ui *UI) RegisterRoutes(r chi.Router) {
+	// Every UI response carries the Content-Security-Policy.
+	r = r.With(ContentSecurityPolicyMiddleware)
+
 	// Public routes (no auth required). The login form, like every
 	// state-changing request, is refused when sent from another site.
 	r.Get("/login", ui.HandleLogin)
@@ -141,7 +144,12 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 }
 
 // StaticHandler returns an http.Handler that serves static files from the given directory.
+// Responses carry Cache-Control: no-cache so browsers revalidate (Last-Modified)
+// and pick up the assets that match the running server's templates.
 func StaticHandler(dir string) http.Handler {
-	fs := http.FileServer(http.Dir(dir))
-	return http.StripPrefix("/static/", fs)
+	fs := http.StripPrefix("/static/", http.FileServer(http.Dir(dir)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		fs.ServeHTTP(w, r)
+	})
 }

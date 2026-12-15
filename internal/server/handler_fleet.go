@@ -9,10 +9,11 @@ import (
 )
 
 // FleetMember is a slim, read-only projection of model.Worker for the
-// user-authenticated fleet roster. It deliberately omits Hostname and any
-// dataset/secret-ish detail — this is a status view for any signed-in user,
-// not the infra-level dump the admin/worker-key-authenticated GET /workers
-// endpoint returns.
+// user-authenticated fleet roster, built from model.Worker.FleetView (the
+// UI workers page shows non-admins the same fields). It deliberately omits
+// Hostname and any dataset/secret-ish detail — this is a status view for any
+// signed-in user, not the infra-level dump the admin/worker-key-authenticated
+// GET /workers endpoint returns.
 type FleetMember struct {
 	ID          string            `json:"id"`
 	Name        string            `json:"name"`
@@ -27,21 +28,6 @@ type FleetMember struct {
 	// (inherit_host_env, apptainer_containall) so the fleet view can flag
 	// workers running with reduced tool isolation.
 	Labels map[string]string `json:"labels,omitempty"`
-}
-
-// fleetDegradedLabels filters a worker's labels down to the degraded-mode
-// flags exposed in the fleet roster.
-func fleetDegradedLabels(labels map[string]string) map[string]string {
-	var out map[string]string
-	for _, k := range []string{"inherit_host_env", "apptainer_containall"} {
-		if v, ok := labels[k]; ok {
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[k] = v
-		}
-	}
-	return out
 }
 
 // FleetSummary is a small aggregate over the roster: total worker count and a
@@ -79,19 +65,20 @@ func (s *Server) handleFleetRoster(w http.ResponseWriter, r *http.Request) {
 	members := make([]FleetMember, 0, len(workers))
 	byState := make(map[string]int)
 	for _, wk := range workers {
+		v := wk.FleetView()
 		members = append(members, FleetMember{
-			ID:          wk.ID,
-			Name:        wk.Name,
-			State:       wk.State,
-			Group:       wk.Group,
-			Runtime:     string(wk.Runtime),
-			Version:     wk.Version,
-			GPUEnabled:  wk.GPUEnabled,
-			LastSeen:    wk.LastSeen,
-			CurrentTask: wk.CurrentTask,
-			Labels:      fleetDegradedLabels(wk.Labels),
+			ID:          v.ID,
+			Name:        v.Name,
+			State:       v.State,
+			Group:       v.Group,
+			Runtime:     string(v.Runtime),
+			Version:     v.Version,
+			GPUEnabled:  v.GPUEnabled,
+			LastSeen:    v.LastSeen,
+			CurrentTask: v.CurrentTask,
+			Labels:      v.Labels,
 		})
-		byState[string(wk.State)]++
+		byState[string(v.State)]++
 	}
 
 	respondOK(w, reqID, fleetRosterData{

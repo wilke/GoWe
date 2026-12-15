@@ -653,7 +653,10 @@ The server then:
 - redirects a bare `<prefix>` to `<prefix>/`; a lookalike such as `<prefix>foo/...` is not treated as the prefix.
 
 Static assets are resolved relative to the **working directory** (`ui/assets`), so start the server from the
-repository/deploy root (see #255). Empty/unset `--base-path` is exactly the previous behavior.
+repository/deploy root (see #255). Update `ui/assets` together with the `gowe-server` binary on every upgrade: the
+pages' behaviour lives in `ui/assets/js/app.js` (the Content-Security-Policy allows no inline scripts), so an old
+copy leaves forms and pages of the new templates without it. Static assets are served with `Cache-Control: no-cache`,
+so browsers revalidate them after an upgrade. Empty/unset `--base-path` is exactly the previous behavior.
 
 ### Worker API authentication
 

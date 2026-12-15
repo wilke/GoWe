@@ -133,9 +133,9 @@ func TestHandleWorkerList_PeerAddrAdminOnly(t *testing.T) {
 	}
 }
 
-func TestWorkersWithoutPeerAddr(t *testing.T) {
+func TestWorkersFleetView(t *testing.T) {
 	orig := []*model.Worker{{ID: "wrk_1", Name: "a", PeerAddr: "192.0.2.1"}, {ID: "wrk_2", Name: "b", PeerAddr: "192.0.2.2"}}
-	got := workersWithoutPeerAddr(orig)
+	got := workersFleetView(orig)
 	if len(got) != 2 {
 		t.Fatalf("got %d workers, want 2", len(got))
 	}

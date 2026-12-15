@@ -233,6 +233,30 @@ func firstForwardedHost(r *http.Request) string {
 	return strings.TrimSpace(first)
 }
 
+// contentSecurityPolicy is the Content-Security-Policy of every UI response.
+// Scripts load only from this server and the exact third-party URLs of the
+// "layout" template; inline scripts and inline event handler attributes are
+// refused (page behaviour lives in ui/assets/js/app.js, wired to data-*
+// attributes). 'unsafe-eval' is needed by Vue's runtime template compiler
+// (the workflow graph); 'unsafe-inline' styles by the Tailwind CDN script,
+// htmx and the templates' style attributes.
+const contentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self' 'unsafe-eval' https://unpkg.com/htmx.org@1.9.10 https://cdn.tailwindcss.com https://unpkg.com/vue@3/dist/vue.global.prod.js; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data:; " +
+	"connect-src 'self'; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'"
+
+// ContentSecurityPolicyMiddleware sets contentSecurityPolicy on the response.
+func ContentSecurityPolicyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // OptionalAuthMiddleware adds the session to context if available but doesn't require it.
 func (ui *UI) OptionalAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
