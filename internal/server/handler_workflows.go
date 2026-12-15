@@ -97,7 +97,9 @@ func toModelErrorResponse(w http.ResponseWriter, reqID string, err error) {
 // checkServiceWorkflow applies the registration rule for a service workflow
 // (gowe:Service, experimental) to wf, the parsed content about to be stored:
 // the structure (model.ValidateServiceWorkflow: one step without scatter, a
-// container, a worker group other than default, an int port input; 400),
+// container, no executor hint other than worker or container, a worker group
+// other than default, an int port input, a gpu_memory_fraction_input only
+// with gpu_memory; 400),
 // then the caller must be a server admin or a manager of that group (403;
 // never an anonymous caller or a service identity). A workflow without the
 // hint passes untouched. It reports whether the request may go on; when not,
