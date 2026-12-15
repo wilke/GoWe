@@ -2,8 +2,10 @@ package toolexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,21 +22,42 @@ import (
 // ResolveApptainerImage resolves a DockerRequirement image name for Apptainer.
 // If the image ends with ".sif", it is treated as a local SIF file:
 //   - Absolute paths are used as-is.
-//   - Relative paths are resolved against imageDir (from --image-dir flag).
-//   - If imageDir is empty, the relative path is passed through for Apptainer to resolve.
+//   - Relative paths are resolved against imageDir (from --image-dir flag)
+//     and must stay below it, also with symlinks resolved; without imageDir
+//     a relative path is refused.
 //
-// Non-.sif images are prefixed with "docker://" for registry pulls.
-func ResolveApptainerImage(dockerImage, imageDir string) string {
-	if strings.HasSuffix(dockerImage, ".sif") {
-		if filepath.IsAbs(dockerImage) {
-			return dockerImage
-		}
-		if imageDir != "" {
-			return filepath.Join(imageDir, dockerImage)
-		}
-		return dockerImage
+// Non-.sif images are prefixed with "docker://" for registry pulls. Every
+// reference must pass runtimearg.Image. A missing file is not an error here
+// (the runtime reports it).
+func ResolveApptainerImage(dockerImage, imageDir string) (string, error) {
+	if err := runtimearg.Image(dockerImage); err != nil {
+		return "", err
 	}
-	return "docker://" + dockerImage
+	if !strings.HasSuffix(dockerImage, ".sif") {
+		return "docker://" + dockerImage, nil
+	}
+	if filepath.IsAbs(dockerImage) {
+		return dockerImage, nil
+	}
+	if imageDir == "" {
+		return "", fmt.Errorf("container image %q is a relative .sif path: the worker needs --image-dir to resolve it", dockerImage)
+	}
+	p := filepath.Join(imageDir, dockerImage)
+	real, err := filepath.EvalSymlinks(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("container image %q: %w", dockerImage, err)
+	}
+	realDir, err := filepath.EvalSymlinks(imageDir)
+	if err != nil {
+		return "", fmt.Errorf("container image %q: image dir: %w", dockerImage, err)
+	}
+	if rel, err := filepath.Rel(realDir, real); err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("container image %q resolves outside --image-dir %s", dockerImage, imageDir)
+	}
+	return p, nil
 }
 
 // secretMaskMinLength is the minimum secret value length eligible for
@@ -920,7 +943,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// path rather than re-resolving, so the verified file is the one run.
 	resolvedImage := opts.ResolvedImage
 	if resolvedImage == "" {
-		resolvedImage = ResolveApptainerImage(dockerImage, opts.ImageDir)
+		var err error
+		if resolvedImage, err = ResolveApptainerImage(dockerImage, opts.ImageDir); err != nil {
+			return nil, err
+		}
 	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
 	if err := runtimearg.Image(resolvedImage); err != nil {

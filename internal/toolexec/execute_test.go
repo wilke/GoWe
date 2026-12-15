@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,6 +21,7 @@ func TestResolveApptainerImage(t *testing.T) {
 		image    string
 		imageDir string
 		want     string
+		wantErr  bool
 	}{
 		{
 			name:  "registry image gets docker prefix",
@@ -54,9 +57,25 @@ func TestResolveApptainerImage(t *testing.T) {
 			want:     "/scout/containers/gpu/predict.sif",
 		},
 		{
-			name:  "relative sif without imageDir passed through",
-			image: "all.sif",
-			want:  "all.sif",
+			name:    "relative sif without imageDir refused",
+			image:   "all.sif",
+			wantErr: true,
+		},
+		{
+			name:     "relative sif leaving imageDir refused",
+			image:    "../all.sif",
+			imageDir: "/scout/containers",
+			wantErr:  true,
+		},
+		{
+			name:    "image starting with a dash refused",
+			image:   "--bind=/:/host",
+			wantErr: true,
+		},
+		{
+			name:    "image with white space refused",
+			image:   "ubuntu --nv",
+			wantErr: true,
 		},
 		{
 			name:     "registry image ignores imageDir",
@@ -68,11 +87,47 @@ func TestResolveApptainerImage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolveApptainerImage(tt.image, tt.imageDir)
-			if got != tt.want {
-				t.Errorf("ResolveApptainerImage(%q, %q) = %q, want %q", tt.image, tt.imageDir, got, tt.want)
+			got, err := ResolveApptainerImage(tt.image, tt.imageDir)
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Errorf("ResolveApptainerImage(%q, %q) = %q, %v; want %q, error %v", tt.image, tt.imageDir, got, err, tt.want, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestResolveApptainerImage_RealPathBelowImageDir checks that a relative
+// .sif name whose real path (symlinks resolved) leaves --image-dir is
+// refused, while a link to a file inside it is accepted.
+func TestResolveApptainerImage_RealPathBelowImageDir(t *testing.T) {
+	imageDir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "x.sif"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imageDir, "tool-v1.sif"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "x.sif"), filepath.Join(imageDir, "out.sif")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("tool-v1.sif", filepath.Join(imageDir, "tool.sif")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(imageDir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"out.sif", "sub/x.sif"} {
+		if got, err := ResolveApptainerImage(name, imageDir); err == nil {
+			t.Errorf("ResolveApptainerImage(%q) = %q, want an error", name, got)
+		}
+	}
+	got, err := ResolveApptainerImage("tool.sif", imageDir)
+	if err != nil || got != filepath.Join(imageDir, "tool.sif") {
+		t.Errorf("ResolveApptainerImage(tool.sif) = %q, %v; want %q", got, err, filepath.Join(imageDir, "tool.sif"))
+	}
+	// A missing file is left to Apptainer to report.
+	if got, err := ResolveApptainerImage("missing.sif", imageDir); err != nil || got != filepath.Join(imageDir, "missing.sif") {
+		t.Errorf("ResolveApptainerImage(missing.sif) = %q, %v", got, err)
 	}
 }
 

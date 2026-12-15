@@ -291,6 +291,8 @@ GoWe resolves `dockerPull` values as follows:
 | Absolute `.sif` path | Used as-is | `/scout/containers/boltz.sif` |
 | Registry name | Pulled via `docker://` or `apptainer pull` | `dxkb/boltz:latest` |
 
+Every image reference (`dockerPull`, `dockerImageId`, `gowe:Execution.docker_image`) must not start with `-` and must not contain white space or control characters, and a relative `.sif` name must not leave the image directory (`..`). Registration refuses such a reference (400), and the worker checks again before launch. On the worker a relative `.sif` name needs `--image-dir` and its real path (symlinks resolved) must stay below that directory; otherwise the task fails before launch.
+
 ### Interaction with `gowe:Execution.docker_image`
 
 If both are set, `gowe:Execution.docker_image` takes priority:

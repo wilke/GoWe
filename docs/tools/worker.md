@@ -56,6 +56,8 @@ gowe-worker [flags]
 
 When `--image-dir` is set and `DockerRequirement.dockerPull` ends with `.sif`, relative paths are resolved against this directory. Absolute `.sif` paths are used as-is. Non-`.sif` names are prefixed with `docker://` for registry pull.
 
+Before launch the worker refuses (task FAILED) an image reference that starts with `-` or contains white space or a control character, a relative `.sif` name without `--image-dir`, and one whose real path (symlinks resolved) is not below `--image-dir`. A symlink inside the image directory pointing to another file in it (e.g. `tool.sif` → `tool-v1.2.sif`) is fine.
+
 #### GPU Configuration
 
 | Flag | Default | Description |
