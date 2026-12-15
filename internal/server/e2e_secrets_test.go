@@ -131,6 +131,8 @@ func newE2EWorkerHarness(t *testing.T) *e2eWorkerHarness {
 		Runtime:   "none", // bare: no Docker/Apptainer needed for these fixtures.
 		WorkDir:   filepath.Join(t.TempDir(), "worker-workdir"),
 		Poll:      30 * time.Millisecond,
+
+		AllowHostTools: true, // the fixtures run on the host
 	}
 	w, err := gwworker.New(wcfg, logger)
 	if err != nil {

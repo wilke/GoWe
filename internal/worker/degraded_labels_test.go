@@ -13,6 +13,7 @@ func TestDegradedLabels(t *testing.T) {
 		{"no containall", Config{ApptainerNoContainall: true}, map[string]string{"apptainer_containall": "false"}},
 		{"both", Config{InheritHostEnv: true, ApptainerNoContainall: true},
 			map[string]string{"inherit_host_env": "true", "apptainer_containall": "false"}},
+		{"host tools", Config{AllowHostTools: true}, map[string]string{"host_tools": "true"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

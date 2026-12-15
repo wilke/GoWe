@@ -213,11 +213,11 @@ for i in $(seq 1 30); do
     sleep 0.5
 done
 
-"$BIN_DIR/gowe-worker" --server "http://localhost:$PORT" --name w1 --runtime none \
+"$BIN_DIR/gowe-worker" --server "http://localhost:$PORT" --name w1 --runtime none --allow-host-tools \
     --workdir /tmp/gowe164-w1 --stage-out file:///tmp/gowe164-out --poll 500ms \
     > /tmp/gowe164-w1.log 2>&1 &
 W1_PID=$!
-"$BIN_DIR/gowe-worker" --server "http://localhost:$PORT" --name w2 --runtime none \
+"$BIN_DIR/gowe-worker" --server "http://localhost:$PORT" --name w2 --runtime none --allow-host-tools \
     --workdir /tmp/gowe164-w2 --stage-out file:///tmp/gowe164-out --poll 500ms \
     > /tmp/gowe164-w2.log 2>&1 &
 W2_PID=$!

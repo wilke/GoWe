@@ -33,11 +33,12 @@ gowe-worker [flags]
 | `--server` | `http://localhost:8080` | GoWe server URL |
 | `--name` | hostname | Worker name for identification |
 | `--group` | `default` | Worker group for targeted scheduling |
-| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on every worker |
+| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on a worker with `--allow-host-tools` |
 | `--worker-key` | `""` | **Refused (any use, even with an empty value).** A key on argv is readable in `/proc/<pid>/cmdline`; the worker exits with an error pointing at `--worker-key-file` |
 | `--inherit-host-env` | `false` | Degraded: tools run directly on the host (`--runtime none`) inherit the worker's full environment instead of an allow-list. WARN at start; registered as label `inherit_host_env=true` |
 | `--apptainer-no-containall` | `false` | Degraded: run Apptainer without `--containall` (`--cleanenv` is kept). WARN at start; registered as label `apptainer_containall=false` |
-| `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none |
+| `--allow-host-tools` | `false` | Degraded: run tools without a container (no `DockerRequirement`; legacy `_base_command` tasks on the bare runtime) directly on the host as the worker's user, which can read the worker key file, `--secret`/`--secret-file` values and other tasks' directories. Use only for trusted single-tenant groups. Without it such a task is reported FAILED before anything is staged or run, and the server (which gets `host_tools` at registration) offers the worker only tasks that name a container image, so tasks without one wait for a worker that has the flag. Required when the worker has no container runtime (`--runtime none`, or no declared runtime installed): it refuses to start otherwise. WARN at start; registered as label `host_tools=true`. See [Container runtime](#container-runtime) |
+| `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none. Without docker or apptainer installed, `--allow-host-tools` is required |
 | `--workdir` | `$TMPDIR/gowe-worker` | Local working directory for task execution |
 | `--stage-out` | `local` | Output staging mode (local, file://, http://, https://) |
 | `--poll` | `5s` | Poll interval for checking new tasks |
@@ -602,32 +603,42 @@ Workers advertise their runtime capabilities to the scheduler. The scheduler onl
 dispatches tasks to workers that can execute them: tasks with `DockerRequirement`
 are only sent to workers with a container runtime (`docker` or `apptainer`).
 
-A worker can advertise multiple runtimes as a comma-separated list. Container
-runtimes implicitly include bare (local) execution — a task without
-`DockerRequirement` can run on any worker.
+A worker can advertise multiple runtimes as a comma-separated list. A task
+without `DockerRequirement` (a bare or host tool) would run directly on the
+worker host as the worker's user; a worker runs one only when started with
+`--allow-host-tools`. The worker reports this at registration (`host_tools`),
+and the server offers a worker without it only tasks that name a container
+image (a `DockerRequirement` `dockerPull` or `gowe:Execution.docker_image`);
+the others wait for a worker that has the flag. A worker of an older release
+reports nothing and is offered both kinds, as before. A task that reaches a
+worker without the flag anyway (an older server, or a tool with
+`gowe:Execution.docker_image` but no `DockerRequirement`, which the worker
+runs on the host) is reported FAILED before anything is staged or run.
+`none` next to a container runtime changes nothing: `none,apptainer` behaves
+like `apptainer`.
 
 | `--runtime` value | Container tasks | Bare tasks |
 |---|---|---|
-| `none` | Skipped | Yes |
-| `docker` | Yes (Docker) | Yes (implicit) |
-| `apptainer` | Yes (Apptainer) | Yes (implicit) |
-| `none,apptainer` | Yes (Apptainer) | Yes |
+| `none` | Skipped | Only with `--allow-host-tools` (required to start) |
+| `docker` | Yes (Docker) | Only with `--allow-host-tools` |
+| `apptainer` | Yes (Apptainer) | Only with `--allow-host-tools` |
+| `none,apptainer` | Yes (Apptainer) | Only with `--allow-host-tools` |
 
 ```bash
-# Use Docker for containerized tasks (also handles bare tasks)
+# Use Docker for containerized tasks
 gowe-worker --runtime docker
 
-# Use Apptainer for HPC environments (also handles bare tasks)
+# Use Apptainer for HPC environments
 gowe-worker --runtime apptainer
 
 # Apptainer with local SIF images
 gowe-worker --runtime apptainer --image-dir /scout/containers/
 
 # No containers - only bare execution (DockerRequirement tasks are skipped)
-gowe-worker --runtime none
+gowe-worker --runtime none --allow-host-tools
 
-# Explicit multi-runtime: advertise both capabilities
-gowe-worker --runtime none,apptainer
+# Apptainer, and also tools without a container on the host
+gowe-worker --runtime none,apptainer --allow-host-tools
 ```
 
 ### Custom work directory
@@ -800,19 +811,20 @@ uses this to match tasks to capable workers.
 
 ### none (default)
 
-Executes commands directly on the host system. Tasks with `DockerRequirement`
-are **not dispatched** to `none`-only workers — they stay queued until a
-container-capable worker picks them up.
+Executes commands directly on the host system, so it needs
+`--allow-host-tools` (the worker refuses to start without it). Tasks with
+`DockerRequirement` are **not dispatched** to `none`-only workers — they stay
+queued until a container-capable worker picks them up.
 
 ```bash
-gowe-worker --runtime none
+gowe-worker --runtime none --allow-host-tools
 ```
 
 ### docker
 
-Executes containerized tasks via Docker. Also handles bare tasks (no
-`DockerRequirement`) by running commands locally. Requires Docker daemon
-running and user in docker group.
+Executes containerized tasks via Docker. Handles bare tasks (no
+`DockerRequirement`) by running commands locally only with
+`--allow-host-tools`. Requires Docker daemon running and user in docker group.
 
 ```bash
 gowe-worker --runtime docker
@@ -820,8 +832,9 @@ gowe-worker --runtime docker
 
 ### apptainer
 
-Executes containerized tasks via Apptainer (Singularity). Also handles bare
-tasks. Suitable for HPC clusters and rootless container execution.
+Executes containerized tasks via Apptainer (Singularity). Handles bare tasks
+only with `--allow-host-tools`. Suitable for HPC clusters and rootless
+container execution.
 
 ```bash
 gowe-worker --runtime apptainer
@@ -830,12 +843,13 @@ gowe-worker --runtime apptainer
 ### Multi-runtime
 
 Workers can advertise multiple runtimes. The scheduler dispatches container
-tasks only to workers with a container runtime; bare tasks go to any worker.
-At execution time, the worker selects the appropriate runtime per task.
+tasks only to workers with a container runtime; bare tasks only to workers
+started with `--allow-host-tools` (or of an older release). At execution time,
+the worker selects the appropriate runtime per task.
 
 ```bash
 # Can handle both bare and Apptainer tasks
-gowe-worker --runtime none,apptainer
+gowe-worker --runtime none,apptainer --allow-host-tools
 ```
 
 ## Service Mode

@@ -39,7 +39,7 @@ func main() {
 	flag.StringVar(&cfg.HostID, "host-id", "", "Host identity reported at registration, used verbatim (1-64 chars of [A-Za-z0-9._-]; default: hash of /etc/machine-id, boot id or hostname)")
 	var workerKeyArgv, workerKeyFile string
 	flag.StringVar(&workerKeyArgv, "worker-key", "", "REFUSED (any use, even empty): the key would be visible in /proc/<pid>/cmdline; use --worker-key-file")
-	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on every worker")
+	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on a worker with --allow-host-tools")
 	flag.StringVar(&cfg.Runtime, "runtime", "none", "Container runtime(s), comma-separated (docker, apptainer, none)")
 	flag.StringVar(&cfg.WorkDir, "workdir", "", "Local working directory (default: $TMPDIR/gowe-worker)")
 	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket; shock:// is refused: Shock uploads follow a submission's output_destination)")
@@ -66,6 +66,7 @@ func main() {
 	// Degraded-mode flags (reduced tool isolation).
 	flag.BoolVar(&cfg.InheritHostEnv, "inherit-host-env", false, "DEGRADED: let tools run directly on the host (--runtime none) inherit the worker's full environment instead of an allow-list")
 	flag.BoolVar(&cfg.ApptainerNoContainall, "apptainer-no-containall", false, "DEGRADED: run Apptainer without --containall (--cleanenv is kept), for hosts without namespace support")
+	flag.BoolVar(&cfg.AllowHostTools, "allow-host-tools", false, "DEGRADED: run tools without a container (no DockerRequirement) directly on this host as the worker's user, which can read the worker key file, --secret values and other tasks' files (trusted single-tenant groups only); without it such tasks fail, and the server routes them to a worker that has it. Required with --runtime none")
 
 	// GPU flags.
 	flag.BoolVar(&cfg.GPU.Enabled, "gpu", false, "Enable GPU support (passes --nv to Apptainer, --gpus to Docker)")
@@ -220,6 +221,9 @@ func main() {
 	if cfg.ApptainerNoContainall {
 		logger.Warn("--apptainer-no-containall is set: Apptainer containers share the host PID namespace and /tmp; only --cleanenv remains")
 	}
+	if cfg.AllowHostTools {
+		logger.Warn("--allow-host-tools is set: tools without a container run directly on this host as the worker's user and can read its key file, secrets and other tasks' files")
+	}
 
 	// Validate --concurrency (the capacity and GPU inventory checks follow in
 	// worker.New, after CPU/memory/GPU auto-detection).
@@ -266,6 +270,12 @@ func main() {
 		os.Exit(1)
 	}
 	cfg.ServicePortLo, cfg.ServicePortHi = portLo, portHi
+
+	// Without a container runtime every tool runs on the host.
+	if err := checkHostToolsFlag(declaredRuntime, cfg.Runtime, cfg.AllowHostTools); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 
 	// Parse Docker host path map from flag or environment variable.
 	if dockerHostPathMapStr == "" {
@@ -519,6 +529,7 @@ func main() {
 		"service_mode", cfg.ServiceMode,
 		"keep_services", cfg.KeepServices,
 		"gpu_share", cfg.GPUShare,
+		"allow_host_tools", cfg.AllowHostTools,
 	)
 
 	// Non-zero also when a newer process of this worker took up its row
@@ -553,6 +564,20 @@ func parsePathMap(s string) map[string]string {
 		}
 	}
 	return result
+}
+
+// checkHostToolsFlag refuses a worker without a container runtime (after
+// validateInstalledRuntimes: --runtime none, or no declared runtime
+// installed) unless --allow-host-tools is set: it could run every tool only
+// directly on the host. A "none" next to a container runtime changes
+// nothing: tools with a DockerRequirement run in that runtime and tools
+// without one need --allow-host-tools in any case.
+func checkHostToolsFlag(declared, installed string, allow bool) error {
+	if allow || model.HasContainerRuntime(model.ContainerRuntime(installed)) {
+		return nil
+	}
+	return fmt.Errorf("--runtime %s leaves no container runtime (installed: %s): every tool would run directly on this host as the worker's user; "+
+		"use --runtime apptainer or docker, or start with --allow-host-tools (trusted single-tenant groups only)", declared, installed)
 }
 
 // validateInstalledRuntimes checks that each declared runtime binary actually

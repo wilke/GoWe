@@ -30,6 +30,8 @@ func newKeptTestWorker(t *testing.T, serverURL string, rt Runtime) *Worker {
 		workDir: t.TempDir(),
 		active:  newActiveTaskSet(),
 		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		allowHostTools: true,
 	}
 }
 

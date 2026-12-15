@@ -271,6 +271,8 @@ func TestExecuteTaskCleanupWiring(t *testing.T) {
 			workDir: workDir,
 			active:  newActiveTaskSet(),
 			logger:  slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+
+			allowHostTools: true,
 		}, workDir
 	}
 
@@ -366,6 +368,8 @@ func TestLegacyStageOutFailureKeepsData(t *testing.T) {
 		workDir: workDir,
 		active:  newActiveTaskSet(),
 		logger:  slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+
+		allowHostTools: true,
 	}
 
 	task := &model.Task{ID: "task_so", Inputs: map[string]any{

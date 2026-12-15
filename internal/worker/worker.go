@@ -70,6 +70,7 @@ type Worker struct {
 	keptMu            sync.Mutex               // Serializes the kept-dir sweep with archiving/creating a task dir
 	wdLock            *workDirLock             // Owner or sharer flock on the workdir (workdirlock.go; nil: none, no sweep)
 	inheritHostEnv    bool                     // Degraded: local/bare tools inherit the full worker env
+	allowHostTools    bool                     // Tools without a container may run on the host (--allow-host-tools)
 	noContainall      bool                     // Degraded: apptainer runs without --containall
 	serviceMode       bool                     // --service-mode: runs gowe:Service tasks only (service.go)
 	advertiseHost     string                   // Host reported in service statuses (--advertise-host)
@@ -179,6 +180,12 @@ type Config struct {
 	// apptainer invocations. Degraded mode; reported in the registration
 	// labels.
 	ApptainerNoContainall bool
+
+	// AllowHostTools lets tools without a container run directly on the
+	// worker host as the worker's user (--allow-host-tools). Without it such
+	// a task is reported FAILED before anything is staged or run. Reported
+	// at registration (host_tools) and in the registration labels.
+	AllowHostTools bool
 
 	// WorkspaceStager enables the ws:// workspace stager for BV-BRC.
 	WorkspaceStager bool
@@ -513,6 +520,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		keepTaskDirs:      cfg.KeepTaskDirs,
 		keptTaskDirTTL:    cfg.KeptTaskDirTTL,
 		inheritHostEnv:    cfg.InheritHostEnv,
+		allowHostTools:    cfg.AllowHostTools,
 		noContainall:      cfg.ApptainerNoContainall,
 		active:            newActiveTaskSet(),
 		concurrency:       slots,
@@ -664,6 +672,12 @@ func degradedLabels(cfg Config) map[string]string {
 		}
 		labels["apptainer_containall"] = "false"
 	}
+	if cfg.AllowHostTools {
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels["host_tools"] = "true"
+	}
 	return labels
 }
 
@@ -735,6 +749,7 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	}
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
+	regOpts.HostTools = w.allowHostTools
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
 		regOpts.Resumable = true
@@ -1181,6 +1196,13 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		}
 	}
 
+	// A tool without a container would run on this host as the worker's
+	// user: only with --allow-host-tools.
+	if err := w.hostToolRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
+
 	// GPU access for this task: the worker's static config, or devices of its
 	// own (possibly after a wait), or none.
 	gpu, err := w.taskGPU(runCtx, task, hold)
@@ -1229,6 +1251,32 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// Legacy path: use _base_command from task.Inputs (legacyTaskRefusal
 	// checked its shape before anything ran).
 	return w.executeLegacy(runCtx, task, taskDir, gpu, releaseGPU)
+}
+
+// hostToolRefusal returns why a task is not run, or nil: without
+// --allow-host-tools, a task that would run directly on the worker host (a
+// tool without DockerRequirement, or with one but no container runtime; a
+// legacy task on the bare runtime). A gowe:Execution.docker_image hint alone
+// does not put a tool in a container on a worker, so it does not count.
+// Services always run in a container (executeService checks the image).
+func (w *Worker) hostToolRefusal(task *model.Task) error {
+	if w.allowHostTools || w.serviceMode {
+		return nil
+	}
+	if task.HasTool() {
+		tool, err := w.parser.ParseToolFromMap(task.Tool)
+		if err != nil {
+			return fmt.Errorf("parse tool: %w", err)
+		}
+		if cwltool.HasDockerRequirement(tool) && (w.containerRuntime == "docker" || w.containerRuntime == "apptainer") {
+			return nil
+		}
+	} else if _, bare := w.runtime.(*BareRuntime); !bare {
+		return nil
+	}
+	return errors.New("this worker runs tools only in a container: the tool declares no DockerRequirement " +
+		"(or the worker has no container runtime), so it would run directly on the worker host; " +
+		"a worker started with --allow-host-tools runs such tools")
 }
 
 // legacyTaskRefusal returns why a task without a tool is not run, or nil:

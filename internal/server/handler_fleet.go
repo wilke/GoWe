@@ -25,7 +25,7 @@ type FleetMember struct {
 	LastSeen    time.Time         `json:"last_seen"`
 	CurrentTask string            `json:"current_task,omitempty"`
 	// Labels carries only the degraded-mode registration labels
-	// (inherit_host_env, apptainer_containall) so the fleet view can flag
+	// (inherit_host_env, apptainer_containall, host_tools) so the fleet view can flag
 	// workers running with reduced tool isolation.
 	Labels map[string]string `json:"labels,omitempty"`
 }
