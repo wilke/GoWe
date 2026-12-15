@@ -135,6 +135,8 @@ gowe-worker --dataset boltz=/data/boltz,chai=/data/chai
 
 Secrets are injected into every container the worker runs. They are never sent to the server, stored in task data, or exposed in the API/UI/logs. Only secret names are logged at startup.
 
+**Worker secrets are shared with every submitter who may use the worker's group.** Every tool the worker runs, whoever submitted it, gets every `--secret` value in its environment; there is no per-tool or per-user scoping. Log redaction masks the values in reported logs, but a tool can still write them to its output files, send them over the network, or use them. Give a worker only secrets that every user allowed to target its group (see the worker group access policy) may hold, and put workers that need a secret for a few trusted tools in a group of their own, restricted to those users.
+
 ```bash
 # Inline secrets (repeatable)
 gowe-worker --secret HF_TOKEN=hf_abc123 --secret API_KEY=xyz
@@ -164,10 +166,41 @@ HUGGING_FACE_HUB_TOKEN=hf_abc123
 | `--http-timeout` | `5m` | HTTP request timeout |
 | `--http-retries` | `3` | Number of retry attempts |
 | `--http-retry-delay` | `1s` | Initial retry delay (exponential backoff) |
-| `--http-credentials` | | Path to credentials JSON file |
+| `--http-credentials` | | Path to credentials JSON file. A request carrying one of these credentials does not follow a redirect to another scheme, host or port (see [Stage-in network rule](#stage-in-network-rule)) |
 | `--http-upload-url` | | URL template for StageOut uploads |
 | `--http-upload-method` | `PUT` | HTTP method for uploads (PUT or POST) |
 | `--staging-token-http-hosts` | (none) | Hosts that may receive the submitter's staging token over http(s): `host` or `host:port`, matched exactly and case-insensitively against the URL's host, with the scheme's default port filled in on both sides (`data.example.org` = `data.example.org:443` for https, = `:80` for http; no wildcards; `example.org` does not match `example.org:8443`). ASCII names only (`[A-Za-z0-9.-]`, a non-ASCII name in its `xn--` form) or a bracketed IPv6 address; port 1-65535 without leading zeros; anything else is a start-up error. Repeatable, also comma-separated. Sent only over `https` with TLS verification on (never with `--insecure`, which is refused together with a non-loopback entry), or `http` to a loopback IP address (`127.0.0.0/8`, `[::1]`; not `localhost`; a WARN at start-up for each such entry). Default: the token is never sent over http(s). See [Per-Task Credentials](#per-task-credentials) |
+| `--stage-in-deny-private` | `false` | Also refuse http(s) staging connections to loopback (`127.0.0.0/8`, `::1`), private (RFC 1918, `fc00::/7`) and unspecified addresses. Link-local and cloud metadata addresses are always refused. See [Stage-in network rule](#stage-in-network-rule) |
+
+#### Stage-in network rule
+
+The http(s) stager checks every connection it makes (submitted `http://` /
+`https://` inputs, every redirect hop, and `--http-upload-url` uploads) on
+the **resolved** IP address, right before connecting, so a name that
+resolves to a refused address and a redirect to one are refused alike:
+
+- Always refused: link-local addresses (`169.254.0.0/16`, `fe80::/10`, also
+  IPv4-mapped) and cloud metadata addresses (`100.100.100.200`,
+  `fd00:ec2::254`; `169.254.169.254` is link-local).
+- With `--stage-in-deny-private`, also: loopback (`127.0.0.0/8`, `::1`),
+  private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) and
+  unspecified (`0.0.0.0`, `::`) addresses.
+- Exempt: hosts the operator named, matched on the host and port being
+  dialled: `--staging-token-http-hosts` and `--shock-host` entries (an entry
+  without a port covers ports 80 and 443), the host of `--http-upload-url`,
+  and `--http-credentials` entries (`host:port`, `host` on any port, or
+  `*.domain`). Such a host may resolve to any address.
+
+A refused connection fails the staging at once (no retry) with `address
+refused by the worker's stage-in network rule (<reason> <address>)`; the
+error does not carry the URL's path or query. Nothing is sent to a refused
+address. Shock (`shock://`) and Workspace (`ws://`) staging use their own
+clients and are not affected.
+
+A request that carries a credential, the task's staging token or a
+`--http-credentials` entry, does not follow a redirect to another scheme,
+host or port (`redirect to another scheme, host or port refused: the request
+carries a credential (to https://other.example)`), and is not retried.
 
 #### Logging
 
@@ -732,9 +765,11 @@ storage host only, and is used for nothing else), and for `http://`/`https://` s
 - A request carrying the token does not follow a redirect to another scheme,
   host or port: the request fails with `redirect to another scheme, host or
   port refused ... (to https://other.example)` (scheme and host only, never
-  the target's path or query), and is not retried. Redirects within the same
-  scheme, host and port, and redirects of requests without the token, are
-  followed as before.
+  the target's path or query), and is not retried. The same holds for a
+  request carrying a `--http-credentials` credential. Redirects within the
+  same scheme, host and port, and redirects of requests without any
+  credential, are followed (subject to the
+  [stage-in network rule](#stage-in-network-rule)).
 
 The task's `HTTPHeaders` override is applied to every request as before.
 

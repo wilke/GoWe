@@ -133,6 +133,8 @@ func main() {
 	flag.StringVar(&httpUploadMethod, "http-upload-method", "PUT", "HTTP method for uploads (PUT or POST)")
 	var stagingTokenHostArgs []string
 	flag.Var(&rawListFlag{values: &stagingTokenHostArgs}, "staging-token-http-hosts", "Hosts ('host' or 'host:port', ASCII names only, exact and case-insensitive match against the URL's host, the scheme's default port implied when absent, no wildcards) that may receive the submitter's staging token over https (never with --insecure), or http to a loopback IP address (127.0.0.0/8, [::1]; not 'localhost') (repeatable, also comma-separated; default none: the token is never sent over http(s))")
+	var stageInDenyPrivate bool
+	flag.BoolVar(&stageInDenyPrivate, "stage-in-deny-private", false, "Also refuse http(s) staging connections to loopback, private (RFC 1918, fc00::/7) and unspecified addresses (link-local and cloud metadata addresses are always refused); hosts named in --staging-token-http-hosts, --http-credentials, --http-upload-url and --shock-host are exempt")
 
 	// S3 stager flags.
 	var s3Endpoint string
@@ -411,6 +413,8 @@ func main() {
 	}
 	cfg.Stager.HTTP.StagingTokenHosts = stagingTokenHosts
 	logger.Info("staging token http hosts", "hosts", stagingTokenHosts)
+	cfg.Stager.HTTP.DenyPrivate = stageInDenyPrivate
+	logger.Info("http(s) staging network rule", "deny_link_local_and_metadata", true, "deny_private", stageInDenyPrivate)
 
 	// Load credentials from file if specified.
 	if httpCredentials != "" {

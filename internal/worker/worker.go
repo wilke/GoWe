@@ -369,6 +369,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		UploadPath:     cfg.Stager.HTTP.UploadPath,
 
 		StagingTokenHosts: cfg.Stager.HTTP.StagingTokenHosts,
+		DenyPrivate:       cfg.Stager.HTTP.DenyPrivate,
+		ApprovedHosts:     cfg.Stager.Shock.Hosts,
 		Logger:            logger,
 	}
 
