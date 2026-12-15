@@ -2808,30 +2808,41 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 }
 
 // --- Session operations ---
+//
+// A session row is keyed by sessionKey(id), never by the id itself (the
+// session cookie), and its provider token is stored like a submission's
+// (encryptToken, bound to the row by sessionTokenAAD). Callers pass and get
+// the id; only the database holds the key.
 
 func (s *SQLStore) CreateSession(ctx context.Context, sess *model.Session) error {
-	s.logger.Debug("sql", "op", "insert", "table", "sessions", "id", sess.ID)
+	key := sessionKey(sess.ID)
+	s.logger.Debug("sql", "op", "insert", "table", "sessions", "key", key)
 
-	_, err := s.db.ExecContext(ctx,
+	storedToken, err := s.encryptToken(sess.Token, sessionTokenAAD(key))
+	if err != nil {
+		return fmt.Errorf("session token: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO sessions (id, user_id, username, role, token, token_exp, created_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.UserID, sess.Username, sess.Role,
-		sess.Token, sess.TokenExp.Unix(),
+		key, sess.UserID, sess.Username, sess.Role,
+		storedToken, sess.TokenExp.Unix(),
 		sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(),
 	)
 	return err
 }
 
 func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, error) {
-	s.logger.Debug("sql", "op", "select", "table", "sessions", "id", id)
+	key := sessionKey(id)
+	s.logger.Debug("sql", "op", "select", "table", "sessions", "key", key)
 
 	var sess model.Session
 	var tokenExp, createdAt, expiresAt int64
 
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, username, role, token, token_exp, created_at, expires_at
-		 FROM sessions WHERE id = ?`, id,
-	).Scan(&sess.ID, &sess.UserID, &sess.Username, &sess.Role,
+		`SELECT user_id, username, role, token, token_exp, created_at, expires_at
+		 FROM sessions WHERE id = ?`, key,
+	).Scan(&sess.UserID, &sess.Username, &sess.Role,
 		&sess.Token, &tokenExp, &createdAt, &expiresAt)
 
 	if err == sql.ErrNoRows {
@@ -2840,7 +2851,11 @@ func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, e
 	if err != nil {
 		return nil, err
 	}
+	if sess.Token, err = s.decryptToken(sess.Token, sessionTokenAAD(key)); err != nil {
+		return nil, fmt.Errorf("session token: %w", err)
+	}
 
+	sess.ID = id
 	sess.TokenExp = time.Unix(tokenExp, 0)
 	sess.CreatedAt = time.Unix(createdAt, 0)
 	sess.ExpiresAt = time.Unix(expiresAt, 0)
@@ -2849,9 +2864,10 @@ func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, e
 }
 
 func (s *SQLStore) DeleteSession(ctx context.Context, id string) error {
-	s.logger.Debug("sql", "op", "delete", "table", "sessions", "id", id)
+	key := sessionKey(id)
+	s.logger.Debug("sql", "op", "delete", "table", "sessions", "key", key)
 
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, key)
 	return err
 }
 

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -137,6 +138,13 @@ func ClearSessionCookie(w http.ResponseWriter, basePath string) {
 		HttpOnly: true,
 		MaxAge:   -1,
 	})
+}
+
+// sessionLogID is what a log line shows of a session id: a short hash of it,
+// which tells sessions apart but cannot be used as a cookie.
+func sessionLogID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:6])
 }
 
 // generateSessionID generates a cryptographically secure random session ID.

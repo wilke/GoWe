@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/me/gowe/internal/bvbrc"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -26,11 +27,30 @@ func SessionFromContext(ctx context.Context) *model.Session {
 	return sess
 }
 
+// sessionFromRequest returns the session of r's cookie (nil for none or an
+// expired one). A session whose user or token is on the auth denylist now is
+// deleted and not returned.
+func (ui *UI) sessionFromRequest(r *http.Request) (*model.Session, error) {
+	sess, err := ui.sessions.GetSessionFromRequest(r)
+	if err != nil || sess == nil {
+		return sess, err
+	}
+	if ui.denylist != nil && ui.denylist.Denied(sess.Username, bvbrc.ParseToken(sess.Token).TokenID) {
+		ui.logger.Warn("session ended: user or token on the auth denylist", "username", sess.Username, "session", sessionLogID(sess.ID))
+		if err := ui.sessions.DeleteSession(r.Context(), sess.ID); err != nil {
+			ui.logger.Error("delete denylisted session", "session", sessionLogID(sess.ID), "error", err)
+		}
+		return nil, nil
+	}
+	return sess, nil
+}
+
 // AuthMiddleware validates the session and adds it to the request context.
-// If no valid session exists, it redirects to the login page.
+// If no valid session exists, it redirects to the login page. A session of a
+// user or token on the auth denylist is deleted (sessionFromRequest).
 func (ui *UI) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sess, err := ui.sessions.GetSessionFromRequest(r)
+		sess, err := ui.sessionFromRequest(r)
 		if err != nil {
 			ui.logger.Error("session lookup failed", "error", err)
 			http.Redirect(w, r, ui.href("/login"), http.StatusSeeOther)
@@ -99,8 +119,8 @@ func (ui *UI) withLiveRole(r *http.Request) (*http.Request, error) {
 }
 
 // LiveRoleMiddleware replaces the session's role, for this request, by the
-// role the user has now (withLiveRole). The worker group pages use it, so
-// that they act for a server admin only while the user is one. Must be used
+// role the user has now (withLiveRole). Every authenticated page uses it, so
+// that it acts for a server admin only while the user is one. Must be used
 // after AuthMiddleware.
 func (ui *UI) LiveRoleMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +236,7 @@ func firstForwardedHost(r *http.Request) string {
 // OptionalAuthMiddleware adds the session to context if available but doesn't require it.
 func (ui *UI) OptionalAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sess, _ := ui.sessions.GetSessionFromRequest(r)
+		sess, _ := ui.sessionFromRequest(r)
 		if sess != nil {
 			ctx := context.WithValue(r.Context(), sessionContextKey, sess)
 			r = r.WithContext(ctx)

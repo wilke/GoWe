@@ -741,6 +741,14 @@ func migrate(ctx context.Context, db *sqlDB) error {
 		return fmt.Errorf("backfill tasks.is_service: %w", err)
 	}
 
+	// Sessions are keyed by a hash of the session id (hex, never starting
+	// with "sess") and hold an encrypted token. Rows of the earlier form
+	// (the id itself as key, the token in plaintext) are deleted: their
+	// users log in again. Idempotent: no row of the current form matches.
+	if _, err := db.ExecContext(ctx, `DELETE FROM sessions WHERE id LIKE 'sess%'`); err != nil {
+		return fmt.Errorf("delete sessions of the earlier form: %w", err)
+	}
+
 	// Label vocabulary table.
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS label_vocabulary (

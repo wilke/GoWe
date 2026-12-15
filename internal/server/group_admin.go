@@ -26,7 +26,7 @@ import (
 // server admin is the front end's input (ui.GroupActor.IsAdmin); both derive
 // it per request by the same rule: the REST API in apiAuthMiddleware, the UI
 // in its LiveRoleMiddleware and AdminMiddleware (configured admin or stored
-// role admin; the UI does not consult the auth denylist).
+// role admin; both refuse a user or token on the auth denylist).
 
 var _ ui.GroupAdmin = (*Server)(nil)
 

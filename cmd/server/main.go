@@ -241,8 +241,9 @@ func main() {
 	// Configure provider-token encryption at rest. A configured key encrypts the
 	// submitter's token in submissions.user_token, a service identity's storage
 	// credential in submissions.storage_token and any bearer or storage
-	// credential in tasks.runtime_hints. With no key, delegated submissions
-	// (those carrying a provider token or a storage token) are refused unless
+	// credential in tasks.runtime_hints, and a web UI session's token in
+	// sessions.token. With no key, delegated submissions (those carrying a
+	// provider token or a storage token) and web UI logins are refused unless
 	// --allow-plaintext-tokens is set.
 	tokenCipher, err := loadTokenCipher(*tokenKeyFile)
 	if err != nil {
@@ -264,7 +265,7 @@ func main() {
 	default:
 		// Fail closed: no key, no explicit opt-in.
 		st.ConfigureTokenEncryption(nil, true)
-		logger.Warn("no token-encryption key configured; delegated submissions carrying a provider token will be refused — set GOWE_TOKEN_KEY (or pass --allow-plaintext-tokens to allow plaintext)")
+		logger.Warn("no token-encryption key configured; delegated submissions carrying a provider token and web UI logins will be refused — set GOWE_TOKEN_KEY (or pass --allow-plaintext-tokens to allow plaintext)")
 	}
 
 	// F11 sweep: clear delegated credentials and delivered secrets left on

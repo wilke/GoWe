@@ -481,13 +481,15 @@ What a manager can do, and what removing one does not undo:
 
 The web UI has two pages for the policy. They run the same server code as the REST routes (the same checks,
 limits, `409`s, log lines and lock-reload-recheck). Whether the signed-in user is a server admin is decided on every
-request to these pages and to every `/admin` page, by the rule the REST API applies: a configured admin
+request to every signed-in page of the UI (these pages, every `/admin` page, the submission, task and workflow
+pages), by the rule the REST API applies: a configured admin
 (`--admins`, `GOWE_ADMINS`, config file) or a user whose stored role is `admin`
 (`PUT /api/v1/admin/users/{username}/role`); the role recorded in the session at login is not used. An admin who is
 demoted (stored role `user` and not configured) gets `403` on the next request and is no longer an admin for the
 group operations; a user who is promoted gains access without logging in again. As on the REST API, removing a user
-from the configured admins alone does not demote them while their stored role is `admin`. Unlike the REST API, the UI
-does not consult `--auth-denylist`. The pages:
+from the configured admins alone does not demote them while their stored role is `admin`. Like the REST API, the UI
+applies `--auth-denylist` (username and the token's id): a denylisted user or token cannot log in, and an existing
+session of one is deleted on its next request (the browser is sent to the login page). The pages:
 
 - **`/admin/worker-groups`** (server admins only; *Worker groups* tab of the admin pages): every rule with its
   users (expandable), managers, *admins allowed*, the number of worker keys valid for exactly the group, the
@@ -526,7 +528,7 @@ from another subdomain of the same site; this check refuses those.) Behind a rev
 must pass the browser's host on as `Host`, or as `X-Forwarded-Host` with `--behind-proxy`; otherwise same-origin
 forms are refused too. The limit: the check tells sites apart by origin only, so another application served from the
 **same origin** (same scheme, host and port, e.g. under another path of the same proxy) is not covered; serve GoWe
-from an origin of its own. The login form is outside this check.
+from an origin of its own. The login form (`POST /login`) is checked the same way.
 
 The policy is applied when a task is created or re-queued:
 
