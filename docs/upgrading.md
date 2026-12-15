@@ -41,13 +41,41 @@ below cover the exceptions.
   submission they may read (with `submission_id`); see [server.md](tools/server.md#get-apiv1filesdownload).
 - **Behaviour change**: a worker refuses a tool without a container (no `DockerRequirement`) unless it is started with
   `--allow-host-tools`: such a task is reported `FAILED` before staging, and a worker without the flag registers
-  `host_tools: false`, so the server offers it only tasks that name a container image. `--runtime none` requires the
-  flag (start-up error otherwise). The test and development workers (`docker-compose.yml`, `scripts/run-all-tests.sh`)
-  and the conformance scripts set it. A workflow with container-less tools needs a container added to those tools or a
-  worker group whose workers opt in with `--allow-host-tools`.
+  `host_tools: false`, so the server offers it only tasks that run in a container: a tool with a `DockerRequirement`
+  (in requirements or hints), or a task without a tool that names an image. A `gowe:Execution.docker_image` hint alone
+  does not put a tool in a container. A step whose tool has no container, while no online worker of its group runs
+  host tools, is deferred and then failed by the dispatch preflight, and a queued task in that state is reported as
+  stuck (failed with `--stuck-task-action fail`); both messages name `--allow-host-tools`. `--runtime none` requires
+  the flag (start-up error otherwise). **The default `--runtime` of `gowe-worker` is `none`**, so a worker started
+  without `--runtime`, or whose declared runtimes are not installed (they are dropped with a WARN), no longer starts
+  unless it has `--allow-host-tools`. The test and development workers (`docker-compose.yml`,
+  `scripts/run-all-tests.sh`) and the conformance scripts set it. A workflow with container-less tools needs a
+  container added to those tools or a worker group whose workers opt in with `--allow-host-tools`.
 - **Behaviour change**: on workers and in the server's host executors a task fails when one of its collected outputs
   (or its `stdin`) resolves outside the task's directories and the job's inputs, or is a link that does not resolve
-  (dangling).
+  (dangling). A `File` or `Directory` written in the tool's own `InitialWorkDirRequirement` listing is copied into the
+  working directory there (it was linked), so outputs naming it are collected; `cwl-runner` still links it.
+- **Behaviour change**: all web UI sessions end at the upgrade: sessions are now stored by a hash of their id with the
+  token encrypted, and start-up deletes those stored in the earlier form, so every signed-in user signs in again.
+- **Behaviour change**: a web UI sign-in needs the token-encryption key (`GOWE_TOKEN_KEY` or `--token-key-file`);
+  without one, sign-ins are refused unless the server runs with `--allow-plaintext-tokens`, as delegated submissions
+  already were.
+- **Behaviour change**: one CWL JavaScript expression evaluation (its `expressionLib` included) may take at most
+  `--expression-timeout` (server, worker and `cwl-runner`; default `30s`; `0` = no limit, with a start-up WARN on
+  server and worker); an evaluation over it fails. Limits that are not configurable: an expression result nested
+  deeper than 512 levels, holding more than 4,000,000 values or more than 64 MiB of text, or cyclic, is refused;
+  goja's recursive built-ins (`JSON.parse`, `JSON.stringify`, `Array.prototype.flat`, array-to-text conversion) walk
+  at most 1000 levels; inputs (`inputs`, `self`) are readable to a depth of 20,000.
+- **Behaviour change**: a worker's http(s) stage-in always refuses link-local addresses (`169.254.0.0/16`, which holds
+  the usual metadata address `169.254.169.254`, and `fe80::/10`) and the cloud metadata addresses `100.100.100.200`
+  and `fd00:ec2::254`, checked on the resolved address of every connection, redirects included. Hosts named in
+  `--staging-token-http-hosts`, `--shock-host`, `--http-credentials` or `--http-upload-url` are exempt. The new
+  `--stage-in-deny-private` also refuses loopback, private and unspecified addresses.
+- **Behaviour change**: container image references (`dockerPull`, `dockerImageId`, `gowe:Execution.docker_image`) must
+  not start with `-` or contain white space or control characters, and a relative `.sif` name must not contain a `..`
+  element; registration refuses such a reference (`400`) and the worker checks again before launch. On a worker a
+  relative `.sif` name without `--image-dir` is refused (the task fails before launch); symbolic links inside the image
+  directory are followed as before, and absolute `.sif` paths are used as given.
 - **Behaviour change**: on workers and in the server's host executors a task fails when an output is a FIFO, socket or
   device. On every executor (`cwl-runner` included) a task fails when an output's `basename` is not a plain file name
   (empty, `.`, `..`, or containing `/`); a `stdout`/`stderr` file name must be a local relative name.
