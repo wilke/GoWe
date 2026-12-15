@@ -146,11 +146,15 @@ type Store interface {
 	// read-modify-write here would be in the same clobber class as F-J: it
 	// could overwrite a concurrent checkout's external_id/started_at.
 	UpdateTaskPriority(ctx context.Context, id string, priority int) error
+	// SetSubmissionPriority sets the queue priority of a top-level
+	// submission, its sub-workflow submissions and all their tasks, and
+	// returns the previous one (ErrSubmissionNotFound, *NotTopLevelError).
+	SetSubmissionPriority(ctx context.Context, id string, priority int) (int, error)
 	GetTasksByState(ctx context.Context, state model.TaskState) ([]*model.Task, error)
 	GetActiveTasks(ctx context.Context) ([]*model.Task, error)
 	// ListActiveTasks lists the active tasks (sub-workflow proxies left
-	// out) filtered by opts (see model.ActiveTaskListOptions), highest
-	// priority then oldest first, with the totals per state. Who may see
+	// out) filtered by opts (see model.ActiveTaskListOptions), in the
+	// worker queue order, with the totals per state. Who may see
 	// which is the caller's check.
 	ListActiveTasks(ctx context.Context, opts model.ActiveTaskListOptions) (*model.ActiveTaskList, error)
 	GetTaskSummaries(ctx context.Context, submissionIDs []string) (map[string]model.TaskSummary, error)

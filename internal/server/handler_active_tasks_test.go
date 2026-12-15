@@ -77,7 +77,7 @@ func seedActiveTask(t *testing.T, st store.Store, subID, parentTask, id, owner, 
 // entryKeys are the JSON keys an entry may have.
 var entryKeys = map[string]bool{
 	"task_id": true, "submission_id": true, "step_id": true, "scatter_index": true, "state": true,
-	"executor_type": true, "worker_group": true, "priority": true, "created_at": true, "started_at": true,
+	"executor_type": true, "worker_group": true, "submission_priority": true, "priority": true, "created_at": true, "started_at": true,
 	"owner": true, "workflow_name": true, "worker_name": true,
 	"charged_cores": true, "charged_ram_mb": true, "charged_gpus": true,
 }

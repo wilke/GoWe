@@ -211,6 +211,35 @@ func (s *Server) ListActiveTasks(ctx context.Context, actor ui.GroupActor, q ui.
 	return out, nil
 }
 
+// SetSubmissionPriority implements ui.GroupAdmin: server admins only (401
+// for no user, 403 for anyone else), a priority in range (400), an existing
+// (404) top-level (400 naming its top-level submission) submission. Logged
+// with the actor, the old and the new priority.
+func (s *Server) SetSubmissionPriority(ctx context.Context, actor ui.GroupActor, id string, priority int) (*ui.SubmissionPriorityChange, error) {
+	if e := errUnauthenticated(actor); e != nil {
+		return nil, e
+	}
+	if e := requireAdminActor(actor); e != nil {
+		return nil, e
+	}
+	if err := model.ValidateSubmissionPriority(priority); err != nil {
+		return nil, groupErr(ui.GroupErrInvalid, err.Error())
+	}
+	old, err := s.store.SetSubmissionPriority(ctx, id, priority)
+	var notTop *store.NotTopLevelError
+	switch {
+	case errors.Is(err, store.ErrSubmissionNotFound):
+		return nil, groupErr(ui.GroupErrNotFound, model.NewNotFoundError("submission", id).Message)
+	case errors.As(err, &notTop):
+		return nil, groupErr(ui.GroupErrInvalid, fmt.Sprintf(
+			"submission %s is a sub-workflow submission: set the priority of its top-level submission %s", id, notTop.RootID))
+	case err != nil:
+		return nil, s.internalErrFor(actor, "", err)
+	}
+	s.logger.Info("submission priority changed", "submission_id", id, "by", actor.Username, "old", old, "new", priority)
+	return &ui.SubmissionPriorityChange{SubmissionID: id, OldPriority: old, Priority: priority}, nil
+}
+
 // errRuleNotFound is the 404 of a group without a rule.
 func errRuleNotFound(group string) *ui.GroupError {
 	return groupErr(ui.GroupErrNotFound, model.NewNotFoundError("worker group policy", group).Message)

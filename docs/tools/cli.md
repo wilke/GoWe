@@ -270,6 +270,9 @@ Submission sub_abc123 [COMPLETED]  wall=322.4s scheduling=0.8s compute=301.2s qu
   task_001  assemble  0    worker    SUCCESS  task  4.1s   0.1s      3.6s      12.0s     270.5s   5.5s       288.0s  0
 ```
 
+`gowe status` also prints `Priority: N` when the submission's queue priority is not 0
+(see `gowe admin set-priority`).
+
 Queue/run durations follow the timing trust rules: a `QUEUED` worker or bvbrc
 task shows waiting time from its creation (its `started_at` is untrustworthy —
 `null` as of this endpoint's dispatch/staging attribution, or a stale dispatch
@@ -304,11 +307,13 @@ gowe list
 **Output:**
 
 ```
-ID              STATE       WORKFLOW            CREATED
-sub_abc123      COMPLETED   my-pipeline         2024-01-14 09:00:00
-sub_def456      RUNNING     genome-annotation   2024-01-15 10:30:00
-sub_ghi789      FAILED      assembly-pipeline   2024-01-15 11:00:00
+ID              STATE       WORKFLOW            PRIORITY  CREATED
+sub_abc123      COMPLETED   my-pipeline         0         2024-01-14 09:00:00
+sub_def456      RUNNING     genome-annotation   10        2024-01-15 10:30:00
+sub_ghi789      FAILED      assembly-pipeline   0         2024-01-15 11:00:00
 ```
+
+PRIORITY is the submission's queue priority (see `gowe admin set-priority`).
 
 ---
 
@@ -430,7 +435,18 @@ gowe admin worker-groups list|set|delete|default-deny ...   # see below
 gowe admin remove-worker <worker-id>
 gowe admin service-tokens create|list|revoke ...            # see below
 gowe admin force-release-service <submission-id> <task-id>
+gowe admin set-priority <submission-id> <priority>     # negative: <submission-id> -- -10
 ```
+
+**set-priority** sets the queue priority of a top-level submission (-100..100, default 0)
+through `PUT /api/v1/admin/submissions/{id}/priority`. Workers take queued tasks by the
+priority of their top-level submission (higher first), then task priority, then the age of
+the top-level submission (older first), then task age; sub-workflow submissions take their
+top-level submission's place and priority (setting it on a sub-workflow submission is refused
+with `400` naming the top-level one). The new value applies to tasks not yet handed out
+(queued, scheduled, future ones, and those a retry or requeue puts back); running tasks are
+not interrupted. Server admins only; the server logs who changed it, the old and the new
+value. The web UI's submission page has the same control for admins.
 
 **remove-worker** removes a worker of any group from the worker list. Only a worker that is
 offline and has sent no heartbeat for 3 x the server's worker timeout (90 s) is removed (the

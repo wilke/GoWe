@@ -1800,6 +1800,7 @@ var templates = map[string]string{
                         {{else}}
                         <span class="text-xs text-gray-500">{{if .QueuePosition}}Queue #{{.QueuePosition}}{{else}}No tasks{{end}}</span>
                         {{end}}
+                        {{if .Priority}}<span class="text-xs text-indigo-700" title="queue priority">priority {{.Priority}}</span>{{end}}
                     </td>
                     <!-- Created -->
                     <td class="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
@@ -1883,7 +1884,7 @@ var templates = map[string]string{
 
                 <!-- Footer -->
                 <div class="flex items-center justify-between text-xs text-gray-500">
-                    <span>{{if gt .TaskSummary.Total 0}}{{.TaskSummary.Success}}/{{.TaskSummary.Total}} tasks{{else}}{{if .QueuePosition}}Queue #{{.QueuePosition}}{{else}}No tasks{{end}}{{end}}</span>
+                    <span>{{if gt .TaskSummary.Total 0}}{{.TaskSummary.Success}}/{{.TaskSummary.Total}} tasks{{else}}{{if .QueuePosition}}Queue #{{.QueuePosition}}{{else}}No tasks{{end}}{{end}}{{if .Priority}} &middot; priority {{.Priority}}{{end}}</span>
                     <span>{{formatTime .CreatedAt}}</span>
                 </div>
             </div>
@@ -1918,6 +1919,22 @@ var templates = map[string]string{
                 <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-gray-100 text-gray-700">
                     Queue Position: #{{.Submission.QueuePosition}}
                 </span>
+                {{end}}
+                {{if .Submission.Priority}}
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-indigo-100 text-indigo-700"
+                      title="Queue priority of the top-level submission: its tasks not yet handed out go before those of lower priority">
+                    Priority {{.Submission.Priority}}
+                </span>
+                {{end}}
+                {{if .CanSetPriority}}
+                <form id="priority-form" hx-preserve="true" method="post" action="{{base}}/submissions/{{.Submission.ID}}/priority"
+                      class="inline-flex items-center space-x-1" title="Queue priority (-100..100, higher first); tasks already running are not affected">
+                    <input type="number" name="priority" min="-100" max="100" step="1" value="{{.Submission.Priority}}" required
+                           class="w-20 px-2 py-1 border border-gray-300 rounded text-sm">
+                    <button type="submit" class="inline-flex items-center px-3 py-1 border border-indigo-300 text-sm font-medium rounded text-indigo-700 bg-white hover:bg-indigo-50">
+                        Set priority
+                    </button>
+                </form>
                 {{end}}
                 <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium"
                       style="{{statePillGradient .Submission.State.String}} color: white; text-shadow: 0 1px 1px rgba(0,0,0,0.2);">
@@ -3170,6 +3187,7 @@ var templates = map[string]string{
                     <td class="px-4 py-3">
                         {{if .Linked}}<a href="{{base}}/submissions/{{.SubmissionID}}" class="text-sm text-indigo-600 hover:text-indigo-800 truncate" style="max-width: 200px;" title="{{.SubmissionID}}">{{if .WorkflowName}}{{.WorkflowName}}{{else}}{{.SubmissionID}}{{end}}</a>
                         {{else}}<span class="text-xs font-mono text-gray-500" title="{{.WorkflowName}}">{{.SubmissionID}}</span>{{end}}
+                        {{if .SubmissionPriority}}<span class="ml-1 text-xs text-indigo-700" title="submission priority (queue order)">priority {{.SubmissionPriority}}</span>{{end}}
                     </td>
                     {{if $.ShowUser}}<td class="px-4 py-3 text-sm text-gray-500">{{.Owner}}</td>{{end}}
                     <td class="px-4 py-3 text-xs text-gray-500">{{.ExecutorType}}</td>

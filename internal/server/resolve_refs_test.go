@@ -118,8 +118,9 @@ func (m *mockStore) TerminalizeTaskFrom(context.Context, *model.Task, model.Task
 func (m *mockStore) CASTaskState(context.Context, string, model.TaskState, model.TaskState) (bool, error) {
 	return true, nil
 }
-func (m *mockStore) MarkTaskRunning(context.Context, string) (bool, error) { return true, nil }
-func (m *mockStore) UpdateTaskPriority(context.Context, string, int) error { return nil }
+func (m *mockStore) MarkTaskRunning(context.Context, string) (bool, error)           { return true, nil }
+func (m *mockStore) UpdateTaskPriority(context.Context, string, int) error           { return nil }
+func (m *mockStore) SetSubmissionPriority(context.Context, string, int) (int, error) { return 0, nil }
 func (m *mockStore) ListSubmissionsAwaitingOutputStaging(context.Context) ([]*model.Submission, error) {
 	return nil, nil
 }

@@ -63,7 +63,10 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 			r.Post("/", ui.HandleSubmissionCreatePost)
 			r.Get("/export", ui.HandleSubmissionExport)
 			r.Route("/{id}", func(r chi.Router) {
-				r.Get("/", ui.HandleSubmissionDetail)
+				// LiveRoleMiddleware: the priority control is shown to a
+				// server admin now (actorFromContext), like the change itself.
+				r.With(ui.LiveRoleMiddleware).Get("/", ui.HandleSubmissionDetail)
+				r.With(ui.LiveRoleMiddleware).Post("/priority", ui.HandleSubmissionPriority)
 				r.Post("/cancel", ui.HandleSubmissionCancel)
 				r.Delete("/", ui.HandleSubmissionDelete)
 				r.Post("/resume", ui.HandleSubmissionResume)

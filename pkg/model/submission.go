@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Submission is a specific execution of a Workflow with concrete input values.
 type Submission struct {
@@ -24,6 +27,14 @@ type Submission struct {
 	QueuePosition   int               `json:"queue_position,omitempty"` // Computed field for pending submissions
 	CreatedAt       time.Time         `json:"created_at"`
 	CompletedAt     *time.Time        `json:"completed_at"`
+
+	// Priority is the queue priority (MinSubmissionPriority..
+	// MaxSubmissionPriority, default 0) of the submission's top-level
+	// submission: set by a server admin on a top-level submission
+	// (SetSubmissionPriority) and copied to its sub-workflow children. Higher
+	// goes first in the worker queue; tasks already handed out are not
+	// affected.
+	Priority int `json:"priority"`
 
 	// Child submission linkage: if set, this submission was created by the
 	// scheduler to execute a sub-workflow step on behalf of a parent task.
@@ -76,6 +87,21 @@ type Submission struct {
 	SecretsRetention string `json:"secrets_retention,omitempty"`
 	// SecretsPurgedAt is set when the secret values were purged (values gone, names kept).
 	SecretsPurgedAt *time.Time `json:"secrets_purged_at,omitempty"`
+}
+
+// The range of Submission.Priority.
+const (
+	MinSubmissionPriority = -100
+	MaxSubmissionPriority = 100
+)
+
+// ValidateSubmissionPriority returns an error when p is outside
+// MinSubmissionPriority..MaxSubmissionPriority.
+func ValidateSubmissionPriority(p int) error {
+	if p < MinSubmissionPriority || p > MaxSubmissionPriority {
+		return fmt.Errorf("priority must be between %d and %d", MinSubmissionPriority, MaxSubmissionPriority)
+	}
+	return nil
 }
 
 // SecretsState reports the lifecycle state of this submission's secrets:

@@ -441,6 +441,23 @@ receives it. A Task is eligible for a worker only if:
 - dataset affinity is satisfied: every `prestage` dataset id is advertised by the worker;
   `cache` dataset matches are preferred but not required.
 
+Among the eligible Tasks a batch worker MUST be offered them in **queue order** (#419): the
+priority of the Task's top-level submission (`submissions.priority`, -100..100, default 0,
+higher first), then the Task's own priority (higher first), then the creation time of the
+top-level submission (older first), then the Task's creation time (older first). A
+sub-workflow child submission takes the place and the priority of its top-level ancestor, so
+every task of one user-visible submission shares one position. The keys are stored on the
+task row at insert (`tasks.submission_priority`, `tasks.root_created_at`; the root on
+`submissions.root_submission_id`), never computed by walking the parent chain at checkout.
+Within the first eligible tasks in that order a GPU worker prefers GPU tasks, and among tasks
+of the same queue rank (equal on every key but the task's own age) the best `cache` dataset
+match wins; otherwise the first in queue order is taken. The hold rule's "behind the waiting
+task" uses the same order. A service-mode worker keeps the order by task priority, then task
+age. Only a server admin MAY change a submission's priority, and only on a top-level
+submission (`PUT /api/v1/admin/submissions/{id}/priority`); the change applies to its tasks
+not yet handed out (and its sub-workflow submissions), never interrupts running tasks, and is
+logged with the actor, the old and the new value.
+
 ### 9.3 Liveness and recovery
 
 The scheduler MUST treat a worker as dead after missed heartbeats and MUST return its
@@ -603,7 +620,7 @@ middleware; worker endpoints via `X-Worker-Key`; admin endpoints require the adm
 | Services | `GET /services[?all=true&label=k:v&limit=N]` — long-running `gowe:Service` tasks with their endpoint, GPUs, charges, worker and a scrubbed reason (≤ 300 characters); admins see all, other signed-in callers those of their own submissions and of the worker groups they manage, anonymous `401` |
 | BV-BRC proxy | `GET /apps`, `GET /apps/{id}`, `GET /apps/{id}/cwl-tool`, `GET /workspace`, file up/download |
 | Streaming | `GET /sse/submissions/{id}` (server-sent events) |
-| Admin | `GET /admin/tasks/active`, `PUT /admin/tasks/{tid}/priority`, `POST /admin/submissions/{id}/verify-outputs`, `POST /admin/submissions/{id}/redeliver[?dry_run=true]` (§10.6, §13.5), worker-key, user/role and label management |
+| Admin | `GET /admin/tasks/active`, `PUT /admin/tasks/{tid}/priority`, `PUT /admin/submissions/{id}/priority` (§9.2), `POST /admin/submissions/{id}/verify-outputs`, `POST /admin/submissions/{id}/redeliver[?dry_run=true]` (§10.6, §13.5), worker-key, user/role and label management |
 | Metrics | `GET /metrics` (Prometheus text format) — **NOT** part of `/api/v1` and **NOT** served by the main listener: it runs on its own `http.Server` bound to `--metrics-addr` (default `""` = disabled), with no auth middleware and no request logging. Task queue/run/staging duration histograms, submission wall-time histograms, per-tick scheduler phase histograms, retry/failure/skip counters, and task/submission/worker/queue-depth gauges. The `workflow`/`step` labels are user-authored and cardinality-capped (default 200 distinct values, overflow → `_other`); `--metrics-workflow-label=false` drops the workflow label to `_all` entirely. |
 
 The full route table is defined in `internal/server/`.

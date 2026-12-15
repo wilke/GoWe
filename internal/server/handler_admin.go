@@ -163,6 +163,30 @@ func (s *Server) handleSetTaskPriority(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSetSubmissionPriority sets the queue priority of a top-level
+// submission (SetSubmissionPriority decides).
+// PUT /api/v1/admin/submissions/{id}/priority {"priority": n}
+func (s *Server) handleSetSubmissionPriority(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	var req struct {
+		Priority *int `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Priority == nil {
+		msg := `body must be {"priority": <integer>}`
+		if err != nil {
+			msg = "invalid JSON body: " + err.Error()
+		}
+		respondError(w, reqID, http.StatusBadRequest, &model.APIError{Code: model.ErrValidation, Message: msg})
+		return
+	}
+	out, err := s.SetSubmissionPriority(r.Context(), requestActor(r), chi.URLParam(r, "id"), *req.Priority)
+	if err != nil {
+		respondGroupError(w, reqID, err)
+		return
+	}
+	respondOK(w, reqID, out)
+}
+
 // handleListActiveTasks returns all QUEUED and RUNNING tasks across all submissions.
 // GET /api/v1/admin/tasks/active
 func (s *Server) handleListActiveTasks(w http.ResponseWriter, r *http.Request) {

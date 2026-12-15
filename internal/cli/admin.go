@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -64,8 +65,48 @@ func newAdminCmd() *cobra.Command {
 		newAdminRemoveWorkerCmd(),
 		newAdminServiceTokensCmd(),
 		newAdminForceReleaseServiceCmd(),
+		newAdminSetPriorityCmd(),
 	)
 	return cmd
+}
+
+func newAdminSetPriorityCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "set-priority <submission-id> <priority>",
+		Short: "Set the queue priority of a top-level submission",
+		Long: `Sets the queue priority of a top-level submission (-100..100, default 0).
+Workers take queued tasks by the priority of their top-level submission
+(higher first), then by task priority, then by the age of the top-level
+submission (older first), then by task age. The new priority applies to the
+submission's tasks not yet handed out (and to its sub-workflow submissions);
+running tasks are not interrupted. Server admins only.
+
+A negative priority follows "--":  gowe admin set-priority <submission-id> -- -10`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := args[0]
+			if id == "" {
+				return errors.New("submission id is empty")
+			}
+			priority, err := strconv.Atoi(args[1])
+			if err != nil {
+				return fmt.Errorf("priority %q is not an integer", args[1])
+			}
+			resp, err := client.Put("/api/v1/admin/submissions/"+url.PathEscape(id)+"/priority", map[string]int{"priority": priority})
+			if err != nil {
+				return fmt.Errorf("set priority of %s: %w", id, err)
+			}
+			var out struct {
+				OldPriority int `json:"old_priority"`
+				Priority    int `json:"priority"`
+			}
+			if err := json.Unmarshal(resp.Data, &out); err != nil {
+				return fmt.Errorf("parse response: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Priority of submission %s: %d (was %d)\n", id, out.Priority, out.OldPriority)
+			return nil
+		},
+	}
 }
 
 func newAdminForceReleaseServiceCmd() *cobra.Command {
