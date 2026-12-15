@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,14 +126,11 @@ func (e *Executor) startApptainerService(opts *Options, args []string, startTime
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if in := opts.Command.Stdin; in != "" {
-		if !filepath.IsAbs(in) {
-			in = filepath.Join(opts.WorkDir, in)
-		}
-		f, err := os.Open(in)
+		f, err := e.openStdin(opts.WorkDir, in)
 		if err != nil {
 			release()
 			cancel()
-			return nil, fmt.Errorf("open stdin: %w", err)
+			return nil, err
 		}
 		defer f.Close()
 		cmd.Stdin = f

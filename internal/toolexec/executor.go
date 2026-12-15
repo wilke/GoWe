@@ -40,6 +40,12 @@ type Result struct {
 	// Service is the handle of a service started with Options.Service (nil
 	// otherwise); Outputs, ExitCode, Stdout and Stderr are then unset.
 	Service ServiceHandle
+
+	// Scope is the task's scope as it was before the tool ran (nil with
+	// Options.TrustPaths): the outputs were checked against it, and later
+	// checks (worker stage-out) use it too, so a tool cannot widen it by
+	// replacing a staged input.
+	Scope *iwdr.TaskScope
 }
 
 // maxLogCapture is the maximum number of bytes captured for stdout/stderr
@@ -187,6 +193,14 @@ type Options struct {
 	// of running it to completion (worker --service-mode; see ServiceLaunch).
 	// ModeApptainer only. Nil runs the tool exactly as without it.
 	Service *ServiceLaunch
+
+	// TrustPaths accepts any host path as the tool's stdin and as a
+	// collected output. Only the standalone cwl-runner sets it (the local
+	// user's own tool and job). Worker and server executors leave it false:
+	// stdin and every collected output (glob match, cwl.output.json entry,
+	// outputEval result, secondaryFile, Directory listing entry) must
+	// resolve inside the task's directories or to an input of the job.
+	TrustPaths bool
 }
 
 // Executor executes CWL CommandLineTools.
@@ -196,6 +210,9 @@ type Executor struct {
 	// before tool execution (e.g., by IWDR staging). These are excluded from
 	// the CWL spec's "no symlinks outside output dir" check on output collection.
 	preExistingSymlinks map[string]bool
+	// scope, when set (Options.TrustPaths false), confines stdin and
+	// collected outputs to the task's directories and the job's inputs.
+	scope *iwdr.TaskScope
 }
 
 // NewExecutor creates a new Executor with the given logger.
@@ -220,15 +237,24 @@ func (e *Executor) Execute(ctx context.Context, opts *Options) (*Result, error) 
 	if e.preExistingSymlinks == nil {
 		e.SnapshotSymlinks(opts.WorkDir)
 	}
+	if !opts.TrustPaths {
+		e.scope = iwdr.NewTaskScope(opts.WorkDir, opts.Inputs)
+	}
 	if opts.Service != nil && opts.Mode != ModeApptainer {
 		return nil, fmt.Errorf("a service runs only in an Apptainer container")
 	}
+	var res *Result
+	var err error
 	switch opts.Mode {
 	case ModeDocker:
-		return e.executeInDocker(ctx, opts)
+		res, err = e.executeInDocker(ctx, opts)
 	case ModeApptainer:
-		return e.executeInApptainer(ctx, opts)
+		res, err = e.executeInApptainer(ctx, opts)
 	default:
-		return e.executeLocal(ctx, opts)
+		res, err = e.executeLocal(ctx, opts)
 	}
+	if res != nil {
+		res.Scope = e.scope
+	}
+	return res, err
 }

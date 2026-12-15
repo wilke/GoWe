@@ -1818,15 +1818,15 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageOutStart := time.Now()
 	stagedOutputs := make(map[string]any)
 	walker := w.newOutputStager(ctx, task, outStager, taskDir)
-	// Under a shock:// destination every refusal (an output outside the
-	// task's own directories, a name collision) is found before the first
-	// upload, and nothing is uploaded after one; a Directory without a
-	// listing gets one.
-	if walker.shockDest {
-		walker.precheckShock(result.Outputs, "")
-	}
+	walker.scope = result.Scope
+	// Every refusal is found before the first stage-out, and nothing is
+	// staged out after one: an output outside the task's own directories
+	// (under a destination other than shock:// also allowed: an input of
+	// the job), and under a shock:// destination a name collision; there a
+	// Directory without a listing gets one.
+	walker.precheck(result.Outputs)
 	for outputID, output := range result.Outputs {
-		if walker.shockDest && walker.err() != nil {
+		if walker.err() != nil {
 			stagedOutputs[outputID] = output
 			continue
 		}

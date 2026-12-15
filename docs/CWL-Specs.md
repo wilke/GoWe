@@ -538,6 +538,10 @@ outputs:
 
 **Special output mechanism** -- `cwl.output.json`: If the tool creates a file named `cwl.output.json` in the output directory, the engine reads it and uses the JSON object as the output. Any `path` values are resolved relative to the output directory.
 
+**GoWe:** on workers and in the server's host executors, every collected output (glob match, `cwl.output.json` entry, `outputEval` result, `secondaryFiles` of an output, Directory listing entry, and every symbolic link inside a Directory output that lies in the task's directories, listed or not) must have its real path (symbolic links resolved as the system opens the path, a link before `..` first) inside the task's own directories (the working directory and its `_tmp`, `_output` and `_staging` siblings) or inside a File/Directory input of the job (an input passed through as an output is allowed and handled as before). Anything else fails the task, naming the output, before the file is read (size, checksum, `loadContents`). The worker applies the same rule again at stage-out for every destination (`file://`, `ws://`, `s3://`; `shock://` keeps its stricter rule: task directories only), before anything is staged out, and also to the symbolic links inside a Directory output without a listing that it copies as a tree; such a refusal fails the task (permanent). The inputs that count are those the tool started with: replacing a staged input during the run does not widen the rule. A path that exists but does not resolve (a dangling symbolic link, also inside a Directory output) and an output that is neither a regular file nor a directory (FIFO, socket, device) fail the task too. A `location` is checked as it is read (percent-decoded; `file://` with a host other than `localhost` is refused); when an output has both `path` and a `location` naming another file, `location` is rewritten from `path`. The standalone `cwl-runner` does not restrict paths.
+
+**GoWe:** an output whose `basename` differs from its file on disk is renamed in the directory it resolves to (everywhere, `cwl-runner` included); a `basename` that is not a plain file name (empty, `.`, `..`, or containing `/`) fails the task, and the outputs are checked again after the renames.
+
 #### 3.2.3 Standard Streams
 
 ```yaml
@@ -565,6 +569,8 @@ outputs:
     outputBinding:
       glob: errors.log
 ```
+
+**GoWe:** `stdout` and `stderr` must evaluate to a relative path inside the output directory (no absolute path, no `..` leaving it), everywhere including `cwl-runner`; missing parent directories are created, and the capture file is never created through a symbolic link (an existing link at the name or on the way fails the task). On workers and in the server's host executors `stdin` must resolve to a file inside the task's own directories or inside an input of the job; `cwl-runner` reads stdin from any path.
 
 ### 3.3 Steps and Connections
 

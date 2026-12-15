@@ -451,7 +451,7 @@ func (r *Runner) executeToolWithStepID(ctx context.Context, graph *cwl.GraphDocu
 		ExtraBinds:       r.ExtraBinds,
 		EnvVars:          r.EnvVars,
 		// The standalone runner's tool and job are the local user's own.
-		TrustIWDSources: true,
+		TrustLocalPaths: true,
 	}
 
 	result, execErr := cwltool.ExecuteTool(ctx, cfg, tool, inputs, workDir)
