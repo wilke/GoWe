@@ -247,6 +247,13 @@ func absRaw(p string) (string, error) {
 	return wd + string(filepath.Separator) + p, nil
 }
 
+// plainLastElement reports whether the last element of p (after its last
+// separator) is a name: not empty (a trailing separator), "." or "..".
+func plainLastElement(p string) bool {
+	base := p[strings.LastIndex(p, string(filepath.Separator))+1:]
+	return base != "" && base != "." && base != ".."
+}
+
 // rawDir returns the directory part of the absolute path p without lexical
 // cleaning (everything before its last separator), so that a symlink before
 // a ".." in p is resolved as when p itself is opened.

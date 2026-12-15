@@ -375,3 +375,27 @@ func TestOutermost(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// The in-place mount is the directory holding the source, taken from the
+// path as written: a source whose last element is not a name is refused.
+func TestStageInplaceUpdateSourceLastElement(t *testing.T) {
+	_, workDir, _ := fakeTask(t)
+	sub := filepath.Join(workDir+"_staging", "x", "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(workDir+"_staging", "x", "in.txt")
+	if err := os.WriteFile(staged, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{sub + "/..", sub + "/", sub + "/."} {
+		tool := iwdTool(true, map[string]any{"entry": "$(inputs.f)", "writable": true})
+		// The basename is given: the path alone is judged.
+		inputs := map[string]any{"f": map[string]any{"class": "File", "path": p, "basename": "in.txt"}}
+		_, err := Stage(tool, inputs, workDir, StageOptions{CopyForContainer: true, InplaceUpdate: true})
+		_ = os.Remove(filepath.Join(workDir, "in.txt"))
+		if err == nil || !strings.Contains(err.Error(), "must end in a file name") {
+			t.Errorf("%s: err = %v, want the refusal of a source not ending in a name", p, err)
+		}
+	}
+}

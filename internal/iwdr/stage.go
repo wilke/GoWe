@@ -410,6 +410,12 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	}
 	// Non-writable or inplaceUpdate: symlink, to the path that was checked.
 	absSrc := policy.linkTarget(srcPath)
+	// The in-place mount is the directory holding the file, taken from the
+	// unclean path (rawDir): only meaningful when its last element names
+	// the file itself.
+	if inplaceUpdate && copyForContainer && !policy.trusted() && !plainLastElement(absSrc) {
+		return nil, fmt.Errorf("InplaceUpdateRequirement: source %q must end in a file name (not \"/\", \".\" or \"..\")", srcPath)
+	}
 	if err := os.Symlink(absSrc, destPath); err != nil {
 		return nil, err
 	}
