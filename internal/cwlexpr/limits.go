@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -37,9 +39,16 @@ const MaxNestingDepth = 1000
 const MaxInputDepth = 20_000
 
 // MaxResultStringBytes bounds the text in one expression result: the bytes
-// of all strings and object keys the script put into it, and the length of
-// a result turned into text (string interpolation).
+// of all strings and object keys the script put into it, and of typed
+// arrays and ArrayBuffers in it, and the length of a result turned into
+// text (string interpolation).
 const MaxResultStringBytes = 64 << 20
+
+// MaxErrorTextBytes bounds the text of an evaluation error; a longer one is
+// cut and ends with truncatedSuffix.
+const MaxErrorTextBytes = 4 << 10
+
+const truncatedSuffix = " ... (error text truncated)"
 
 var timeLimit atomic.Int64
 
@@ -55,6 +64,49 @@ func TimeLimit() time.Duration { return time.Duration(timeLimit.Load()) }
 
 var proxyType = reflect.TypeOf(goja.Proxy{})
 
+// cutError is an evaluation error whose text was cut to MaxErrorTextBytes.
+type cutError struct {
+	msg string
+	err error
+}
+
+func (e *cutError) Error() string { return e.msg }
+func (e *cutError) Unwrap() error { return e.err }
+
+// cutErrorText returns err, or an error wrapping it whose text is cut to
+// MaxErrorTextBytes (at a character boundary) when its own is longer.
+func cutErrorText(err error) error {
+	msg := err.Error()
+	if len(msg) <= MaxErrorTextBytes {
+		return err
+	}
+	n := MaxErrorTextBytes - len(truncatedSuffix)
+	for n > 0 && !utf8.RuneStart(msg[n]) {
+		n--
+	}
+	return &cutError{msg: strings.ToValidUTF8(msg[:n], "") + truncatedSuffix, err: err}
+}
+
+// opaqueBytes returns the size of the data in a value the result exporter
+// takes as one value without walking it: a typed array or an ArrayBuffer
+// (a wrapped string is walked as an object).
+func opaqueBytes(v any) int {
+	if ab, ok := v.(goja.ArrayBuffer); ok {
+		return len(ab.Bytes())
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice {
+		return 0
+	}
+	switch rv.Type().Elem().Kind() {
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return rv.Len() * int(rv.Type().Elem().Size())
+	}
+	return 0
+}
+
 // errTimeLimit is the value the time limit interrupts a VM with.
 var errTimeLimit = errors.New("time limit")
 
@@ -63,6 +115,9 @@ var errTimeLimit = errors.New("time limit")
 type watch struct {
 	t  *time.Timer
 	vm atomic.Pointer[goja.Runtime]
+	// fired stays set once the limit has passed: goja clears the interrupt
+	// when the run it stopped returns, and the timer fires only once.
+	fired atomic.Bool
 }
 
 var watches sync.Pool
@@ -82,6 +137,7 @@ func startWatch(vm *goja.Runtime, d time.Duration) *watch {
 }
 
 func (w *watch) fire() {
+	w.fired.Store(true)
 	if vm := w.vm.Load(); vm != nil {
 		vm.Interrupt(errTimeLimit)
 	}
@@ -102,10 +158,26 @@ func (w *watch) stop() {
 // data deeper than MaxNestingDepth cannot be read (jsBridge).
 type script struct {
 	vm      *goja.Runtime
+	w       *watch // nil: no time limit
 	guarded bool
 }
 
+// run runs src. Once the time limit has passed, every run fails with it,
+// also when the run it interrupted had its error dropped.
 func (s *script) run(src string) (goja.Value, error) {
+	if s.expired() {
+		return nil, errTimeLimit
+	}
+	v, err := s.runScript(src)
+	if s.expired() {
+		return nil, errTimeLimit
+	}
+	return v, err
+}
+
+func (s *script) expired() bool { return s.w != nil && s.w.fired.Load() }
+
+func (s *script) runScript(src string) (goja.Value, error) {
 	prg, err := goja.Parse("", src)
 	if err == nil {
 		if !s.guarded && !plainProgram(prg) {

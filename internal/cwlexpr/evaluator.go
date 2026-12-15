@@ -120,10 +120,13 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 		if errors.As(err, &so) {
 			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d", MaxCallStackSize)
 		}
-		// Only the time limit interrupts the VM.
-		var ie *goja.InterruptedError
-		if errors.As(err, &ie) {
+		// Only the time limit interrupts the VM (InterruptedError unwraps to
+		// errTimeLimit).
+		if errors.Is(err, errTimeLimit) {
 			err = fmt.Errorf("expression exceeded the time limit of %s", limit)
+		}
+		if err != nil {
+			err = cutErrorText(err)
 		}
 	}()
 	if expr == "" {
@@ -138,10 +141,11 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 
 	// A new VM for every evaluation: an interrupted one is never reused.
 	vm := goja.New()
-	if limit > 0 {
-		defer startWatch(vm, limit).stop()
-	}
 	s := &script{vm: vm}
+	if limit > 0 {
+		s.w = startWatch(vm, limit)
+		defer s.w.stop()
+	}
 	if err := e.setupVM(s, ctx, g); err != nil {
 		return nil, err
 	}
@@ -461,6 +465,9 @@ func validateLengthAccess(s *script, exprCode string) error {
 
 	// Evaluate the base expression to check its type
 	baseVal, err := s.run(baseExpr)
+	if errors.Is(err, errTimeLimit) {
+		return err
+	}
 	if err != nil {
 		// If base expression fails, let the full expression fail naturally
 		return nil

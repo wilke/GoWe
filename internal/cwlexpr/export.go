@@ -52,9 +52,9 @@ var (
 // MaxResultDepth into script-built values.
 type resultExporter struct {
 	nodes int
-	// bytes counts the text the script put into the result: strings and
-	// object keys, once per place they appear (caller data returned
-	// unchanged does not count).
+	// bytes counts the text the script put into the result: strings,
+	// object keys and the data of typed arrays and ArrayBuffers, once per
+	// place they appear (caller data returned unchanged does not count).
 	bytes int
 	// path holds the objects being exported on the current path. A cycle is
 	// an object reached again from inside itself; the same object reached
@@ -418,7 +418,12 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 				if err := x.countNodes(1); err != nil {
 					return exported{}, err
 				}
-				return exported{val: obj.Export(), size: 1}, nil
+				val := obj.Export()
+				n := opaqueBytes(val)
+				if err := x.countBytes(n); err != nil {
+					return exported{}, err
+				}
+				return exported{val: val, size: 1, bytes: n}, nil
 			}
 		}
 	}

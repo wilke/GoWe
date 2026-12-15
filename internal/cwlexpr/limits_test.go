@@ -3,6 +3,7 @@ package cwlexpr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -41,6 +43,8 @@ func TestEvaluate_TimeLimit(t *testing.T) {
 		{"toJSON in stringify", nil, `${ return JSON.stringify({toJSON: function() { for (;;) {} }}); }`},
 		{"reviver", nil, `${ return JSON.parse('[1]', function(k, v) { for (;;) {} }); }`},
 		{"sort comparator", nil, `${ return [2, 1].sort(function() { for (;;) {} }); }`},
+		{"length of a getter", []string{`var foo = {get bar() { for (;;) {} }};`}, `$(foo.bar.length)`},
+		{"length of a global getter", []string{`Object.defineProperty(this, 'g', {get: function() { for (;;) {} }});`}, `$(g.length)`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -362,6 +366,12 @@ func TestEvaluate_ResultTextLimit(t *testing.T) {
 		{"interpolated", `$(inputs.s)$(inputs.s)`, false},
 		{"code block with suffix", fmt.Sprintf(`${ return 'a'.repeat(%d); }x`, MaxResultStringBytes), false},
 		{"input returned unchanged", `${ return inputs; }`, true},
+		{"small typed array", `${ return {a: new Uint8Array(16), b: new Float64Array(4)}; }`, true},
+		{"byte array", fmt.Sprintf(`${ return new Uint8Array(%d); }`, MaxResultStringBytes+1), false},
+		{"nested byte array", fmt.Sprintf(`${ return {a: [new Uint8Array(%d)]}; }`, MaxResultStringBytes+1), false},
+		{"float array", fmt.Sprintf(`${ return new Float64Array(%d); }`, MaxResultStringBytes/8+1), false},
+		{"array buffer", fmt.Sprintf(`${ return new ArrayBuffer(%d); }`, MaxResultStringBytes+1), false},
+		{"byte arrays together", `${ var r = []; for (var i = 0; i < 65; i++) r.push(new Uint8Array(1 << 20)); return r; }`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -373,6 +383,37 @@ func TestEvaluate_ResultTextLimit(t *testing.T) {
 				t.Fatalf("err = %v, want the text limit", err)
 			}
 		})
+	}
+}
+
+// The text of an evaluation error is cut to MaxErrorTextBytes.
+func TestEvaluate_ErrorTextLimit(t *testing.T) {
+	tests := []struct{ name, expr string }{
+		{"thrown error", `${ throw new Error('x'.repeat(1 << 20)); }`},
+		{"thrown string", `${ throw 'x'.repeat(1 << 20); }`},
+		{"parameter reference", `$((function() { throw 'x'.repeat(1 << 20); })())`},
+		{"multi-byte text", `${ throw 'é'.repeat(1 << 20); }`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewEvaluator(nil).Evaluate(tt.expr, NewContext(nil))
+			if err == nil {
+				t.Fatal("no error")
+			}
+			msg := err.Error()
+			if len(msg) > MaxErrorTextBytes+len(truncatedSuffix) || !strings.HasSuffix(msg, truncatedSuffix) || !utf8.ValidString(msg) {
+				t.Fatalf("error text of %d bytes: %.100q...", len(msg), msg)
+			}
+			var ex *goja.Exception
+			if !errors.As(err, &ex) {
+				t.Errorf("the cut error no longer wraps the exception")
+			}
+		})
+	}
+	// A short error is left as it is.
+	_, err := NewEvaluator(nil).Evaluate(`${ throw 'short'; }`, NewContext(nil))
+	if err == nil || strings.HasSuffix(err.Error(), truncatedSuffix) || !strings.Contains(err.Error(), "short") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
