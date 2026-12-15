@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/bvbrc"
 	"github.com/me/gowe/pkg/bvbrc/bvbrctest"
 	"github.com/me/gowe/pkg/model"
@@ -546,6 +547,15 @@ func TestPrestageWorkspaceInputs_DirectoryInputRecursivelyStaged(t *testing.T) {
 	}, slog.Default()))
 
 	subID := wsDirectoryInputSubmission(t, st, wsDir)
+	// A stage directory left by an earlier server version (0755) is
+	// restricted when it is used again.
+	t.Setenv("TMPDIR", t.TempDir())
+	if err := serverfs.EnsurePrivateDir(serverfs.WSStageParent()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(serverfs.WSStageDir(subID), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := l.Tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)
@@ -582,5 +592,11 @@ func TestPrestageWorkspaceInputs_DirectoryInputRecursivelyStaged(t *testing.T) {
 
 	if got.PrestageCompletedAt == nil {
 		t.Error("expected prestage_completed_at to be stamped after a successful directory pre-stage")
+	}
+	// The stage directory and its parent are private to the server account.
+	for _, d := range []string{serverfs.WSStageParent(), serverfs.WSStageDir(subID)} {
+		if info, err := os.Lstat(d); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v, want a 0700 directory", d, err)
+		}
 	}
 }

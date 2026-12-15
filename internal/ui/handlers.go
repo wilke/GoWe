@@ -26,6 +26,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/timing"
 	"github.com/me/gowe/internal/tokencheck"
@@ -1274,6 +1275,17 @@ func (ui *UI) HandleSubmissionDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The server staging directories go with a top-level submission and
+	// its descendants (read before the delete removes the proxy tasks); a
+	// child's may hold outputs of its ancestors and stay.
+	var treeIDs []string
+	if sub.ParentTaskID == "" {
+		if treeIDs, err = store.SubmissionTreeIDs(r.Context(), ui.store, id); err != nil {
+			ui.logger.Warn("delete submission: list child submissions", "submission_id", id, "error", err)
+			treeIDs = []string{id}
+		}
+	}
+
 	// Cancel any in-flight work before deleting rows so workers see the
 	// cancellation on their next poll rather than reporting to a missing task.
 	now := time.Now().UTC()
@@ -1315,6 +1327,12 @@ func (ui *UI) HandleSubmissionDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+
+	if len(treeIDs) > 0 {
+		if err := serverfs.RemoveSubmissionDirs(treeIDs...); err != nil {
+			ui.logger.Warn("delete submission: remove staging directories", "submission_id", id, "error", err)
+		}
 	}
 
 	// Redirect to the submission list after deletion.

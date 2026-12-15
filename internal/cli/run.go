@@ -1132,9 +1132,13 @@ func collectOutputsViaDownload(sub model.Submission, outDir string) (map[string]
 		}
 	}
 
+	// The server serves a submission's outputs to a non-admin only when the
+	// request names the submission.
+	subID := sub.ID
+
 	// Process submission-level outputs.
 	for outID, outVal := range sub.Outputs {
-		outputs[outID] = downloadAndFormatOutput(outVal, outDir)
+		outputs[outID] = downloadAndFormatOutput(subID, outVal, outDir)
 	}
 
 	// If submission.Outputs is empty, try to derive from final task outputs.
@@ -1142,7 +1146,7 @@ func collectOutputsViaDownload(sub model.Submission, outDir string) (map[string]
 		for _, task := range sub.Tasks {
 			if task.State == model.TaskStateSuccess {
 				for outID, outVal := range task.Outputs {
-					outputs[outID] = downloadAndFormatOutput(outVal, outDir)
+					outputs[outID] = downloadAndFormatOutput(subID, outVal, outDir)
 				}
 			}
 		}
@@ -1152,7 +1156,7 @@ func collectOutputsViaDownload(sub model.Submission, outDir string) (map[string]
 }
 
 // downloadAndFormatOutput recursively downloads and formats an output value.
-func downloadAndFormatOutput(val any, outDir string) any {
+func downloadAndFormatOutput(subID string, val any, outDir string) any {
 	if val == nil {
 		return nil
 	}
@@ -1162,15 +1166,15 @@ func downloadAndFormatOutput(val any, outDir string) any {
 		class, _ := v["class"].(string)
 
 		if class == "File" {
-			return downloadFileOutput(v, outDir)
+			return downloadFileOutput(subID, v, outDir)
 		}
 		if class == "Directory" {
-			return downloadDirectoryOutput(v, outDir)
+			return downloadDirectoryOutput(subID, v, outDir)
 		}
 
 		// Check if it's an untyped file reference.
 		if loc, ok := v["location"].(string); ok {
-			return downloadFileOutput(map[string]any{
+			return downloadFileOutput(subID, map[string]any{
 				"class":    "File",
 				"location": loc,
 			}, outDir)
@@ -1179,20 +1183,20 @@ func downloadAndFormatOutput(val any, outDir string) any {
 		// Nested structure - recurse.
 		result := make(map[string]any)
 		for k, innerVal := range v {
-			result[k] = downloadAndFormatOutput(innerVal, outDir)
+			result[k] = downloadAndFormatOutput(subID, innerVal, outDir)
 		}
 		return result
 
 	case []any:
 		result := make([]any, len(v))
 		for i, item := range v {
-			result[i] = downloadAndFormatOutput(item, outDir)
+			result[i] = downloadAndFormatOutput(subID, item, outDir)
 		}
 		return result
 
 	case string:
 		if strings.HasPrefix(v, "file://") || filepath.IsAbs(v) {
-			return downloadFileOutput(map[string]any{
+			return downloadFileOutput(subID, map[string]any{
 				"class":    "File",
 				"location": v,
 			}, outDir)
@@ -1205,7 +1209,7 @@ func downloadAndFormatOutput(val any, outDir string) any {
 }
 
 // downloadFileOutput downloads a file from the server and creates a CWL File object.
-func downloadFileOutput(fileMap map[string]any, outDir string) map[string]any {
+func downloadFileOutput(subID string, fileMap map[string]any, outDir string) map[string]any {
 	// Handle file literals with contents (e.g., from ExpressionTool outputs).
 	// These can be materialized locally without downloading from the server.
 	if contents, ok := fileMap["contents"].(string); ok {
@@ -1265,7 +1269,7 @@ func downloadFileOutput(fileMap map[string]any, outDir string) map[string]any {
 	}
 
 	// Try to download from server.
-	if err := client.DownloadFile(location, destPath); err != nil {
+	if err := client.DownloadFile(location, subID, destPath); err != nil {
 		// If download fails, fall back to local path resolution (may be a local file).
 		return formatFileOutput(fileMap, outDir, nil)
 	}
@@ -1297,9 +1301,9 @@ func downloadFileOutput(fileMap map[string]any, outDir string) map[string]any {
 			if sfMap, ok := sf.(map[string]any); ok {
 				class, _ := sfMap["class"].(string)
 				if class == "Directory" {
-					formatted = append(formatted, downloadDirectoryOutput(sfMap, outDir))
+					formatted = append(formatted, downloadDirectoryOutput(subID, sfMap, outDir))
 				} else {
-					formatted = append(formatted, downloadFileOutput(sfMap, outDir))
+					formatted = append(formatted, downloadFileOutput(subID, sfMap, outDir))
 				}
 			}
 		}
@@ -1313,7 +1317,7 @@ func downloadFileOutput(fileMap map[string]any, outDir string) map[string]any {
 
 // downloadDirectoryOutput downloads directory contents from the server
 // and creates a CWL Directory object.
-func downloadDirectoryOutput(dirMap map[string]any, outDir string) map[string]any {
+func downloadDirectoryOutput(subID string, dirMap map[string]any, outDir string) map[string]any {
 	location, _ := dirMap["location"].(string)
 	if location == "" {
 		return dirMap
@@ -1335,7 +1339,7 @@ func downloadDirectoryOutput(dirMap map[string]any, outDir string) map[string]an
 			formattedListing := make([]any, 0, len(listing))
 			for _, item := range listing {
 				if itemMap, ok := item.(map[string]any); ok {
-					processed := downloadAndFormatOutput(itemMap, localDir)
+					processed := downloadAndFormatOutput(subID, itemMap, localDir)
 					// Normalize listing item locations to basenames (CWL convention).
 					if pMap, ok := processed.(map[string]any); ok {
 						if loc, ok := pMap["location"].(string); ok {
@@ -1351,7 +1355,7 @@ func downloadDirectoryOutput(dirMap map[string]any, outDir string) map[string]an
 		}
 	} else {
 		// No listing in response — try to get listing from server.
-		entries, err := client.ListDirectory(location)
+		entries, err := client.ListDirectory(location, subID)
 		if err == nil && len(entries) > 0 {
 			if err := os.MkdirAll(localDir, 0o755); err == nil {
 				formattedListing := make([]any, 0, len(entries))
@@ -1366,14 +1370,14 @@ func downloadDirectoryOutput(dirMap map[string]any, outDir string) map[string]an
 							"location": entryLoc,
 							"basename": entryBasename,
 						}
-						formattedListing = append(formattedListing, downloadDirectoryOutput(subDir, localDir))
+						formattedListing = append(formattedListing, downloadDirectoryOutput(subID, subDir, localDir))
 					} else {
 						subFile := map[string]any{
 							"class":    "File",
 							"location": entryLoc,
 							"basename": entryBasename,
 						}
-						formattedListing = append(formattedListing, downloadFileOutput(subFile, localDir))
+						formattedListing = append(formattedListing, downloadFileOutput(subID, subFile, localDir))
 					}
 				}
 				result["listing"] = formattedListing

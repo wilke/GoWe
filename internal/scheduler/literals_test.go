@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/bvbrc/bvbrctest"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
@@ -34,14 +35,14 @@ func TestMaterializeInputLiterals(t *testing.T) {
 		t.Fatalf("two literals of the same basename share %s", pa)
 	}
 	for p, want := range map[string]string{pa: "A", pb: "B"} {
-		if !strings.HasPrefix(p, literalRoot("sub_lit_1")+string(filepath.Separator)) {
+		if !strings.HasPrefix(p, serverfs.LiteralRoot("sub_lit_1")+string(filepath.Separator)) {
 			t.Errorf("%s is not below the submission's literal directory", p)
 		}
 		if data, err := os.ReadFile(p); err != nil || string(data) != want {
 			t.Errorf("%s = %q, %v; want %q", p, data, err, want)
 		}
 	}
-	for _, d := range []string{literalParent(), literalRoot("sub_lit_1")} {
+	for _, d := range []string{serverfs.LiteralParent(), serverfs.LiteralRoot("sub_lit_1")} {
 		if info, err := os.Lstat(d); err != nil || info.Mode().Perm() != 0o700 {
 			t.Errorf("%s mode = %v, %v; want 0700", d, info.Mode().Perm(), err)
 		}
@@ -156,7 +157,7 @@ $graph:
 	}
 	f, _ := tasks[0].Job["f"].(map[string]any)
 	p, _ := f["path"].(string)
-	if !strings.HasPrefix(p, literalRoot(subID)+string(filepath.Separator)) {
-		t.Errorf("default literal path = %q, want below %s", p, literalRoot(subID))
+	if !strings.HasPrefix(p, serverfs.LiteralRoot(subID)+string(filepath.Separator)) {
+		t.Errorf("default literal path = %q, want below %s", p, serverfs.LiteralRoot(subID))
 	}
 }

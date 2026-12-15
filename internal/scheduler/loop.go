@@ -4030,7 +4030,7 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	// its contents fails the step; a worker task loads them itself, and a
 	// child submission applies loadContents again (contents.go).
 	opts := stepinput.Options{Files: files,
-		LiteralDir: func() (string, error) { return literalDir(task.SubmissionID) }}
+		LiteralDir: func() (string, error) { return serverfs.LiteralDir(task.SubmissionID) }}
 	if len(step.Scatter) > 0 {
 		opts.SkipAllValueFrom = true
 	}

@@ -215,6 +215,9 @@ func (e *DockerExecutor) submitWithCWLTool(ctx context.Context, task *model.Task
 		Logger:           e.logger,
 		ResolveSecondary: true,
 	}
+	if cfg.LiteralDir, err = taskLiteralDir(task); err != nil {
+		return "", err
+	}
 	if task.RuntimeHints != nil {
 		cfg.ExpressionLib = task.RuntimeHints.ExpressionLib
 		cfg.Namespaces = task.RuntimeHints.Namespaces

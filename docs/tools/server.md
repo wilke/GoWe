@@ -74,7 +74,7 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-backend` | `""` | Enable file upload proxy: `shock`, `s3`, `local` |
 | `--upload-max-size` | `1073741824` (1 GB) | Maximum upload size in bytes, for the file proxy and for web UI workspace uploads (oversized bodies get 413) |
-| `--upload-local-dir` | `""` | Local directory for file uploads |
+| `--upload-local-dir` | `""` | Local directory for file uploads (created if missing). Must be, symbolic links resolved, a directory owned by the server account, checked at start-up (the server refuses to start otherwise); the server restricts it to that account (0700) and gives each upload its own 0700 folder naming the uploader, so only the server account (and processes of the same uid, such as workers run as that user) can read uploads. Workers that read uploads (`file://` locations) from a shared file system must run under the server's Unix account (same uid); a worker under another account cannot read them |
 | `--upload-download-dirs` | `""` | Comma-separated directories allowed for file download |
 
 **S3 backend flags:**
@@ -1624,15 +1624,26 @@ The returned `location` URI can be used directly in submission inputs.
 
 #### `GET /api/v1/files/download`
 
-Download a file or list a directory. Only paths under `--upload-download-dirs` are allowed.
+Download a file or list a directory below `--upload-download-dirs`. Query parameters: `location` (a `file://` URI or absolute path) and, for the output of a submission, `submission_id`.
+
+What a caller may read:
+
+- A server admin: any file below a download directory, and a listing of any directory there.
+- Anyone else (the anonymous user and service identities included, each as its own user):
+  - their own local uploads (`--upload-backend local`): the folder of each upload records the uploader, and that folder may be listed. Uploads made before this rule (folders without an uploader) are readable by admins only.
+  - with `submission_id` naming a submission they may read (their own): a location that is one of its outputs (submission outputs, or outputs of its tasks) or lies below an output `Directory`, and whose outermost ancestor named like a task directory (`<task id>`, or its `_output`, `_staging`, `_tmp` siblings: worker and server executor task directories, stage-out directories) is the directory, not a symbolic link, of a task of the submission or of one of its child submissions, or of a task of another submission they may read (an output passed through from their earlier submission); another user's task directory there refuses the request, and so does a path with more than 8 components named like task ids that are not tasks of the submission. Only a directory at or below an output `Directory` may be listed.
+
+All anonymous callers share one identity (`anonymous`): anonymous uploads and the outputs of anonymous submissions are readable by every anonymous caller. Outputs that exist only in the server's private expression-output or literal directories (ExpressionTool results and literal file contents the server writes itself) are not served by this route to non-admins. These rules cover this route only: a worker stages the local paths a submission names, whoever owns them (restrict those with the worker's `--input-root` allow-list).
+
+Anything else is `403 DOWNLOAD_FORBIDDEN`. The path is opened through `os.Root` at the granted directory (the upload folder, the task directory, or for admins the download directory), so a symbolic link never leads out of it; only regular files are served, and FIFOs or devices are refused. `gowe run` sends `submission_id` when it downloads outputs; an older `gowe` does not, so its output download is refused for non-admins and it falls back to the local path.
 
 ```bash
-# Download a file
-curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/uploads/input.fasta' \
-  -H "Authorization: $TOKEN" -o input.fasta
+# Download an output of a submission
+curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/stage/task_123/out.txt&submission_id=sub_456' \
+  -H "Authorization: $TOKEN" -o out.txt
 
-# List a directory
-curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/uploads/' \
+# List an output directory
+curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/stage/task_123/results&submission_id=sub_456' \
   -H "Authorization: $TOKEN"
 ```
 
@@ -1640,8 +1651,8 @@ Directory listing response:
 
 ```json
 [
-  {"basename": "input.fasta", "location": "file:///workdir/uploads/input.fasta", "is_dir": false, "size": 12345},
-  {"basename": "results/", "location": "file:///workdir/uploads/results", "is_dir": true, "size": 0}
+  {"basename": "counts.tsv", "location": "file:///workdir/stage/task_123/results/counts.tsv", "is_dir": false, "size": 12345},
+  {"basename": "plots", "location": "file:///workdir/stage/task_123/results/plots", "is_dir": true, "size": 4096}
 ]
 ```
 

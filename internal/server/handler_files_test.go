@@ -169,8 +169,8 @@ func TestHandleUploadFile_LocalBackend_SameNameConcurrent(t *testing.T) {
 		if want := fmt.Sprintf("content %d\n", i); string(got) != want {
 			t.Errorf("upload %d: content = %q, want %q", i, got, want)
 		}
-		if info, err := os.Stat(filepath.Dir(p)); err == nil && info.Mode().Perm() != 0o755 {
-			t.Errorf("upload %d: dir mode = %v, want 0755", i, info.Mode().Perm())
+		if info, err := os.Stat(filepath.Dir(p)); err == nil && info.Mode().Perm() != 0o700 {
+			t.Errorf("upload %d: dir mode = %v, want 0700", i, info.Mode().Perm())
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -537,7 +538,7 @@ func TestResolveTaskInputs_DefaultLiteralPrivateDir(t *testing.T) {
 	}
 	lit, _ := task.Inputs["lit"].(map[string]any)
 	p, _ := lit["path"].(string)
-	if want := literalRoot("sub_lit_default") + string(filepath.Separator); !strings.HasPrefix(p, want) {
+	if want := serverfs.LiteralRoot("sub_lit_default") + string(filepath.Separator); !strings.HasPrefix(p, want) {
 		t.Errorf("literal path = %q, want below %s", p, want)
 	}
 }
