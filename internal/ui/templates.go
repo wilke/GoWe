@@ -584,7 +584,7 @@ var templates = map[string]string{
                class="flex-1 border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm font-mono">
         {{if .HasWorkspace}}
         <button type="button"
-                onclick="GoWe.FilePicker.open('input_{{$inp.ID}}', '{{.WorkspacePath}}')"
+                data-file-picker="input_{{$inp.ID}}" data-picker-path="{{.WorkspacePath}}"
                 class="inline-flex items-center px-3 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">
             Browse
         </button>
@@ -600,12 +600,12 @@ var templates = map[string]string{
                class="flex-1 border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm font-mono">
         {{if .HasWorkspace}}
         <button type="button"
-                onclick="GoWe.FilePicker.open('input_{{$inp.ID}}', '{{.WorkspacePath}}', {mode: 'folder'})"
+                data-file-picker="input_{{$inp.ID}}" data-picker-path="{{.WorkspacePath}}" data-picker-mode="folder"
                 class="inline-flex items-center px-3 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">
             Browse
         </button>
         <button type="button"
-                onclick="GoWe.FolderCreator.create('input_{{$inp.ID}}', '{{.WorkspacePath}}')"
+                data-folder-create="input_{{$inp.ID}}" data-folder-base="{{.WorkspacePath}}"
                 class="inline-flex items-center px-3 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">
             + Create
         </button>
@@ -636,7 +636,7 @@ var templates = map[string]string{
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
-    <script>window.GOWE_BASE_PATH = '{{base}}';</script>
+    <meta name="gowe-base-path" content="{{base}}">
     <script src="{{base}}/static/js/dag-editor.js"></script>
     <script src="{{base}}/static/js/app.js"></script>
     <link rel="stylesheet" href="{{base}}/static/css/app.css">
@@ -777,7 +777,7 @@ var templates = map[string]string{
             {{$isSub := isExpandableSubworkflowProxy .}}
             <tr class="hover:bg-gray-50{{if $isSub}} cursor-pointer{{end}}"
                 {{if $isSub}}
-                onclick="document.getElementById('sw-row-{{.ID}}').classList.toggle('hidden')"
+                data-toggle-hidden="sw-row-{{.ID}}"
                 hx-get="{{base}}/submissions/{{$root}}/tasks/{{.ID}}/children"
                 hx-trigger="click once"
                 hx-target="#sw-content-{{.ID}}"
@@ -1381,33 +1381,9 @@ var templates = map[string]string{
             <h3 class="text-lg leading-6 font-medium text-gray-900">Workflow Graph</h3>
         </div>
         <div class="border-t border-gray-200">
-            <div id="dag-container"></div>
+            <div id="dag-container" data-dag-steps="{{toJSON .Workflow.Steps}}"></div>
         </div>
     </div>
-    <script>
-    (function() {
-        function mountDag() {
-            var el = document.getElementById('dag-container');
-            if (!el || el.__vue_app__) return;
-            var steps = {{toJSON .Workflow.Steps}};
-            if (typeof Vue !== 'undefined' && typeof DagEditor !== 'undefined') {
-                var app = Vue.createApp({
-                    components: { DagEditor: DagEditor },
-                    data: function() {
-                        return { steps: steps };
-                    },
-                    template: '<DagEditor :steps="steps" :readonly="true" />'
-                });
-                app.mount(el);
-            }
-        }
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', mountDag);
-        } else {
-            mountDag();
-        }
-    })();
-    </script>
     {{end}}
 
     <!-- Steps List -->
@@ -1473,7 +1449,7 @@ var templates = map[string]string{
     </div>
     {{end}}
 
-    <form id="create-workflow-form" class="space-y-6">
+    <form id="create-workflow-form" class="space-y-6" data-workflow-form="create" data-api-url="{{base}}/api/v1/workflows" data-redirect="{{base}}/workflows/">
         <div class="bg-white shadow sm:rounded-lg">
             <div class="px-4 py-5 sm:p-6">
                 <div class="space-y-6">
@@ -1512,41 +1488,6 @@ var templates = map[string]string{
             </div>
         </div>
     </form>
-    <script>
-    document.getElementById('create-workflow-form').addEventListener('submit', async function(e) {
-        e.preventDefault();
-        const btn = document.getElementById('create-workflow-btn');
-        btn.disabled = true;
-        btn.textContent = 'Creating...';
-
-        const body = {
-            name: document.getElementById('name').value,
-            description: document.getElementById('description').value,
-            cwl: document.getElementById('cwl').value
-        };
-
-        try {
-            const resp = await fetch('{{base}}/api/v1/workflows', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(body)
-            });
-            const data = await resp.json();
-            if (resp.ok && data.data && data.data.id) {
-                window.location.href = '{{base}}/workflows/' + data.data.id;
-            } else {
-                const msg = (data.error && data.error.message) || 'Failed to create workflow';
-                GoWe.Toast.error(msg);
-                btn.disabled = false;
-                btn.textContent = 'Create Workflow';
-            }
-        } catch (err) {
-            GoWe.Toast.error('Request failed: ' + err.message);
-            btn.disabled = false;
-            btn.textContent = 'Create Workflow';
-        }
-    });
-    </script>
 </div>
 {{end}}`,
 
@@ -1557,7 +1498,7 @@ var templates = map[string]string{
         <p class="mt-1 text-sm text-gray-500">Modify the CWL definition for <strong>{{.Workflow.Name}}</strong></p>
     </div>
 
-    <form id="edit-workflow-form" class="space-y-6">
+    <form id="edit-workflow-form" class="space-y-6" data-workflow-form="edit" data-api-url="{{base}}/api/v1/workflows/{{.Workflow.ID}}" data-redirect="{{base}}/workflows/{{.Workflow.ID}}">
         <div class="bg-white shadow sm:rounded-lg">
             <div class="px-4 py-5 sm:p-6">
                 <div class="space-y-6">
@@ -1596,41 +1537,6 @@ var templates = map[string]string{
             </div>
         </div>
     </form>
-    <script>
-    document.getElementById('edit-workflow-form').addEventListener('submit', async function(e) {
-        e.preventDefault();
-        const btn = document.getElementById('save-workflow-btn');
-        btn.disabled = true;
-        btn.textContent = 'Saving...';
-
-        const body = {
-            name: document.getElementById('name').value,
-            description: document.getElementById('description').value,
-            cwl: document.getElementById('cwl').value
-        };
-
-        try {
-            const resp = await fetch('{{base}}/api/v1/workflows/{{.Workflow.ID}}', {
-                method: 'PUT',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(body)
-            });
-            const data = await resp.json();
-            if (resp.ok) {
-                window.location.href = '{{base}}/workflows/{{.Workflow.ID}}';
-            } else {
-                const msg = (data.error && data.error.message) || 'Failed to update workflow';
-                GoWe.Toast.error(msg);
-                btn.disabled = false;
-                btn.textContent = 'Save Changes';
-            }
-        } catch (err) {
-            GoWe.Toast.error('Request failed: ' + err.message);
-            btn.disabled = false;
-            btn.textContent = 'Save Changes';
-        }
-    });
-    </script>
 </div>
 {{end}}`,
 
@@ -1762,7 +1668,7 @@ var templates = map[string]string{
             </thead>
             <tbody class="divide-y divide-gray-100">
                 {{range .Submissions}}
-                <tr class="hover:bg-gray-50 cursor-pointer" onclick="window.location='{{base}}/submissions/{{.ID}}'">
+                <tr class="hover:bg-gray-50 cursor-pointer" data-href="{{base}}/submissions/{{.ID}}">
                     <!-- Workflow name + ID -->
                     <td class="px-4 py-3 whitespace-nowrap" style="width: 25%;">
                         <p class="text-sm font-medium text-indigo-600 truncate max-w-xs">{{.WorkflowName}}</p>
@@ -2044,7 +1950,7 @@ var templates = map[string]string{
                     {{$isSub := isExpandableSubworkflowProxy .}}
                     <tr class="hover:bg-gray-50{{if $isSub}} cursor-pointer{{end}}"
                         {{if $isSub}}
-                        onclick="document.getElementById('sw-row-{{.ID}}').classList.toggle('hidden')"
+                        data-toggle-hidden="sw-row-{{.ID}}"
                         hx-get="{{base}}/submissions/{{$.Submission.ID}}/tasks/{{.ID}}/children"
                         hx-trigger="click once"
                         hx-target="#sw-content-{{.ID}}"
@@ -2229,35 +2135,9 @@ var templates = map[string]string{
             <h3 class="text-lg leading-6 font-medium text-gray-900">Workflow Graph</h3>
         </div>
         <div class="border-t border-gray-200">
-            <div id="submission-dag-container"></div>
+            <div id="submission-dag-container" data-dag-steps="{{toJSON .Workflow.Steps}}" data-dag-tasks="{{toJSON .Submission.Tasks}}"></div>
         </div>
     </div>
-    <script>
-    (function() {
-        function mountDag() {
-            var el = document.getElementById('submission-dag-container');
-            if (!el || el.__vue_app__) return;
-            var steps = {{toJSON .Workflow.Steps}};
-            var tasks = {{toJSON .Submission.Tasks}};
-            if (typeof Vue !== 'undefined' && typeof DagEditor !== 'undefined') {
-                var app = Vue.createApp({
-                    components: { DagEditor: DagEditor },
-                    data: function() {
-                        return { steps: steps, tasks: tasks };
-                    },
-                    template: '<DagEditor :steps="steps" :tasks="tasks" :readonly="true" />'
-                });
-                app.mount(el);
-            }
-        }
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', mountDag);
-        } else {
-            mountDag();
-        }
-        document.body.addEventListener('htmx:afterSettle', mountDag);
-    })();
-    </script>
     {{end}}
 </div>
 {{end}}`,
@@ -2282,7 +2162,7 @@ var templates = map[string]string{
                     <div>
                         <label for="workflow_id" class="block text-sm font-medium text-gray-700">Workflow</label>
                         <select name="workflow_id" id="workflow_id" required
-                                onchange="if(this.value) window.location.href='{{base}}/submissions/new?workflow_id='+this.value"
+                                data-navigate-prefix="{{base}}/submissions/new?workflow_id="
                                 class="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md">
                             <option value="">Select a workflow...</option>
                             {{range .Workflows}}
@@ -2829,7 +2709,7 @@ var templates = map[string]string{
         <div class="flex flex-wrap gap-2">
             {{range .Workers}}
             <div class="w-10 h-10 rounded {{workerStateColor (print .State)}} {{workerStateBorder (print .State)}} border-2 cursor-pointer hover:opacity-80 transition-opacity flex items-center justify-center"
-                 title="{{.Name}} ({{.State}})&#10;Host: {{.Hostname}}&#10;Runtime: {{.Runtime}}{{if .GPUEnabled}}&#10;GPU: {{if .GPUDevice}}device {{.GPUDevice}}{{else}}yes{{end}}{{end}}{{if .Version}}&#10;Version: {{truncate .Version 7}}{{end}}{{if .CurrentTask}}&#10;Task: {{.CurrentTask}}{{end}}">
+                 title="{{.Name}} ({{.State}}){{if .Hostname}}&#10;Host: {{.Hostname}}{{end}}&#10;Runtime: {{.Runtime}}{{if .GPUEnabled}}&#10;GPU: {{if .GPUDevice}}device {{.GPUDevice}}{{else}}yes{{end}}{{end}}{{if .Version}}&#10;Version: {{truncate .Version 7}}{{end}}{{if .CurrentTask}}&#10;Task: {{.CurrentTask}}{{end}}">
                 {{if .CurrentTask}}
                 <svg class="w-4 h-4 text-white animate-spin" fill="none" viewBox="0 0 24 24">
                     <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
@@ -2848,7 +2728,7 @@ var templates = map[string]string{
                 <tr>
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name</th>
-                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Hostname</th>
+                    {{if and $.Session $.Session.IsAdmin}}<th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Hostname</th>{{end}}
                     {{if and $.Session $.Session.IsAdmin}}<th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Peer address</th>{{end}}
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Group</th>
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Runtime</th>
@@ -2856,7 +2736,7 @@ var templates = map[string]string{
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Current Task</th>
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Version</th>
                     <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Last Seen</th>
-                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Registered</th>
+                    {{if and $.Session $.Session.IsAdmin}}<th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Registered</th>{{end}}
                     <th class="px-3 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider"></th>
                 </tr>
             </thead>
@@ -2870,7 +2750,7 @@ var templates = map[string]string{
                         </span>
                     </td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{{.Name}}</td>
-                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{.Hostname}}</td>
+                    {{if and $.Session $.Session.IsAdmin}}<td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{.Hostname}}</td>{{end}}
                     {{if and $.Session $.Session.IsAdmin}}<td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500 font-mono">{{if .PeerAddr}}{{.PeerAddr}}{{else}}-{{end}}</td>{{end}}
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{.Group}}</td>
                     <td class="px-3 py-4 whitespace-nowrap">
@@ -2900,7 +2780,7 @@ var templates = map[string]string{
                     </td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-400 font-mono">{{if .Version}}{{truncate .Version 7}}{{else}}-{{end}}</td>
                     <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{timeAgo .LastSeen}}</td>
-                    <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{formatTime .RegisteredAt}}</td>
+                    {{if and $.Session $.Session.IsAdmin}}<td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">{{formatTime .RegisteredAt}}</td>{{end}}
                     {{if and $.Session $.Session.IsAdmin}}
                     <td class="px-3 py-4 whitespace-nowrap text-right text-sm">
                         <button hx-delete="{{base}}/workers/{{.ID}}"

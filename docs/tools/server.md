@@ -528,6 +528,22 @@ forms are refused too. The limit: the check tells sites apart by origin only, so
 **same origin** (same scheme, host and port, e.g. under another path of the same proxy) is not covered; serve GoWe
 from an origin of its own. The login form is outside this check.
 
+**Content-Security-Policy.** Every web UI response carries a `Content-Security-Policy` header
+(`contentSecurityPolicy` in `internal/ui/middleware.go`): scripts only from the server itself and the exact
+third-party URLs the page layout loads (htmx, the Tailwind CDN, Vue), no inline scripts and no inline event handler
+attributes (page behaviour lives in `ui/assets/js/app.js`, wired to `data-*` attributes of the templates), connections,
+form targets and `<base>` limited to the server's own origin, no plugins. `'unsafe-eval'` stays allowed for Vue's
+template compiler (the workflow graph) and inline styles for Tailwind, htmx and the templates' `style` attributes. A
+reverse proxy that adds its own `Content-Security-Policy` must not loosen or replace this one. The third-party scripts
+are still loaded from their CDNs (Vue as `vue@3`, a floating version) without subresource integrity.
+
+**What each signed-in user sees.** The dashboard lists and counts only the user's own submissions (server admins:
+everyone's), like the submissions list. The `/workers` page shows server admins every field; everyone else sees the
+fields of `GET /api/v1/fleet` (name, state, group, runtime, version, GPU enabled, last seen, current task id), without
+hostname, GPU device, registration time or the current task's submission, and its search matches only those fields.
+The submissions CSV export (`/submissions/export`) is written with a CSV encoder, and a text cell starting with `=`,
+`+`, `-`, `@`, a tab or a carriage return gets a leading `'` so that a spreadsheet does not read it as a formula.
+
 The policy is applied when a task is created or re-queued:
 
 - **At submission** (REST and UI): when the `worker_group` label or a step hint of the registered workflow names a

@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -386,22 +387,29 @@ func (ui *UI) HandleDashboard(w http.ResponseWriter, r *http.Request) {
 		slog.Error("dashboard: failed to list workflows", "error", err)
 	}
 
+	// Submissions and counts: the user's own; a server admin's: everyone's
+	// (the submissions list's rule).
+	owner := ""
+	if sess != nil && !sess.IsAdmin() {
+		owner = sess.Username
+	}
+
 	// Get recent submissions (top-level only; scatter children would flood the list).
-	submissions, _, err := ui.store.ListSubmissions(r.Context(), model.ListOptions{Limit: 5, ExcludeChildren: true})
+	submissions, _, err := ui.store.ListSubmissions(r.Context(), model.ListOptions{Limit: 5, ExcludeChildren: true, SubmittedBy: owner})
 	if err != nil {
 		slog.Error("dashboard: failed to list submissions", "error", err)
 	}
 
 	// Count submissions by state for the last 24 hours.
-	// Note: CountSubmissionsByState is global — counts include child submissions.
+	// Note: the counts include child submissions.
 	since24h := time.Now().UTC().Add(-24 * time.Hour)
-	stats24h, err := ui.store.CountSubmissionsByState(r.Context(), since24h, "")
+	stats24h, err := ui.store.CountSubmissionsByState(r.Context(), since24h, owner)
 	if err != nil {
 		slog.Error("dashboard: failed to count submissions by state (24h)", "error", err)
 	}
 
 	// Count currently running (all time — running is a live state).
-	allStats, err := ui.store.CountSubmissionsByState(r.Context(), time.Time{}, "")
+	allStats, err := ui.store.CountSubmissionsByState(r.Context(), time.Time{}, owner)
 	if err != nil {
 		slog.Error("dashboard: failed to count submissions by state (all-time)", "error", err)
 	}
@@ -1338,8 +1346,8 @@ func (ui *UI) HandleSubmissionExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=submissions_%s.csv", time.Now().Format("20060102_150405")))
 
-	// Write CSV header
-	fmt.Fprintln(w, "ID,Workflow ID,Workflow Name,State,Submitted By,Created At,Completed At,Total Tasks,Completed Tasks,Failed Tasks")
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"ID", "Workflow ID", "Workflow Name", "State", "Submitted By", "Created At", "Completed At", "Total Tasks", "Completed Tasks", "Failed Tasks"})
 
 	// Write data rows
 	for _, sub := range submissions {
@@ -1358,19 +1366,33 @@ func (ui *UI) HandleSubmissionExport(w http.ResponseWriter, r *http.Request) {
 			completedAt = sub.CompletedAt.Format(time.RFC3339)
 		}
 
-		fmt.Fprintf(w, "%s,%s,%q,%s,%s,%s,%s,%d,%d,%d\n",
-			sub.ID,
-			sub.WorkflowID,
-			sub.WorkflowName,
-			sub.State,
-			sub.SubmittedBy,
+		_ = cw.Write([]string{
+			csvCell(sub.ID),
+			csvCell(sub.WorkflowID),
+			csvCell(sub.WorkflowName),
+			csvCell(string(sub.State)),
+			csvCell(sub.SubmittedBy),
 			sub.CreatedAt.Format(time.RFC3339),
 			completedAt,
-			summary.Total,
-			summary.Success,
-			summary.Failed,
-		)
+			strconv.Itoa(summary.Total),
+			strconv.Itoa(summary.Success),
+			strconv.Itoa(summary.Failed),
+		})
 	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		slog.Error("submission export: failed to write CSV", "error", err)
+	}
+}
+
+// csvCell returns s for a text cell of the submission export, with a leading
+// ' when a spreadsheet would otherwise read it as a formula (first character
+// =, +, -, @, tab or carriage return).
+func csvCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
 }
 
 // resetFailedTaskForQueue prepares a FAILED task snapshot for re-execution
@@ -1772,11 +1794,14 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 		ui.renderError(w, "Failed to load workers", err)
 		return
 	}
-	// Every signed-in user sees this page, for every group: the peer address
-	// is for server admins (and group managers, through the API) only. It is
-	// blanked on copies, never on the objects the store returned.
-	if sess == nil || !sess.IsAdmin() {
-		allWorkers = workersWithoutPeerAddr(allWorkers)
+	// Every signed-in user sees this page, for every group; a server admin
+	// sees every field, everyone else only the fleet roster's
+	// (model.Worker.FleetView, as GET /api/v1/fleet), before the search
+	// filter so it matches only what is shown. The store's objects are not
+	// modified.
+	admin := sess != nil && sess.IsAdmin()
+	if !admin {
+		allWorkers = workersFleetView(allWorkers)
 	}
 
 	// Parse filters.
@@ -1811,10 +1836,11 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 		workers = append(workers, wk)
 	}
 
-	// Build task→submission map for linking current tasks.
+	// Build task→submission map for linking current tasks (admins only: the
+	// fleet roster names the task, not its submission).
 	taskSubmission := map[string]string{}
 	for _, wk := range workers {
-		if wk.CurrentTask != "" {
+		if admin && wk.CurrentTask != "" {
 			if t, err := ui.store.GetTask(r.Context(), wk.CurrentTask); err == nil && t != nil {
 				taskSubmission[wk.CurrentTask] = t.SubmissionID
 			}
@@ -1834,14 +1860,12 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 	ui.render(w, "workers", data)
 }
 
-// workersWithoutPeerAddr returns shallow copies of ws with PeerAddr blanked;
-// ws and the workers it points to are not modified.
-func workersWithoutPeerAddr(ws []*model.Worker) []*model.Worker {
+// workersFleetView returns the fleet roster view (model.Worker.FleetView) of
+// each worker of ws; ws and the workers it points to are not modified.
+func workersFleetView(ws []*model.Worker) []*model.Worker {
 	out := make([]*model.Worker, len(ws))
 	for i, wk := range ws {
-		cp := *wk
-		cp.PeerAddr = ""
-		out[i] = &cp
+		out[i] = wk.FleetView()
 	}
 	return out
 }

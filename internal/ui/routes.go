@@ -8,6 +8,9 @@ import (
 
 // RegisterRoutes registers all UI routes on the given router.
 func (ui *UI) RegisterRoutes(r chi.Router) {
+	// Every UI response carries the Content-Security-Policy.
+	r = r.With(ContentSecurityPolicyMiddleware)
+
 	// Public routes (no auth required).
 	r.Get("/login", ui.HandleLogin)
 	r.Post("/login", ui.HandleLoginPost)
