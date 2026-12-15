@@ -30,6 +30,11 @@ type StageOptions struct {
 	// the task's directories or, for entries that are not updated in place,
 	// inside an input of the job.
 	TrustSources bool
+	// CheckSource, when set (a worker with --input-root), is called with the
+	// absolute host path of every entry source before it is copied, linked
+	// or mounted, and with the real path of every file outside a copied
+	// directory that a symlink in it leads to; an error refuses the entry.
+	CheckSource func(path string) error
 }
 
 // StageResult contains staging results.

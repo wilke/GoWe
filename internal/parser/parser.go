@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 	"gopkg.in/yaml.v3"
@@ -2523,6 +2524,10 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		}
 	}
 
+	if err := checkContainerImages(hints, requirements); err != nil {
+		return nil, err
+	}
+
 	// CWL standard DockerRequirement — check hints first, then requirements.
 	for _, m := range []map[string]any{hints, requirements} {
 		if dr, ok := m["DockerRequirement"].(map[string]any); ok {
@@ -2591,6 +2596,37 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		return nil, nil
 	}
 	return &h, nil
+}
+
+// ErrInvalidContainerImage is wrapped by the registration error of an image
+// reference (DockerRequirement dockerPull / dockerImageId,
+// gowe:Execution.docker_image) that runtimearg.Image refuses.
+var ErrInvalidContainerImage = errors.New("invalid container image")
+
+// checkContainerImages checks every image reference of hints and
+// requirements with runtimearg.Image (the worker checks again before launch).
+func checkContainerImages(hints, requirements map[string]any) error {
+	if goweMap, ok := executionHintMap(hints); ok {
+		if ref, ok := goweMap["docker_image"].(string); ok && ref != "" {
+			if err := runtimearg.Image(ref); err != nil {
+				return fmt.Errorf("%w: gowe:Execution.docker_image: %w", ErrInvalidContainerImage, err)
+			}
+		}
+	}
+	for _, m := range []map[string]any{hints, requirements} {
+		dr, ok := m["DockerRequirement"].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"dockerPull", "dockerImageId"} {
+			if ref, ok := dr[key].(string); ok && ref != "" {
+				if err := runtimearg.Image(ref); err != nil {
+					return fmt.Errorf("%w: DockerRequirement.%s: %w", ErrInvalidContainerImage, key, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // gpuMemoryKey is the gowe:Execution key that declares a service's GPU

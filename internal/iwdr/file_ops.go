@@ -94,7 +94,7 @@ func copyFile(src, dst string) error {
 
 // copyDir is copyTree.
 func copyDir(src, dst string) error {
-	return copyTree(src, dst)
+	return copyTree(src, dst, nil)
 }
 
 // copyTree recursively copies the directory src, a job input or an entry
@@ -106,8 +106,11 @@ func copyDir(src, dst string) error {
 // tree is followed and the file copied (a job may name any readable path as
 // an input anyway). Any other entry fails the copy with an error naming it
 // relative to src: a dangling symlink, a FIFO, socket or device, and a
-// symlink to a directory or special file outside the tree.
-func copyTree(src, dst string) error {
+// symlink to a directory or special file outside the tree. check, when not
+// nil (a worker with --input-root), is called with the real path of every
+// file outside the tree that a symlink leads to before it is copied; an
+// error fails the copy (without naming the target).
+func copyTree(src, dst string, check func(string) error) error {
 	root, err := filepath.EvalSymlinks(src)
 	if err != nil {
 		return fmt.Errorf("copy directory: %w", pathless(err))
@@ -125,7 +128,7 @@ func copyTree(src, dst string) error {
 	if err := os.MkdirAll(dst, srcInfo.Mode()|0755); err != nil {
 		return fmt.Errorf("copy directory: %w", pathless(err))
 	}
-	c := &treeCopy{root: root, followFiles: true}
+	c := &treeCopy{root: root, followFiles: true, check: check}
 	return c.entries(root, dst, "")
 }
 
@@ -152,8 +155,9 @@ func CopyDirContents(src, dst string) error {
 
 // treeCopy is one copyTree / CopyDirContents run.
 type treeCopy struct {
-	root        string // real path of the copied tree
-	followFiles bool   // follow links to regular files outside root (input copies)
+	root        string             // real path of the copied tree
+	followFiles bool               // follow links to regular files outside root (input copies)
+	check       func(string) error // checks a followed file outside root; nil = none
 }
 
 // entries copies the entries of the real directory dir into dst; rel is
@@ -233,6 +237,12 @@ func (c *treeCopy) link(link, dst, rel string) error {
 		// the destination's own ancestors included.
 		return fmt.Errorf("copy directory: symlink %q points to a directory outside the copied directory", rel)
 	case fi.Mode().IsRegular():
+		if !inside && c.check != nil {
+			// The message names no host path (the target's real path).
+			if c.check(target) != nil {
+				return fmt.Errorf("copy directory: symlink %q leads to a file outside the worker's input roots (the worker operator can allow its directory with --input-root)", rel)
+			}
+		}
 		if err := copyFile(target, dst); err != nil {
 			return fmt.Errorf("copy directory: symlink %q: %w", rel, err)
 		}

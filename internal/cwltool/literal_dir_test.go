@@ -18,11 +18,11 @@ func TestMergeToolDefaults_LiteralDir(t *testing.T) {
 		}}
 	}
 	dirA, dirB := t.TempDir(), t.TempDir()
-	gotA, err := mergeToolDefaults(tool("A"), map[string]any{}, "", dirA)
+	gotA, err := mergeToolDefaults(tool("A"), map[string]any{}, "", dirA, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotB, err := mergeToolDefaults(tool("B"), map[string]any{}, "", dirB)
+	gotB, err := mergeToolDefaults(tool("B"), map[string]any{}, "", dirB, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

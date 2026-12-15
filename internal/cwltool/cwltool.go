@@ -87,6 +87,7 @@ type Config struct {
 	OutDir                string               // Output directory for resolved output paths
 	RemoveDefaultListings bool                 // Remove listings when loadListing is default (for worker/executor mode)
 	ExtraBinds            []toolexec.ExtraBind // Extra bind mounts for containers (pre-staged datasets, admin paths)
+	InputRoots            []string             // Allow-list for local inputs and input mounts (toolexec.NewInputRoots); empty = none
 	SecretEnvVars         map[string]string    // Secret env vars injected into containers (never logged, delivered via cmd.Env not argv)
 	EnvVars               map[string]string    // Non-secret env vars injected into containers
 	PreserveEnv           []string             // Host env var names local tools may inherit besides the allow-list
@@ -223,7 +224,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 	}
 
 	// Merge tool input defaults with resolved inputs.
-	mergedInputs, err := mergeToolDefaults(tool, resolvedInputs, cfg.CWLDir, cfg.LiteralDir)
+	mergedInputs, err := mergeToolDefaults(tool, resolvedInputs, cfg.CWLDir, cfg.LiteralDir, cfg.InputRoots)
 	if err != nil {
 		return nil, fmt.Errorf("process inputs: %w", err)
 	}
@@ -291,6 +292,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		InplaceUpdate:    inplaceUpdate,
 		LiteralDir:       cfg.LiteralDir,
 		TrustSources:     cfg.TrustIWDSources,
+		CheckSource:      iwdSourceCheck(cfg.InputRoots),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("stage InitialWorkDirRequirement: %w", err)
@@ -393,6 +395,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			JobRequirements:   cfg.JobRequirements,
 			Runtime:           runtime,
 			ExtraBinds:        cfg.ExtraBinds,
+			InputRoots:        cfg.InputRoots,
 			SecretEnvVars:     cfg.SecretEnvVars,
 			EnvVars:           cfg.EnvVars,
 			MaskSecrets:       cfg.SecretValues,
@@ -438,6 +441,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			JobRequirements: cfg.JobRequirements,
 			Runtime:         runtime,
 			ExtraBinds:      cfg.ExtraBinds,
+			InputRoots:      cfg.InputRoots,
 			SecretEnvVars:   cfg.SecretEnvVars,
 			EnvVars:         cfg.EnvVars,
 			MaskSecrets:     cfg.SecretValues,
@@ -492,4 +496,13 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		Stderr:   execResult.Stderr,
 		Service:  execResult.Service,
 	}, nil
+}
+
+// iwdSourceCheck returns the InitialWorkDirRequirement source check for the
+// worker's input roots (toolexec.CheckInputPath); nil without roots.
+func iwdSourceCheck(roots []string) func(string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	return func(p string) error { return toolexec.CheckInputPath(p, roots) }
 }

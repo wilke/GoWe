@@ -56,6 +56,7 @@ type Worker struct {
 	inputPathMap      map[string]string        // Input path mapping for host->container translation
 	extraBinds        []toolexec.ExtraBind     // Extra bind mounts for containers
 	datasets          map[string]string        // Merged dataset map: ID → host path
+	inputRoots        []string                 // Allow-list for local job inputs (workerInputRoots); nil = none
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
@@ -133,6 +134,12 @@ type Config struct {
 	// Datasets are explicit dataset aliases: id → path.
 	// Additive with auto-discovered datasets from PreStageDir.
 	Datasets map[string]string
+
+	// InputRoots are directories local job inputs may come from besides
+	// the work, stage-out, pre-stage, dataset and extra-bind directories
+	// (--input-root, repeatable; see workerInputRoots). None: local inputs
+	// are not confined.
+	InputRoots []string
 
 	// Secrets are environment variables injected into every container.
 	// Never sent to the server or stored in task data.
@@ -489,6 +496,11 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		logger.Info("registered datasets", "datasets", datasets)
 	}
 
+	inputRoots, err := workerInputRoots(cfg, extraBinds, datasets, logger)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Worker{
 		client:            client,
 		runtime:           rt,
@@ -515,6 +527,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		inputPathMap:      cfg.InputPathMap,
 		extraBinds:        extraBinds,
 		datasets:          datasets,
+		inputRoots:        inputRoots,
 		secrets:           cfg.Secrets,
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
@@ -1933,8 +1946,16 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 
 	// Rematerialize file literals in job inputs if paths don't exist locally.
+	// With input roots, job paths must be absolute (toolexec.CheckJobInputs),
+	// so literals go below the absolute task dir even with a relative --workdir.
+	literalBase := taskDir
+	if len(w.inputRoots) > 0 {
+		if abs, err := filepath.Abs(taskDir); err == nil {
+			literalBase = abs
+		}
+	}
 	for k, v := range task.Job {
-		if rematerialized, err := fileliteral.RematerializeRecursive(v, taskDir); err != nil {
+		if rematerialized, err := fileliteral.RematerializeRecursive(v, literalBase); err != nil {
 			w.logger.Warn("rematerialize file literal", "input", k, "error", err)
 		} else {
 			task.Job[k] = rematerialized
@@ -1957,6 +1978,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		ResolveSecondary:      task.StepInstanceID == "",
 		RemoveDefaultListings: true,
 		ExtraBinds:            w.extraBinds,
+		InputRoots:            w.inputRoots,
 		SecretEnvVars:         w.secrets,
 		EnvVars:               w.envVars,
 		InheritHostEnv:        w.inheritHostEnv,
@@ -2029,6 +2051,14 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		w.logger.Debug("remapped input paths", "path_map", w.inputPathMap)
 	}
 
+	// Local inputs must lie below the worker's input roots (when set)
+	// before stage-in reads or links any of them.
+	for k, v := range job {
+		if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+			return nil, err
+		}
+	}
+
 	// Stage-in remote files (worker owns this step).
 	stager := w.stager
 	if task.RuntimeHints != nil && task.RuntimeHints.StagerOverrides != nil {
@@ -2046,6 +2076,12 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		// Workflow-level secondaryFiles the server could not look up.
 		if err := resolveJobSecondaryFiles(job, task.RuntimeHints.SecondaryFilesInputs, cfg.CWLDir); err != nil {
 			return nil, err
+		}
+		// The companions just resolved, before loadContents reads any file.
+		for k, v := range job {
+			if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := loadJobContents(job, loadIDs, cfg.CWLDir); err != nil {

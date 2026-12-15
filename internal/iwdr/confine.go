@@ -18,8 +18,9 @@ import (
 // directories or, for read-only and copied entries, inside an input of the job.
 type sourcePolicy struct {
 	trust      bool
-	taskRoots  []string // real paths of the task's own directories
-	inputRoots []string // real paths of the job's File/Directory inputs
+	taskRoots  []string           // real paths of the task's own directories
+	inputRoots []string           // real paths of the job's File/Directory inputs
+	check      func(string) error // StageOptions.CheckSource; nil = none
 }
 
 // newSourcePolicy builds the policy for one Stage call. The task's own
@@ -27,7 +28,7 @@ type sourcePolicy struct {
 // plus literalDir when set. Inputs are collected before any expression is
 // evaluated.
 func newSourcePolicy(opts StageOptions, workDir string, inputs map[string]any) *sourcePolicy {
-	p := &sourcePolicy{trust: opts.TrustSources}
+	p := &sourcePolicy{trust: opts.TrustSources, check: opts.CheckSource}
 	if p.trust {
 		return p
 	}
@@ -114,6 +115,27 @@ func (p *sourcePolicy) mountSource(src string, allowInputs bool) (string, error)
 		return "", fmt.Errorf("source %q is neither in the task directory nor an input of the job", src)
 	}
 	return "", fmt.Errorf("source %q is not in the task directory", src)
+}
+
+// checkSource runs StageOptions.CheckSource, if any, on src made absolute.
+func (p *sourcePolicy) checkSource(src string) error {
+	if p == nil || p.check == nil {
+		return nil
+	}
+	abs, err := filepath.Abs(src)
+	if err != nil {
+		return fmt.Errorf("source %q: %w", src, err)
+	}
+	return p.check(abs)
+}
+
+// copyCheck is the check copyTree applies to files a symlink leads to
+// outside the copied directory (nil = none).
+func (p *sourcePolicy) copyCheck() func(string) error {
+	if p == nil {
+		return nil
+	}
+	return p.check
 }
 
 func realPath(p string) (string, error) {

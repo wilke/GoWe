@@ -5,6 +5,7 @@ package tokencheck
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -76,7 +77,9 @@ func (f tokenFinding) detail() model.FieldError {
 //
 // Before any of that, a service workflow (model.ValidateServiceWorkflow)
 // whose inputs hold the key cwl:requirements at all is refused (see
-// ServiceJobRequirements).
+// ServiceJobRequirements). A workflow whose image reference the parser
+// refuses (parser.ErrInvalidContainerImage, e.g. stored before that rule)
+// is refused with that reason (a validation error, HTTP 400).
 //
 // It returns a non-nil APIError to reject the submission, and warnings to
 // attach to the accepted response.
@@ -89,6 +92,7 @@ func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[stri
 	}
 	var overrides, unblessed, invalid []tokenFinding
 	var warnings []model.FieldError
+	var imageErr error // first ToModel refusal of an image reference
 
 	jobReqs, _ := inputs["cwl:requirements"].([]any)
 	jobReqsPresent := inputs["cwl:requirements"] != nil
@@ -105,12 +109,21 @@ func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[stri
 		}
 		// Merged step hints (tool + step, field-wise) give the effective worker group.
 		groups := map[string]string{}
-		if mw, err := c.Parser.ToModel(graph, "token-check"); err == nil {
+		mw, err := c.Parser.ToModel(graph, "token-check")
+		switch {
+		case err == nil:
 			for _, st := range mw.Steps {
 				if st.Hints != nil {
 					groups[st.ID] = st.Hints.WorkerGroup
 				}
 			}
+		case errors.Is(err, parser.ErrInvalidContainerImage):
+			// A workflow stored before the image rules: refused below
+			// rather than checked with default worker groups.
+			if imageErr == nil {
+				imageErr = err
+			}
+			return
 		}
 
 		ids := make([]string, 0, len(graph.Workflow.Steps))
@@ -207,6 +220,11 @@ func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[stri
 		}
 	}
 	walk(wf.RawCWL, "", 0)
+
+	if imageErr != nil {
+		msg := "submission refused: " + imageErr.Error()
+		return model.NewValidationError(msg, model.FieldError{Field: "workflow", Message: msg}), nil
+	}
 
 	if len(invalid) > 0 {
 		details := make([]model.FieldError, len(invalid))

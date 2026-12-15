@@ -80,6 +80,9 @@ func (r *Apptainer) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	}
 
 	// Image (convert Docker reference to Apptainer format).
+	if err := runtimearg.Image(spec.Image); err != nil {
+		return RunResult{}, fmt.Errorf("apptainer runtime: %w", err)
+	}
 	args = append(args, "docker://"+spec.Image)
 	args = append(args, spec.Command...)
 

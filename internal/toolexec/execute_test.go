@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,6 +21,7 @@ func TestResolveApptainerImage(t *testing.T) {
 		image    string
 		imageDir string
 		want     string
+		wantErr  bool
 	}{
 		{
 			name:  "registry image gets docker prefix",
@@ -54,9 +57,25 @@ func TestResolveApptainerImage(t *testing.T) {
 			want:     "/scout/containers/gpu/predict.sif",
 		},
 		{
-			name:  "relative sif without imageDir passed through",
-			image: "all.sif",
-			want:  "all.sif",
+			name:    "relative sif without imageDir refused",
+			image:   "all.sif",
+			wantErr: true,
+		},
+		{
+			name:     "relative sif leaving imageDir refused",
+			image:    "../all.sif",
+			imageDir: "/scout/containers",
+			wantErr:  true,
+		},
+		{
+			name:    "image starting with a dash refused",
+			image:   "--bind=/:/host",
+			wantErr: true,
+		},
+		{
+			name:    "image with white space refused",
+			image:   "ubuntu --nv",
+			wantErr: true,
 		},
 		{
 			name:     "registry image ignores imageDir",
@@ -68,11 +87,49 @@ func TestResolveApptainerImage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolveApptainerImage(tt.image, tt.imageDir)
-			if got != tt.want {
-				t.Errorf("ResolveApptainerImage(%q, %q) = %q, want %q", tt.image, tt.imageDir, got, tt.want)
+			got, err := ResolveApptainerImage(tt.image, tt.imageDir)
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Errorf("ResolveApptainerImage(%q, %q) = %q, %v; want %q, error %v", tt.image, tt.imageDir, got, err, tt.want, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestResolveApptainerImage_SymlinksInImageDirFollowed checks that a
+// relative .sif name is confined lexically only: operator-made symlinks in
+// --image-dir may point anywhere (sibling dir, absolute target), while a
+// submitted name with ".." is refused.
+func TestResolveApptainerImage_SymlinksInImageDirFollowed(t *testing.T) {
+	base := t.TempDir()
+	imageDir := filepath.Join(base, "containers")
+	sibling := filepath.Join(base, "ragstack")
+	for _, d := range []string{imageDir, sibling} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "x.sif"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../ragstack/x.sif", filepath.Join(imageDir, "rel.sif")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(sibling, "x.sif"), filepath.Join(imageDir, "abs.sif")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sibling, filepath.Join(imageDir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"rel.sif", "abs.sif", "sub/x.sif", "missing.sif"} {
+		want := filepath.Join(imageDir, name)
+		if got, err := ResolveApptainerImage(name, imageDir); err != nil || got != want {
+			t.Errorf("ResolveApptainerImage(%q) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	for _, name := range []string{"../ragstack/x.sif", "sub/../../ragstack/x.sif"} {
+		if got, err := ResolveApptainerImage(name, imageDir); err == nil {
+			t.Errorf("ResolveApptainerImage(%q) = %q, want an error", name, got)
+		}
 	}
 }
 
@@ -153,4 +210,34 @@ func tailSuffix(s string, n int) string {
 		return s
 	}
 	return s[len(s)-n:]
+}
+
+// TestApptainerLaunch_ImageDirForms checks that an operator's --image-dir
+// that is relative (with "..") or contains white space still resolves a
+// relative .sif name, launched as an absolute path below that directory.
+func TestApptainerLaunch_ImageDirForms(t *testing.T) {
+	spaced := filepath.Join(t.TempDir(), "my images")
+	if err := os.Mkdir(spaced, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relDir, err := filepath.Rel(cwd, t.TempDir())
+	if err != nil || !strings.HasPrefix(relDir, "..") {
+		t.Skipf("no relative path with .. to a temp dir: %q, %v", relDir, err)
+	}
+	for _, imageDir := range []string{spaced, relDir} {
+		t.Run(imageDir, func(t *testing.T) {
+			args, _ := runFakeApptainer(t, func(o *Options) {
+				o.DockerImage = "x.sif"
+				o.ImageDir = imageDir
+			})
+			want, _ := filepath.Abs(filepath.Join(imageDir, "x.sif"))
+			if indexOf(args, want) < 0 {
+				t.Errorf("image %q not launched: %q", want, args)
+			}
+		})
+	}
 }
