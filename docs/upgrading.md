@@ -39,6 +39,18 @@ below cover the exceptions.
   inputs from a shared file system must run under the server's Unix account (same uid).
 - **Behaviour change**: `GET /api/v1/files/download` serves non-admins only their own uploads and outputs of a
   submission they may read (with `submission_id`); see [server.md](tools/server.md#get-apiv1filesdownload).
+- **Behaviour change**: a worker refuses a tool without a container (no `DockerRequirement`) unless it is started with
+  `--allow-host-tools`: such a task is reported `FAILED` before staging, and a worker without the flag registers
+  `host_tools: false`, so the server offers it only tasks that name a container image. `--runtime none` requires the
+  flag (start-up error otherwise). The test and development workers (`docker-compose.yml`, `scripts/run-all-tests.sh`)
+  and the conformance scripts set it. A workflow with container-less tools needs a container added to those tools or a
+  worker group whose workers opt in with `--allow-host-tools`.
+- **Behaviour change**: on workers and in the server's host executors a task fails when one of its collected outputs
+  (or its `stdin`) resolves outside the task's directories and the job's inputs, or is a link that does not resolve
+  (dangling).
+- **Behaviour change**: on workers and in the server's host executors a task fails when an output is a FIFO, socket or
+  device. On every executor (`cwl-runner` included) a task fails when an output's `basename` is not a plain file name
+  (empty, `.`, `..`, or containing `/`); a `stdout`/`stderr` file name must be a local relative name.
 
 ## 0.32.x → next
 
