@@ -836,7 +836,8 @@ stop) and the `409` says so. Deleting also requires an authenticated
 GET /api/v1/health
 ```
 
-No auth required:
+No auth required. Without credentials (or as the anonymous user) the answer is
+only `status` and `version`; an authenticated caller gets the full answer:
 
 ```json
 {
