@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.41.0](https://github.com/wilke/GoWe/compare/v0.40.2...v0.41.0) (2026-12-15)
+
+
+### Features
+
+* queue order by submission with admin priority; worker, server and UI hardening ([#431](https://github.com/wilke/GoWe/issues/431)) ([b4e71a1](https://github.com/wilke/GoWe/commit/b4e71a1deadbb39f5d0f1122a04b2580107d2cc1)), closes [#419](https://github.com/wilke/GoWe/issues/419)
+
+
+### Bug Fixes
+
+* refuse cyclic or over-deep expression results ([#428](https://github.com/wilke/GoWe/issues/428)) ([45b0b11](https://github.com/wilke/GoWe/commit/45b0b11f812296281540bc69b98bd48901a76825))
+
+
+### Security
+
+* read only files the server staged on behalf of a submission ([#430](https://github.com/wilke/GoWe/issues/430)) ([b17d54f](https://github.com/wilke/GoWe/commit/b17d54fbda33e2034393987530e3460c37d1b29a))
+
 ## [0.40.2](https://github.com/wilke/GoWe/compare/v0.40.1...v0.40.2) (2026-12-14)
 
 
