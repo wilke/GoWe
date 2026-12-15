@@ -267,9 +267,21 @@ func (c *Client) UploadFile(filePath string) (*UploadResult, error) {
 	return &result, nil
 }
 
-// DownloadFile downloads a file from the server and saves it to destPath.
-func (c *Client) DownloadFile(location, destPath string) error {
-	reqURL := c.BaseURL + "/api/v1/files/download?location=" + url.QueryEscape(location)
+// downloadQuery is the query of a file download: the location and, for an
+// output, the submission it belongs to.
+func downloadQuery(location, submissionID string) string {
+	q := "?location=" + url.QueryEscape(location)
+	if submissionID != "" {
+		q += "&submission_id=" + url.QueryEscape(submissionID)
+	}
+	return q
+}
+
+// DownloadFile downloads a file (an output of submissionID, or the caller's
+// own upload with submissionID empty) from the server and saves it to
+// destPath.
+func (c *Client) DownloadFile(location, submissionID, destPath string) error {
+	reqURL := c.BaseURL + "/api/v1/files/download" + downloadQuery(location, submissionID)
 
 	c.Logger.Debug("download file", "location", location, "dest", destPath)
 
@@ -343,9 +355,10 @@ func (c *Client) DownloadFile(location, destPath string) error {
 	return nil
 }
 
-// ListDirectory returns a listing of a remote directory.
-func (c *Client) ListDirectory(location string) ([]map[string]any, error) {
-	reqURL := "/api/v1/files/download?location=" + url.QueryEscape(location)
+// ListDirectory returns a listing of a remote directory (an output of
+// submissionID).
+func (c *Client) ListDirectory(location, submissionID string) ([]map[string]any, error) {
+	reqURL := "/api/v1/files/download" + downloadQuery(location, submissionID)
 
 	resp, err := c.Get(reqURL)
 	if err != nil {
