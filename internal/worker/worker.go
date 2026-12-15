@@ -19,7 +19,6 @@ import (
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/execution"
 	"github.com/me/gowe/internal/fileliteral"
-	"github.com/me/gowe/internal/iwdr"
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/toolexec"
@@ -1756,7 +1755,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageOutStart := time.Now()
 	stagedOutputs := make(map[string]any)
 	walker := w.newOutputStager(ctx, task, outStager, taskDir)
-	walker.scope = iwdr.NewTaskScope(taskDir, result.Inputs)
+	walker.scope = result.Scope
 	// Every refusal is found before the first stage-out, and nothing is
 	// staged out after one: an output outside the task's own directories
 	// (under a destination other than shock:// also allowed: an input of

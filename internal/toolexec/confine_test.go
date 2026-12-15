@@ -74,6 +74,30 @@ func TestExecute_ConfinesStdinAndOutputs(t *testing.T) {
 			wantErr: "resolves outside",
 		},
 		{
+			name:    "cwl.output.json path through a link and ..",
+			script:  "mkdir -p " + ext + "/sub && ln -s " + ext + "/sub lnk && " + `printf '{"o":{"class":"File","path":"%s/lnk/../data.txt"}}' "$(pwd)" > cwl.output.json`,
+			outputs: fileOut(nil),
+			wantErr: "resolves outside",
+		},
+		{
+			name:    "outputEval path through a link and ..",
+			script:  "mkdir -p " + ext + "/sub && ln -s " + ext + "/sub lnk",
+			outputs: fileOut(&cwl.OutputBinding{OutputEval: `${return {"class": "File", "path": runtime.outdir + "/lnk/../data.txt"};}`}),
+			wantErr: "resolves outside",
+		},
+		{
+			name:    "unlisted directory holds a link outside",
+			script:  "mkdir d && ln -s " + extFile + " d/x",
+			outputs: map[string]cwl.ToolOutputParam{"o": {Type: "Directory", OutputBinding: &cwl.OutputBinding{Glob: "d", LoadListing: "no_listing"}}},
+			wantErr: "resolves outside",
+		},
+		{
+			name:    "shallow listing subdirectory holds a link outside",
+			script:  "mkdir -p d/s && ln -s " + extFile + " d/s/x",
+			outputs: map[string]cwl.ToolOutputParam{"o": {Type: "Directory", OutputBinding: &cwl.OutputBinding{Glob: "d", LoadListing: "shallow_listing"}}},
+			wantErr: "resolves outside",
+		},
+		{
 			name:    "stdin outside",
 			script:  "cat > /dev/null",
 			stdin:   extFile,
@@ -198,5 +222,41 @@ func TestExecuteLocal_StdoutNotThroughLink(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ext, "out.txt")); err == nil {
 		t.Error("stdout written through a directory link")
+	}
+}
+
+// TestExecute_ScopeFixedBeforeRun: the scope returned with the result is
+// the one built before the tool ran; replacing an input does not widen it.
+func TestExecute_ScopeFixedBeforeRun(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	ext := t.TempDir()
+	extFile := filepath.Join(ext, "data.txt")
+	if err := os.WriteFile(extFile, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(t.TempDir(), "task")
+	in := filepath.Join(workDir, "in.txt")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(in, []byte("input"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := &Options{
+		Tool:    &cwl.CommandLineTool{},
+		Command: &cmdline.BuildResult{Command: []string{"sh", "-c", "rm in.txt && ln -s " + ext + " in.txt"}},
+		Inputs:  map[string]any{"f": map[string]any{"class": "File", "path": in}},
+		WorkDir: workDir,
+		OutDir:  workDir,
+		Mode:    ModeLocal,
+	}
+	res, err := NewExecutor(slog.New(slog.NewTextHandler(io.Discard, nil))).Execute(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scope == nil || !res.Scope.Outside(extFile) {
+		t.Fatal("scope widened by the tool")
 	}
 }

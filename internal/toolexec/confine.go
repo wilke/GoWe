@@ -81,8 +81,14 @@ func (e *Executor) checkOutputValue(v any, workDir string) error {
 			}
 			return nil
 		}
-		if p := localObjectPath(val, workDir); p != "" && e.outside(p) {
+		p := localObjectPath(val, workDir)
+		if p != "" && e.outside(p) {
 			return outsideError(class, p)
+		}
+		if class == "Directory" && p != "" {
+			if err := e.checkDirectoryTree(p); err != nil {
+				return err
+			}
 		}
 		for _, key := range []string{"secondaryFiles", "listing"} {
 			if err := e.checkOutputValue(val[key], workDir); err != nil {
@@ -105,9 +111,34 @@ func (e *Executor) checkOutputValue(v any, workDir string) error {
 	return nil
 }
 
+// checkDirectoryTree refuses a Directory output inside the task's own
+// directories that holds, at any depth, a symbolic link resolving outside
+// them and the job's inputs: its listing may be partial or absent, and
+// later readers (stage-out, downstream steps) see the whole tree. A
+// Directory elsewhere (an input passed through) is not walked.
+func (e *Executor) checkDirectoryTree(dir string) error {
+	if !e.scope.InTaskDirs(dir) {
+		return nil
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("Directory %q: %w", dir, err)
+	}
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("Directory %q: %w", dir, err)
+		}
+		if d.Type()&os.ModeSymlink != 0 && e.outside(p) {
+			return outsideError("Directory entry", p)
+		}
+		return nil
+	})
+}
+
 // localObjectPath returns the local path of a File/Directory object: its
 // path, else its file:// or scheme-less location; relative paths are joined
-// to workDir. "" when it has none.
+// to workDir without lexical cleaning (a link before ".." is followed
+// first, as when the file is opened). "" when it has none.
 func localObjectPath(obj map[string]any, workDir string) string {
 	p, _ := obj["path"].(string)
 	if p == "" {
@@ -123,7 +154,7 @@ func localObjectPath(obj map[string]any, workDir string) string {
 		return ""
 	}
 	if !filepath.IsAbs(p) {
-		p = filepath.Join(workDir, p)
+		p = workDir + string(filepath.Separator) + p
 	}
 	return p
 }

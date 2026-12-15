@@ -104,6 +104,35 @@ func TestOutputStager_ScopeOtherDestinations(t *testing.T) {
 		}
 	})
 
+	t.Run("file named through a link and .. is refused", func(t *testing.T) {
+		w, task, taskDir, ext, _ := setup(t)
+		if err := os.MkdirAll(filepath.Join(ext, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(taskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(ext, "sub"), filepath.Join(taskDir, "lnk")); err != nil {
+			t.Fatal(err)
+		}
+		stage := t.TempDir()
+		s := w.newOutputStager(context.Background(), task, staging.NewFileStager("file://"+stage), taskDir)
+		s.scope = inputScope(taskDir)
+		v := map[string]any{"o": fileObj(taskDir + "/lnk/../data.txt")}
+		s.precheck(v)
+		if err := s.err(); err == nil || !strings.Contains(err.Error(), "is not an input of the task") {
+			t.Fatalf("err = %v", err)
+		}
+		// Staging it anyway takes the cleaned path, never the outside file.
+		s.stage(v["o"], "")
+		_ = filepath.WalkDir(stage, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				t.Errorf("staged %s", p)
+			}
+			return nil
+		})
+	})
+
 	t.Run("ws destination refuses too", func(t *testing.T) {
 		w, _, _, _, extFile := setup(t)
 		task := &model.Task{ID: "t1", RuntimeHints: &model.RuntimeHints{OutputDestination: "ws:///u@bvbrc/home/res/"}}
@@ -153,8 +182,13 @@ func TestExecuteWithCWLTool_OutputsConfined(t *testing.T) {
 			name: "unlisted directory holds a link outside",
 			tool: tool("mkdir d && echo own > d/own && ln -s "+extFile+" d/x",
 				map[string]any{"o": map[string]any{"type": "Directory", "outputBinding": map[string]any{"glob": "d", "loadListing": "no_listing"}}}),
-			want:      "symbolic link that resolves outside",
-			permanent: true,
+			want: "resolves outside",
+		},
+		{
+			name: "cwl.output.json path through a link and ..",
+			tool: tool("mkdir -p "+ext+"/sub && ln -s "+ext+"/sub lnk && "+`printf '{"o":{"class":"File","path":"%s/lnk/../data.txt"}}' "$(pwd)" > cwl.output.json`,
+				map[string]any{"o": map[string]any{"type": "File"}}),
+			want: "resolves outside",
 		},
 	}
 	for _, tc := range tests {
@@ -179,5 +213,43 @@ func TestExecuteWithCWLTool_OutputsConfined(t *testing.T) {
 				t.Fatalf("staged: %v", entries)
 			}
 		})
+	}
+}
+
+// TestExecuteWithCWLTool_OutputScopeFixedBeforeRun: the inputs that count
+// for the output scope are those the tool started with; replacing a staged
+// input during the run does not widen it.
+func TestExecuteWithCWLTool_OutputScopeFixedBeforeRun(t *testing.T) {
+	ext := t.TempDir()
+	extFile := filepath.Join(ext, "data.txt")
+	writeOut(t, extFile, "outside")
+	in := filepath.Join(t.TempDir(), "in.txt")
+	writeOut(t, in, "input")
+	tool := map[string]any{
+		"class": "CommandLineTool", "cwlVersion": "v1.2",
+		"requirements": map[string]any{
+			"InitialWorkDirRequirement": map[string]any{"listing": []any{"$(inputs.f)"}},
+		},
+		"baseCommand": []any{"sh", "-c", "rm -f in.txt && ln -s " + ext + " in.txt && mkdir d && ln -s " + extFile + " d/x"},
+		"inputs":      map[string]any{"f": map[string]any{"type": "File"}},
+		"outputs": map[string]any{"o": map[string]any{"type": "Directory",
+			"outputBinding": map[string]any{"glob": "d", "loadListing": "no_listing"}}},
+	}
+	var logs bytes.Buffer
+	w := newCWLTestWorker(t, "", &logs)
+	w.containerRuntime = "none"
+	stage := t.TempDir()
+	w.stageOut = "file://" + stage
+	w.stager = staging.NewFileStager(w.stageOut)
+	job := map[string]any{"f": map[string]any{"class": "File", "path": in, "location": "file://" + in}}
+	res := runCWLTask(t, w, &model.Task{ID: "task_sc", Job: job, Tool: tool})
+	if res.State != model.TaskStateFailed {
+		t.Fatalf("state=%q outputs=%v stderr=%s", res.State, res.Outputs, res.Stderr)
+	}
+	if !strings.Contains(res.Stderr, "resolves outside") {
+		t.Errorf("stderr = %q", res.Stderr)
+	}
+	if entries, _ := os.ReadDir(stage); len(entries) != 0 {
+		t.Fatalf("staged: %v", entries)
 	}
 }

@@ -116,12 +116,18 @@ func (p *sourcePolicy) mountSource(src string, allowInputs bool) (string, error)
 	return "", fmt.Errorf("source %q is not in the task directory", src)
 }
 
+// realPath resolves p as the kernel does: a relative p is taken in the
+// current directory, and nothing is cleaned lexically before symbolic links
+// are followed, so a link before ".." is resolved first.
 func realPath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		p = wd + string(filepath.Separator) + p
 	}
-	return filepath.EvalSymlinks(abs)
+	return filepath.EvalSymlinks(p)
 }
 
 func withinAny(roots []string, p string) bool {
@@ -203,6 +209,13 @@ func (s *TaskScope) Outside(p string) bool {
 		return false
 	}
 	return !withinAny(s.p.taskRoots, real) && !withinAny(s.p.inputRoots, real)
+}
+
+// InTaskDirs reports whether p resolves (symlinks followed) inside one of
+// the task's own directories.
+func (s *TaskScope) InTaskDirs(p string) bool {
+	real, err := realPath(p)
+	return err == nil && withinAny(s.p.taskRoots, real)
 }
 
 // containerEntryPath validates an absolute entryname used as a mount target

@@ -215,7 +215,13 @@ func (s *outputStager) precheckScope(v any, destSubPath string) {
 			if p, ok := val["path"].(string); ok && p != "" {
 				src := filepath.Clean(p)
 				basename, _ := val["basename"].(string)
-				s.refuseFile(src, s.relPath(src, destSubPath, basename))
+				rel := s.relPath(src, destSubPath, basename)
+				// The cleaned path is the one staged out; the path as
+				// named (a link before "..") must not leave the scope
+				// either.
+				if !s.refuseFile(src, rel) && p != src {
+					s.refuseFile(p, rel)
+				}
 			}
 			if secFiles, ok := val["secondaryFiles"].([]any); ok {
 				for _, sf := range secFiles {
@@ -528,7 +534,7 @@ func (s *outputStager) stageFilePath(val map[string]any, p, destSubPath string) 
 		}
 		w.logger.Debug("staging file to ws", "file", filepath.Base(p), "dest", dest)
 	}
-	loc, err := s.stager.StageOut(s.ctx, p, s.task.ID, opts)
+	loc, err := s.stager.StageOut(s.ctx, src, s.task.ID, opts)
 	if err != nil {
 		w.logger.Warn("stage-out failed", "path", p, "error", s.redact(err))
 		s.fail(err)

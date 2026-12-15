@@ -140,10 +140,10 @@ type Result struct {
 	// Service is the running service's handle when Config.Service was set.
 	Service toolexec.ServiceHandle
 
-	// Inputs is the job as the tool ran with it: defaults merged, paths of
-	// InitialWorkDirRequirement entries updated. Outputs may pass these
-	// through.
-	Inputs map[string]any
+	// Scope is the task's scope fixed before the tool ran
+	// (toolexec.Result.Scope; nil with TrustLocalPaths): its own directories
+	// and the inputs it started with. Outputs may pass these inputs through.
+	Scope *iwdr.TaskScope
 }
 
 // ResolveResources validates CWL resource requirements against worker limits
@@ -500,6 +500,6 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		Stdout:   execResult.Stdout,
 		Stderr:   execResult.Stderr,
 		Service:  execResult.Service,
-		Inputs:   mergedInputs,
+		Scope:    execResult.Scope,
 	}, nil
 }

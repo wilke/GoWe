@@ -281,3 +281,26 @@ func TestStageInplaceUpdateSourceConfined(t *testing.T) {
 		t.Fatalf("mounts = %+v", res.ContainerMounts)
 	}
 }
+
+// TestTaskScopeOutside_DotDotThroughLink: a path is judged as the kernel
+// resolves it, a link before ".." followed first.
+func TestTaskScopeOutside_DotDotThroughLink(t *testing.T) {
+	base, workDir, victim := fakeTask(t)
+	if err := os.Mkdir(filepath.Join(base, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "sub"), filepath.Join(workDir, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	scope := NewTaskScope(workDir, map[string]any{})
+	p := workDir + "/lnk/../" + filepath.Base(victim)
+	if !scope.Outside(p) {
+		t.Errorf("Outside(%q) = false", p)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "own.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if p := workDir + "/x/../own.txt"; scope.Outside(p) {
+		t.Errorf("Outside(%q) = true", p)
+	}
+}

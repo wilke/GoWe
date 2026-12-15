@@ -40,6 +40,12 @@ type Result struct {
 	// Service is the handle of a service started with Options.Service (nil
 	// otherwise); Outputs, ExitCode, Stdout and Stderr are then unset.
 	Service ServiceHandle
+
+	// Scope is the task's scope as it was before the tool ran (nil with
+	// Options.TrustPaths): the outputs were checked against it, and later
+	// checks (worker stage-out) use it too, so a tool cannot widen it by
+	// replacing a staged input.
+	Scope *iwdr.TaskScope
 }
 
 // maxLogCapture is the maximum number of bytes captured for stdout/stderr
@@ -232,12 +238,18 @@ func (e *Executor) Execute(ctx context.Context, opts *Options) (*Result, error) 
 	if opts.Service != nil && opts.Mode != ModeApptainer {
 		return nil, fmt.Errorf("a service runs only in an Apptainer container")
 	}
+	var res *Result
+	var err error
 	switch opts.Mode {
 	case ModeDocker:
-		return e.executeInDocker(ctx, opts)
+		res, err = e.executeInDocker(ctx, opts)
 	case ModeApptainer:
-		return e.executeInApptainer(ctx, opts)
+		res, err = e.executeInApptainer(ctx, opts)
 	default:
-		return e.executeLocal(ctx, opts)
+		res, err = e.executeLocal(ctx, opts)
 	}
+	if res != nil {
+		res.Scope = e.scope
+	}
+	return res, err
 }
