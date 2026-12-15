@@ -33,7 +33,7 @@ gowe-worker [flags]
 | `--server` | `http://localhost:8080` | GoWe server URL |
 | `--name` | hostname | Worker name for identification |
 | `--group` | `default` | Worker group for targeted scheduling |
-| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on every worker |
+| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset`/`--input-root` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on every worker |
 | `--worker-key` | `""` | **Refused (any use, even with an empty value).** A key on argv is readable in `/proc/<pid>/cmdline`; the worker exits with an error pointing at `--worker-key-file` |
 | `--inherit-host-env` | `false` | Degraded: tools run directly on the host (`--runtime none`) inherit the worker's full environment instead of an allow-list. WARN at start; registered as label `inherit_host_env=true` |
 | `--apptainer-no-containall` | `false` | Degraded: run Apptainer without `--containall` (`--cleanenv` is kept). WARN at start; registered as label `apptainer_containall=false` |
@@ -126,6 +126,20 @@ gowe-worker --dataset boltz=/data/boltz --dataset chai=/data/chai
 # Comma-separated
 gowe-worker --extra-bind /scratch,/opt/licenses
 gowe-worker --dataset boltz=/data/boltz,chai=/data/chai
+```
+
+#### Local Input Roots
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--input-root` | none | Directory local job inputs may come from (repeatable, also comma-separated; each must be an existing directory) |
+
+A job may name a local `File` or `Directory` by path (`path`, or a `file://` / scheme-less `location`). The worker uses such an input in place: it is bind-mounted into the tool container, copied or linked during stage-in, and read for `loadContents`. With at least one `--input-root`, every local path of the job (records, arrays, `secondaryFiles` and `listing` entries included; relative paths taken below the tool's directory) must lie, with symlinks resolved, below one of the worker's input roots: the `--input-root` directories, `--workdir` (task directories and their staging directories), a `file://` `--stage-out` directory, `--shared-stage-out-dir`, `--pre-stage-dir`, every `--dataset` path and every `--extra-bind` path. `--image-dir` is not one. The check runs before stage-in and again after the worker resolves `secondaryFiles`, and every input mount is checked again before the container starts; a refused input fails the task with an error naming the input, the path and `--input-root`. Remote inputs (`http(s)://`, `s3://`, `ws://`, `shock://`) are staged into the task's own directory and are not affected.
+
+Without any `--input-root` local inputs are not confined (as before this flag existed) and the worker logs a WARN at start-up. Set it on every worker whose submitters should not reach arbitrary host paths, and list the directories real jobs use: when the server and the workers share a file system, the server's upload directory (CLI uploads arrive as absolute paths below it) and, with `--stage-out local`, the work directories of the other workers whose outputs later steps read. The worker key file must not lie below an `--input-root`.
+
+```bash
+gowe-worker --input-root /shared/gowe/uploads --input-root /shared/gowe/workers
 ```
 
 #### Secret Environment Variables

@@ -39,7 +39,7 @@ func main() {
 	flag.StringVar(&cfg.HostID, "host-id", "", "Host identity reported at registration, used verbatim (1-64 chars of [A-Za-z0-9._-]; default: hash of /etc/machine-id, boot id or hostname)")
 	var workerKeyArgv, workerKeyFile string
 	flag.StringVar(&workerKeyArgv, "worker-key", "", "REFUSED (any use, even empty): the key would be visible in /proc/<pid>/cmdline; use --worker-key-file")
-	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on every worker")
+	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset/--input-root paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on every worker")
 	flag.StringVar(&cfg.Runtime, "runtime", "none", "Container runtime(s), comma-separated (docker, apptainer, none)")
 	flag.StringVar(&cfg.WorkDir, "workdir", "", "Local working directory (default: $TMPDIR/gowe-worker)")
 	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket; shock:// is refused: Shock uploads follow a submission's output_destination)")
@@ -99,6 +99,7 @@ func main() {
 	flag.StringVar(&preStageDir, "pre-stage-dir", "", "Directory with pre-staged datasets (auto-scanned, bind-mounted into containers)")
 	flag.Var(&hostres.StringSliceFlag{Values: &extraBindPaths}, "extra-bind", "Extra bind mount path (repeatable, also comma-separated)")
 	flag.Var(&hostres.StringMapFlag{Values: &datasetAliases}, "dataset", "Dataset alias 'id=path' (repeatable, also comma-separated)")
+	flag.Var(&hostres.StringSliceFlag{Values: &cfg.InputRoots}, "input-root", "Directory local job inputs may come from (repeatable, also comma-separated). With at least one, local File/Directory inputs must lie (symlinks resolved) below an --input-root, --workdir, a file:// --stage-out, --shared-stage-out-dir, --pre-stage-dir, a --dataset or an --extra-bind path; without any, local inputs are not confined (WARN)")
 
 	// Secret environment variables for containers.
 	var secretVars map[string]string
@@ -302,6 +303,7 @@ func main() {
 		}
 		bound := []string{cfg.PreStageDir, cfg.ImageDir, workDir}
 		bound = append(bound, cfg.ExtraBinds...)
+		bound = append(bound, cfg.InputRoots...)
 		for _, p := range cfg.Datasets {
 			bound = append(bound, p)
 		}

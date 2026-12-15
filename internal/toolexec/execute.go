@@ -477,6 +477,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			if strings.HasPrefix(hostPath, volumeMountPoint+"/") {
 				continue // Already accessible via the named volume.
 			}
+			if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
 			// Out-of-volume files: use host path translation.
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
 			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
@@ -557,6 +560,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 		// Mount input files that are outside working directory.
 		mounts := CollectInputMounts(inputs)
 		for containerPath, hostPath := range mounts {
+			if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
 			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
 			if err != nil {
@@ -845,6 +851,9 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Use --mount instead of --bind to handle colons in paths.
 	mounts := CollectInputMounts(inputs)
 	for containerPath, hostPath := range mounts {
+		if err := CheckInputPath(containerPath, opts.InputRoots); err != nil {
+			return nil, fmt.Errorf("input mount: %w", err)
+		}
 		mountArgs, err := apptainerMount(hostPath, containerPath, "ro")
 		if err != nil {
 			return nil, fmt.Errorf("input mount: %w", err)

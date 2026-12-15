@@ -143,6 +143,11 @@ type Options struct {
 	// Used for pre-staged reference datasets and admin-specified paths.
 	ExtraBinds []ExtraBind
 
+	// InputRoots, when set (NewInputRoots), confines the input files and
+	// directories bind-mounted into a container: each must pass
+	// CheckInputPath. Empty: no allow-list.
+	InputRoots []string
+
 	// SecretEnvVars are environment variables injected into containers.
 	// These are set by the worker admin and never stored in task data.
 	// Delivered via the process environment (cmd.Env), never on the
