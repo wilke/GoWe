@@ -96,8 +96,12 @@ func (s *outputStager) taskRoots() []string {
 }
 
 // inTaskDirs reports whether the real path of p (symbolic links resolved)
-// is one of the task's own directories or lies inside one.
+// is one of the task's own directories or lies inside one: those of the
+// scope fixed before the tool ran when there is one.
 func (s *outputStager) inTaskDirs(p string) bool {
+	if s.scope != nil {
+		return s.scope.InTaskDirs(p)
+	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return false
@@ -117,16 +121,24 @@ func (s *outputStager) refuseOutside(kind, rel string) {
 }
 
 // outsideScope reports whether p resolves (symbolic links followed) outside
-// the task's own directories and is not an input of the job. A path that
-// does not resolve is not reported: its stage-out fails on its own.
+// the task's own directories and is not an input of the job, or exists but
+// does not resolve (iwdr.Unresolved: a dangling link). A missing path is not
+// reported: its stage-out fails on its own.
 func (s *outputStager) outsideScope(p string) bool {
 	if s.scope != nil {
 		return s.scope.Outside(p)
 	}
 	if _, err := filepath.EvalSymlinks(p); err != nil {
-		return false
+		return iwdr.Unresolved(p)
 	}
 	return !s.inTaskDirs(p)
+}
+
+// special reports whether p (symbolic links followed) is neither a regular
+// file nor a directory: a FIFO, socket or device is never staged out.
+func special(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.Mode().IsRegular() && !fi.IsDir()
 }
 
 // refuseOutsideScope records an output (destination rel) that is staged
@@ -147,25 +159,35 @@ func (s *outputStager) refuseFile(src, rel string) bool {
 		s.refuseOutsideScope("File", rel)
 		return true
 	}
+	if special(src) {
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: File output %s is not a regular file", rel))
+		return true
+	}
 	return false
 }
 
-// linkOutsideScope returns the first symbolic link below dir (not followed
-// during the walk) that resolves outside the scope, or "" when there is
-// none: a Directory copied as a tree (no listing) would copy its target.
-func (s *outputStager) linkOutsideScope(dir string) (string, error) {
-	var found string
-	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+// linkOutsideScope returns the first entry below dir (symbolic links not
+// followed during the walk) that a Directory copied as a tree (no listing)
+// must not hold, with the reason, or "" when there is none: a symbolic link
+// that resolves outside the scope or does not resolve (the copy would take
+// its target), or a FIFO, socket or device.
+func (s *outputStager) linkOutsideScope(dir string) (found, why string, err error) {
+	err = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.Type()&os.ModeSymlink != 0 && s.outsideScope(p) {
-			found = p
-			return filepath.SkipAll
+		t := d.Type()
+		switch {
+		case t&os.ModeSymlink != 0 && s.outsideScope(p):
+			found, why = p, "is a symbolic link that resolves outside the task's own directories and is not an input of the task, or does not resolve"
+		case t&os.ModeSymlink != 0 && special(p), t&os.ModeSymlink == 0 && !t.IsDir() && !t.IsRegular():
+			found, why = p, "is not a regular file or directory"
+		default:
+			return nil
 		}
-		return nil
+		return filepath.SkipAll
 	})
-	return found, err
+	return found, why, err
 }
 
 // refuseDirectory records a Directory output (local path p, destination
@@ -181,13 +203,13 @@ func (s *outputStager) refuseDirectory(p, rel string, hasListing bool) bool {
 	if hasListing || !s.insideOutDir(p) {
 		return false
 	}
-	link, err := s.linkOutsideScope(p)
+	entry, why, err := s.linkOutsideScope(p)
 	switch {
 	case err != nil:
 		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %v", rel, err))
 		return true
-	case link != "":
-		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %s is a symbolic link that resolves outside the task's own directories and is not an input of the task", rel, link))
+	case entry != "":
+		s.refused = append(s.refused, fmt.Sprintf("stage-out: Directory output %s: %s %s", rel, entry, why))
 		return true
 	}
 	return false

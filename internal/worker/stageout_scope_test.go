@@ -3,9 +3,11 @@ package worker
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/me/gowe/pkg/model"
@@ -132,6 +134,39 @@ func TestOutputStager_ScopeOtherDestinations(t *testing.T) {
 			return nil
 		})
 	})
+
+	for _, tc := range []struct{ name, want string }{
+		{"dangling link", "does not resolve"},
+		{"FIFO", "not a regular file"},
+	} {
+		for _, withScope := range []bool{true, false} {
+			t.Run(fmt.Sprintf("directory tree with a %s is not copied/scope=%v", tc.name, withScope), func(t *testing.T) {
+				w, task, taskDir, ext, _ := setup(t)
+				writeOut(t, filepath.Join(taskDir, "d", "own"), "own")
+				entry := filepath.Join(taskDir, "d", "x")
+				if tc.name == "FIFO" {
+					if err := syscall.Mkfifo(entry, 0o644); err != nil {
+						t.Skip(err)
+					}
+				} else if err := os.Symlink(filepath.Join(ext, "missing"), entry); err != nil {
+					t.Fatal(err)
+				}
+				stage := t.TempDir()
+				s := w.newOutputStager(context.Background(), task, staging.NewFileStager("file://"+stage), taskDir)
+				if withScope {
+					s.scope = inputScope(taskDir)
+				}
+				d := filepath.Join(taskDir, "d")
+				s.stage(map[string]any{"class": "Directory", "path": d, "location": "file://" + d, "basename": "d"}, "")
+				if err := s.err(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v", err)
+				}
+				if entries, _ := os.ReadDir(stage); len(entries) != 0 {
+					t.Fatalf("stage-out dir not empty: %v", entries)
+				}
+			})
+		}
+	}
 
 	t.Run("ws destination refuses too", func(t *testing.T) {
 		w, _, _, _, extFile := setup(t)

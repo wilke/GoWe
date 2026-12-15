@@ -53,6 +53,10 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 		if err := cwloutput.NormalizeOutputFiles(outputs, workDir); err != nil {
 			return nil, fmt.Errorf("normalize output file basenames: %w", err)
 		}
+		// Check again what the renames left.
+		if err := e.checkOutputs(outputs, workDir); err != nil {
+			return nil, err
+		}
 		return outputs, nil
 	}
 
@@ -74,8 +78,8 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 				}
 			}
 			stdoutPath := filepath.Join(workDir, stdoutFile)
-			if e.outside(stdoutPath) {
-				return nil, fmt.Errorf("output %s: %w", outputID, outsideError("stdout file", stdoutPath))
+			if err := e.refuse("stdout file", stdoutPath); err != nil {
+				return nil, fmt.Errorf("output %s: %w", outputID, err)
 			}
 			if fileInfo, err := os.Stat(stdoutPath); err == nil && !fileInfo.IsDir() {
 				fileObj, err := createFileObject(stdoutPath, false)
@@ -104,8 +108,8 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 				}
 			}
 			stderrPath := filepath.Join(workDir, stderrFile)
-			if e.outside(stderrPath) {
-				return nil, fmt.Errorf("output %s: %w", outputID, outsideError("stderr file", stderrPath))
+			if err := e.refuse("stderr file", stderrPath); err != nil {
+				return nil, fmt.Errorf("output %s: %w", outputID, err)
 			}
 			if fileInfo, err := os.Stat(stderrPath); err == nil && !fileInfo.IsDir() {
 				fileObj, err := createFileObject(stderrPath, false)
@@ -134,8 +138,14 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 					for fieldName, fieldValue := range recordMap {
 						if fileMap, ok := fieldValue.(map[string]any); ok {
 							if class, _ := fileMap["class"].(string); class == "File" {
-								if p := localObjectPath(fileMap, workDir); p != "" && e.outside(p) {
-									return nil, fmt.Errorf("output %s: %w", outputID, outsideError("File", p))
+								p, err := e.checkObject(fileMap, workDir)
+								if err != nil {
+									return nil, fmt.Errorf("output %s: %w", outputID, err)
+								}
+								if p != "" {
+									// Read the path checked (a relative
+									// one is taken in workDir).
+									fileMap["path"] = p
 								}
 								processedFile, err := processOutputFileObject(fileMap)
 								if err == nil {
@@ -203,6 +213,10 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 	// never renamed.
 	if err := cwloutput.NormalizeOutputFiles(outputs, workDir); err != nil {
 		return nil, fmt.Errorf("normalize output file basenames: %w", err)
+	}
+	// Check again what the renames left.
+	if err := e.checkOutputs(outputs, workDir); err != nil {
+		return nil, err
 	}
 
 	return outputs, nil
@@ -317,8 +331,8 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 				if sfr.path == "" {
 					continue
 				}
-				if e.outside(sfr.path) {
-					return outsideError("secondary file", sfr.path)
+				if err := e.refuse("secondary file", sfr.path); err != nil {
+					return err
 				}
 
 				// Check if secondary file/directory exists.
@@ -388,8 +402,8 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 			if secondaryPath == "" {
 				continue
 			}
-			if e.outside(secondaryPath) {
-				return outsideError("secondary file", secondaryPath)
+			if err := e.refuse("secondary file", secondaryPath); err != nil {
+				return err
 			}
 
 			// Check if secondary file/directory exists.
@@ -551,8 +565,8 @@ func (e *Executor) collectOutputBinding(binding *cwl.OutputBinding, outputType a
 			// Worker and server executors: a match must resolve inside the
 			// task's directories or to an input of the job (e.g. not through
 			// a directory link the tool made).
-			if e.outside(match) {
-				return nil, fmt.Errorf("output glob %q: %w", pattern, outsideError("match", match))
+			if err := e.refuse("match", match); err != nil {
+				return nil, fmt.Errorf("output glob %q: %w", pattern, err)
 			}
 
 			info, statErr := os.Stat(match)
@@ -923,8 +937,8 @@ func (e *Executor) processFileOutput(obj map[string]any, workDir string) (map[st
 	if path == "" {
 		return obj, nil
 	}
-	if e.outside(path) {
-		return nil, outsideError("File", path)
+	if err := e.refuse("File", path); err != nil {
+		return nil, err
 	}
 
 	// Add file metadata if not present.
@@ -1032,8 +1046,8 @@ func (e *Executor) createDirectoryObjectWithListing(path string, loadListing str
 	var listing []map[string]any
 	for _, entry := range entries {
 		entryPath := filepath.Join(path, entry.Name())
-		if e.outside(entryPath) {
-			return nil, outsideError("Directory listing entry", entryPath)
+		if err := e.refuse("Directory listing entry", entryPath); err != nil {
+			return nil, err
 		}
 		if entry.IsDir() {
 			var dirObj map[string]any

@@ -1,6 +1,7 @@
 package iwdr
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,5 +303,75 @@ func TestTaskScopeOutside_DotDotThroughLink(t *testing.T) {
 	}
 	if p := workDir + "/x/../own.txt"; scope.Outside(p) {
 		t.Errorf("Outside(%q) = true", p)
+	}
+}
+
+// TestTaskScopeOutside_Unresolved: a path that exists but does not resolve
+// (a dangling link, a descriptor of a deleted file) counts as outside; a
+// missing one does not.
+func TestTaskScopeOutside_Unresolved(t *testing.T) {
+	_, workDir, _ := fakeTask(t)
+	scope := NewTaskScope(workDir, map[string]any{})
+	dangling := filepath.Join(workDir, "dangling")
+	if err := os.Symlink(filepath.Join(workDir, "missing"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if !scope.Outside(dangling) || !Unresolved(dangling) {
+		t.Errorf("dangling link not reported")
+	}
+	if missing := filepath.Join(workDir, "missing"); scope.Outside(missing) || Unresolved(missing) {
+		t.Errorf("missing path reported")
+	}
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		return
+	}
+	del := filepath.Join(t.TempDir(), "deleted")
+	if err := os.WriteFile(del, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(del)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := os.Remove(del); err != nil {
+		t.Fatal(err)
+	}
+	if p := fmt.Sprintf("/proc/self/fd/%d", f.Fd()); !scope.Outside(p) {
+		t.Errorf("Outside(%q) = false", p)
+	}
+}
+
+func TestLocationPaths(t *testing.T) {
+	cases := []struct {
+		loc     string
+		want    []string
+		wantErr bool
+	}{
+		{"file:///a/b%20c", []string{"/a/b c", "/a/b%20c"}, false},
+		{"file:///a/b", []string{"/a/b"}, false},
+		{"file://localhost/a/b", []string{"/a/b", "localhost/a/b"}, false},
+		{"file://otherhost/a/b", nil, true},
+		{"rel/x%2Ey", []string{"rel/x.y", "rel/x%2Ey"}, false},
+		{"s3://bucket/key", nil, false},
+		{"", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.loc, func(t *testing.T) {
+			got, err := LocationPaths(tc.loc)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutermost(t *testing.T) {
+	got := outermost([]string{"/a/b", "/a-c", "/a", "/a/b/c", "/d", "/a"})
+	if strings.Join(got, "|") != "/a-c|/a|/d" {
+		t.Fatalf("got %q", got)
 	}
 }
