@@ -57,7 +57,7 @@ func checkKeyFileNotBound(keyFile string, bound []string) error {
 		}
 		cb := canonicalPath(b)
 		if key == cb || strings.HasPrefix(key, strings.TrimRight(cb, string(os.PathSeparator))+string(os.PathSeparator)) {
-			return fmt.Errorf("worker key file %s is under %s, which tool processes can read; move the key file outside --workdir, --image-dir, --pre-stage-dir, --extra-bind and --dataset paths", keyFile, b)
+			return fmt.Errorf("worker key file %s is under %s, which tool processes can read; move the key file outside --workdir, --image-dir, --pre-stage-dir, --extra-bind, --dataset and --input-root paths", keyFile, b)
 		}
 	}
 	return nil

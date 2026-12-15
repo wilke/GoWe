@@ -122,6 +122,9 @@ type RegisterOptions struct {
 	// GPUShare asks that services may share a GPU by declared memory
 	// (--gpu-share); false is not sent.
 	GPUShare bool
+	// HostTools declares whether the worker runs tools without a container
+	// on its host (--allow-host-tools); always sent.
+	HostTools bool
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -191,6 +194,7 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		if opts[0].GPUShare {
 			reg["gpu_share"] = true
 		}
+		reg["host_tools"] = opts[0].HostTools
 	}
 	body, err := json.Marshal(reg)
 	if err != nil {

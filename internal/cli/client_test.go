@@ -40,7 +40,7 @@ func TestDownloadFile_HappyPath(t *testing.T) {
 	c := newTestClient(srv.URL)
 	destPath := filepath.Join(t.TempDir(), "out.bin")
 
-	if err := c.DownloadFile("file:///whatever", destPath); err != nil {
+	if err := c.DownloadFile("file:///whatever", "", destPath); err != nil {
 		t.Fatalf("DownloadFile failed: %v", err)
 	}
 
@@ -96,7 +96,7 @@ func TestDownloadFile_ShortBody(t *testing.T) {
 	c := newTestClient(srv.URL)
 	destPath := filepath.Join(t.TempDir(), "out.bin")
 
-	err := c.DownloadFile("file:///whatever", destPath)
+	err := c.DownloadFile("file:///whatever", "", destPath)
 	if err == nil {
 		t.Fatal("expected error for short body, got nil")
 	}
@@ -229,7 +229,32 @@ func TestDownloadFile_ServerError(t *testing.T) {
 	c := newTestClient(srv.URL)
 	destPath := filepath.Join(t.TempDir(), "out.bin")
 
-	if err := c.DownloadFile("file:///whatever", destPath); err == nil {
+	if err := c.DownloadFile("file:///whatever", "", destPath); err == nil {
 		t.Fatal("expected error for 404 response, got nil")
+	}
+}
+
+// An output download and listing name the submission the output belongs to.
+func TestDownloadFile_NamesSubmission(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query().Get("location")+"|"+r.URL.Query().Get("submission_id"))
+		if strings.HasSuffix(r.URL.Query().Get("location"), "/dir") {
+			w.Write([]byte(`{"status":"ok","data":[]}`))
+			return
+		}
+		w.Write([]byte("x"))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv.URL)
+	if err := c.DownloadFile("file:///o/a b.txt", "sub_1", filepath.Join(t.TempDir(), "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListDirectory("file:///o/dir", "sub_1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"file:///o/a b.txt|sub_1", "file:///o/dir|sub_1"}; strings.Join(queries, ",") != strings.Join(want, ",") {
+		t.Errorf("queries = %q, want %q", queries, want)
 	}
 }

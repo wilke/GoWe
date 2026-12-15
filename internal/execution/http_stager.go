@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/me/gowe/pkg/cwl"
@@ -50,6 +53,18 @@ type HTTPStagerConfig struct {
 	// when the TLS config skips verification) or over http to a loopback IP
 	// address. Empty: never sent.
 	StagingTokenHosts []string
+
+	// DenyPrivate (--stage-in-deny-private) also refuses connections to
+	// loopback, private (RFC 1918, fc00::/7) and unspecified addresses.
+	// Link-local and cloud metadata addresses are always refused. Hosts the
+	// operator named (StagingTokenHosts, ApprovedHosts, Credentials, the host
+	// of UploadPath) are exempt.
+	DenyPrivate bool
+
+	// ApprovedHosts lists further hosts ("host" or "host:port"; without a
+	// port, ports 80 and 443) exempt from the network rule (the worker passes
+	// --shock-host).
+	ApprovedHosts []string
 
 	// Logger receives the warnings about a withheld per-task credential
 	// (default: slog.Default()).
@@ -100,13 +115,18 @@ type withheldHosts struct {
 	hosts map[string]bool
 }
 
-// taskCredentialKey marks (in its context) a request that carries the
-// per-task credential; checkRedirect refuses to take it to another origin.
-type taskCredentialKey struct{}
+// credentialKey marks (in its context) a request that carries a credential
+// (the per-task one or a worker one); checkRedirect refuses to take it to
+// another origin.
+type credentialKey struct{}
 
-// errTaskCredentialRedirect is returned (wrapped, with the target's scheme
-// and host) for a refused redirect; StageIn and StageOut do not retry it.
-var errTaskCredentialRedirect = errors.New("redirect to another scheme, host or port refused: the request carries the task's staging token")
+// errCredentialRedirect is returned (wrapped, with the target's scheme and
+// host) for a refused redirect; StageIn and StageOut do not retry it.
+var errCredentialRedirect = errors.New("redirect to another scheme, host or port refused: the request carries a credential")
+
+// errStageInAddressRefused is returned (wrapped, with the reason and the
+// address) when the network rule refuses to connect; not retried.
+var errStageInAddressRefused = errors.New("address refused by the worker's stage-in network rule")
 
 // Why the per-task credential was withheld (taskCredentialWithheld).
 const (
@@ -117,7 +137,12 @@ const (
 
 // NewHTTPStager creates an HTTPStager with the given configuration.
 func NewHTTPStager(cfg HTTPStagerConfig, tlsCfg *tls.Config) *HTTPStager {
+	rule := newNetRule(cfg)
 	transport := &http.Transport{
+		DialContext: rule.dialContext,
+		// A custom dialer turns off Go's automatic HTTP/2; keep it as it was
+		// before the dialer (on unless a TLS config is set).
+		ForceAttemptHTTP2:   tlsCfg == nil,
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
@@ -151,11 +176,110 @@ func NewHTTPStager(cfg HTTPStagerConfig, tlsCfg *tls.Config) *HTTPStager {
 	}
 }
 
+// netRule is the network rule of the stager's dialer: a connection to a
+// refused address (addrRefusal) is not made, unless the host being dialled
+// is one the operator named. It is checked on the resolved address of every
+// connection, redirects included.
+type netRule struct {
+	denyPrivate bool
+	// approved holds "host:port" keys, ASCII lower-cased.
+	approved map[string]bool
+	// credentials is HTTPStagerConfig.Credentials (read only).
+	credentials map[string]CredentialSet
+}
+
+func newNetRule(cfg HTTPStagerConfig) *netRule {
+	r := &netRule{
+		denyPrivate: cfg.DenyPrivate,
+		approved:    make(map[string]bool),
+		credentials: cfg.Credentials,
+	}
+	for _, h := range append(slices.Clone(cfg.StagingTokenHosts), cfg.ApprovedHosts...) {
+		u := &url.URL{Host: h}
+		host := asciiLower(u.Hostname())
+		if port := u.Port(); port != "" {
+			r.approved[net.JoinHostPort(host, port)] = true
+			continue
+		}
+		r.approved[net.JoinHostPort(host, "80")] = true
+		r.approved[net.JoinHostPort(host, "443")] = true
+	}
+	if u, err := url.Parse(cfg.UploadPath); err == nil && u.Host != "" {
+		r.approved[asciiLower(canonicalHost(u))] = true
+	}
+	return r
+}
+
+// dialContext is the transport's dialer; addr is the "host:port" being
+// dialled, before name resolution.
+func (r *netRule) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	if !r.isApproved(addr) {
+		d.Control = r.control
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+// isApproved reports whether addr names a host the operator named: in
+// approved, or with an --http-credentials entry ("host:port", "host", or
+// "*.domain", as lookupCredential finds it).
+func (r *netRule) isApproved(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return r.approved[asciiLower(addr)] ||
+		lookupCredential(r.credentials, addr) != nil ||
+		lookupCredential(r.credentials, host) != nil
+}
+
+// control checks the resolved address right before the connection is made.
+func (r *netRule) control(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w (unparsable address)", errStageInAddressRefused)
+	}
+	if reason := addrRefusal(ap.Addr(), r.denyPrivate); reason != "" {
+		return fmt.Errorf("%w (%s %s)", errStageInAddressRefused, reason, ap.Addr().Unmap().WithZone(""))
+	}
+	return nil
+}
+
+// metadataAddrs are cloud metadata service addresses outside the link-local
+// ranges.
+var metadataAddrs = []netip.Addr{
+	netip.MustParseAddr("100.100.100.200"),
+	netip.MustParseAddr("fd00:ec2::254"),
+}
+
+// addrRefusal returns why the network rule refuses ip, or "" when it does
+// not: link-local and cloud metadata addresses always; with denyPrivate also
+// loopback, private (RFC 1918, fc00::/7) and unspecified addresses.
+func addrRefusal(ip netip.Addr, denyPrivate bool) string {
+	ip = ip.Unmap().WithZone("")
+	switch {
+	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
+		return "link-local address"
+	case slices.Contains(metadataAddrs, ip):
+		return "cloud metadata address"
+	case !denyPrivate:
+		return ""
+	case ip.IsLoopback():
+		return "loopback address"
+	case ip.IsPrivate():
+		return "private address"
+	case ip.IsUnspecified():
+		return "unspecified address"
+	}
+	return ""
+}
+
 // checkRedirect is the client's redirect policy: Go's default limit of 10
 // redirects, and no redirect to another scheme, host or port for a request
-// that carries the per-task credential (Go's own policy keeps Authorization
-// across a port or scheme change and towards subdomains, and keeps other
-// headers, such as a "header" credential, everywhere).
+// that carries a credential, the per-task one or a worker one (Go's own
+// policy keeps Authorization across a port or scheme change and towards
+// subdomains, and keeps other headers, such as a "header" credential,
+// everywhere).
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -163,21 +287,21 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	orig := via[0]
 	// tokenHostKey compares scheme, host and port, ASCII case-insensitively;
 	// a target host with non-ASCII bytes or an escape is another origin.
-	if orig.Context().Value(taskCredentialKey{}) != nil &&
+	if orig.Context().Value(credentialKey{}) != nil &&
 		(!plainASCIIHost(req.URL.Host) || tokenHostKey(req.URL) != tokenHostKey(orig.URL)) {
 		// Scheme and host only: the target's path and query may carry
 		// secrets (signed URLs).
-		return fmt.Errorf("%w (to %s://%s)", errTaskCredentialRedirect, req.URL.Scheme, req.URL.Host)
+		return fmt.Errorf("%w (to %s://%s)", errCredentialRedirect, req.URL.Scheme, req.URL.Host)
 	}
 	return nil
 }
 
 // requestError is the error for a failed client.Do. For a refused redirect
-// it drops the *url.Error around checkRedirect's error: its URL is the
+// or address it drops the *url.Error around the error: its URL may be a
 // redirect target, path and query included.
 func requestError(err error) error {
 	var ue *url.Error
-	if errors.Is(err, errTaskCredentialRedirect) && errors.As(err, &ue) {
+	if (errors.Is(err, errCredentialRedirect) || errors.Is(err, errStageInAddressRefused)) && errors.As(err, &ue) {
 		err = ue.Err
 	}
 	return fmt.Errorf("request failed: %w", err)
@@ -290,8 +414,8 @@ func (s *HTTPStager) StageIn(ctx context.Context, location string, destPath stri
 		}
 		lastErr = err
 
-		// Don't retry on client errors (4xx) or a refused redirect.
-		if isClientError(err) || errors.Is(err, errTaskCredentialRedirect) {
+		// Don't retry on client errors (4xx) or a refused redirect or address.
+		if isFinal(err) {
 			return err
 		}
 	}
@@ -342,8 +466,8 @@ func (s *HTTPStager) StageOut(ctx context.Context, srcPath string, taskID string
 		}
 		lastErr = err
 
-		// Don't retry on client errors (4xx) or a refused redirect.
-		if isClientError(err) || errors.Is(err, errTaskCredentialRedirect) {
+		// Don't retry on client errors (4xx) or a refused redirect or address.
+		if isFinal(err) {
 			return "", err
 		}
 	}
@@ -456,21 +580,20 @@ func (s *HTTPStager) upload(ctx context.Context, srcPath, uploadURL string, opts
 }
 
 // applyAuth adds authentication to the request based on credentials. It
-// returns the request to send: when the per-task credential is applied, a
-// copy whose context marks it for checkRedirect. When the per-task
-// credential is withheld, it also returns the note for a 401/403 answer
-// (withheldNote).
+// returns the request to send: when a credential is applied, a copy whose
+// context marks it for checkRedirect. When the per-task credential is
+// withheld, it also returns the note for a 401/403 answer (withheldNote).
 func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) (*http.Request, string) {
 	// Check for per-request token in StageOptions.
 	if opts.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+opts.Token)
-		return req, ""
+		return withCredentialMark(req), ""
 	}
 
 	// Check for per-request credential in StageOptions.
 	if opts.Credentials != nil {
 		s.applyCredFromStageOpts(req, opts.Credentials)
-		return req, ""
+		return withCredentialMark(req), ""
 	}
 
 	// Check for per-task credential override: only to the hosts listed in
@@ -482,7 +605,7 @@ func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) (*h
 		reason := s.taskCredentialWithheld(req.URL)
 		if reason == "" {
 			s.applyCred(req, *s.overrides.HTTPCredential)
-			return req.WithContext(context.WithValue(req.Context(), taskCredentialKey{}, true)), ""
+			return withCredentialMark(req), ""
 		}
 		s.warnWithheld(req.URL.Host, reason)
 		withheld = fmt.Sprintf("staging token not sent to %s (%s)", req.URL.Host, reason)
@@ -492,8 +615,15 @@ func (s *HTTPStager) applyAuth(req *http.Request, opts staging.StageOptions) (*h
 	cred := s.lookupCredential(req.URL.Host)
 	if cred != nil {
 		s.applyCred(req, *cred)
+		return withCredentialMark(req), withheld
 	}
 	return req, withheld
+}
+
+// withCredentialMark returns a copy of req whose context marks it as
+// carrying a credential (checkRedirect).
+func withCredentialMark(req *http.Request) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), credentialKey{}, true))
 }
 
 // withheldNote returns withheld (applyAuth) for a 401 or 403 answer, so that
@@ -585,12 +715,19 @@ func (s *HTTPStager) applyCred(req *http.Request, cred CredentialSet) {
 
 // lookupCredential finds credentials for a host, supporting wildcards.
 func (s *HTTPStager) lookupCredential(host string) *CredentialSet {
-	if s.config.Credentials == nil {
+	return lookupCredential(s.config.Credentials, host)
+}
+
+// lookupCredential finds the entry of credentials for host ("host" or
+// "host:port"): an exact match, else a "*.domain" entry for its parent
+// domain.
+func lookupCredential(credentials map[string]CredentialSet, host string) *CredentialSet {
+	if credentials == nil {
 		return nil
 	}
 
 	// Exact match first.
-	if cred, ok := s.config.Credentials[host]; ok {
+	if cred, ok := credentials[host]; ok {
 		return &cred
 	}
 
@@ -606,7 +743,7 @@ func (s *HTTPStager) lookupCredential(host string) *CredentialSet {
 	if len(parts) >= 2 {
 		// Try *.example.com
 		wildcard := "*." + strings.Join(parts[1:], ".")
-		if cred, ok := s.config.Credentials[wildcard]; ok {
+		if cred, ok := credentials[wildcard]; ok {
 			return &cred
 		}
 	}
@@ -672,6 +809,12 @@ func (e *httpError) Error() string {
 		msg += "; " + e.Withheld
 	}
 	return msg
+}
+
+// isFinal reports whether a failed request must not be retried: a 4xx
+// answer, a refused redirect or a refused address.
+func isFinal(err error) bool {
+	return isClientError(err) || errors.Is(err, errCredentialRedirect) || errors.Is(err, errStageInAddressRefused)
 }
 
 // isClientError returns true if the error is a 4xx client error.

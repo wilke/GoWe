@@ -4,6 +4,88 @@ Version-specific operator guidance. Routine upgrades (stop server, replace binar
 restart) need no special steps — schema migrations run automatically at startup. Entries
 below cover the exceptions.
 
+## 0.40.x → next
+
+- **Deprecation**: `--upload-shock-token` and `--upload-s3-secret-key` (secrets on the server's command line, readable
+  by every local process in `/proc/<pid>/cmdline`) still work in this release with a start-up WARN and will be refused
+  in the next one. Move the secret to a file and pass `--upload-shock-token-file` / `--upload-s3-secret-key-file`
+  (regular file, mode 0600 or stricter). Giving a flag together with its `-file` form is a start-up error.
+  `deploy/apptainer/start-services.sh` now writes `SHOCK_TOKEN` to `$DATA_DIR/server/shock-token` (mode 0600) and
+  passes the file.
+- **Behaviour change**: `GET /api/v1/health` answers only `status` and `version` to a caller without credentials
+  (including the anonymous user of `--allow-anonymous`); the Go version, uptime, scheduler, executors, worker summary
+  and `token_blessing` need an authenticated caller. A request carrying credentials is now authenticated, so invalid
+  credentials on it answer `401`. Probes and start scripts that only test for an answer are unaffected.
+- **Behaviour change**: a `500` answer carries the error detail only for server admins. Any other caller (workers
+  included) gets `internal error; ask a server admin (request <id>)`; the server logs the detail with that request id.
+  A workflow registration or update (`POST`/`PUT /api/v1/workflows`) whose document fails conversion now answers `400`
+  `CWL parse error: …` to every caller (some of these were `500` before), and a server-side failure while checking
+  labels in `PATCH /api/v1/workflows/{id}/labels` answers `500` (was `422`).
+- **Behaviour change**: workers get queued tasks by the priority of their top-level submission, then task priority,
+  then the age of the top-level submission, then task age (see [Worker queue order](tools/server.md#worker-queue-order)).
+  Before, only task priority and task age counted, so several large submissions advanced stage by stage together.
+  Service-mode workers keep the old order.
+- New columns `submissions.priority`, `submissions.root_submission_id`, `tasks.submission_priority` and
+  `tasks.root_created_at` (and two indexes) are added and filled in for existing rows at start-up, on SQLite and
+  PostgreSQL; no manual steps. `gowe-db-copy` copies them.
+- New admin route `PUT /api/v1/admin/submissions/{id}/priority`, CLI `gowe admin set-priority`, and an admin control on
+  the UI submission page.
+- Workers need no upgrade: the checkout answer only gains the optional task field `submission_priority`. After rolling
+  back to an older server, submissions and tasks it creates lack the new values; the next start of a new server fills
+  them in (children get their top-level submission's priority back).
+- **Behaviour change**: with `--upload-backend local` the upload directory (`--upload-local-dir`) is restricted to
+  the server's Unix account (mode 0700) and each upload gets its own 0700 folder; the server refuses to start when the
+  directory (symbolic links resolved) is not a directory owned by its account. Workers that read uploads as `file://`
+  inputs from a shared file system must run under the server's Unix account (same uid).
+- **Behaviour change**: `GET /api/v1/files/download` serves non-admins only their own uploads and outputs of a
+  submission they may read (with `submission_id`); see [server.md](tools/server.md#get-apiv1filesdownload).
+- **Behaviour change**: a worker refuses a tool without a container (no `DockerRequirement`) unless it is started with
+  `--allow-host-tools`: such a task is reported `FAILED` before staging, and a worker without the flag registers
+  `host_tools: false`, so the server offers it only tasks that run in a container: a tool with a `DockerRequirement`
+  (in requirements or hints), or a task without a tool that names an image. A `gowe:Execution.docker_image` hint alone
+  does not put a tool in a container. A step whose tool has no container, while no online worker of its group runs
+  host tools, is deferred and then failed by the dispatch preflight, and a queued task in that state is reported as
+  stuck (failed with `--stuck-task-action fail`); both messages name `--allow-host-tools`. `--runtime none` requires
+  the flag (start-up error otherwise). **The default `--runtime` of `gowe-worker` is `none`**, so a worker started
+  without `--runtime`, or whose declared runtimes are not installed (they are dropped with a WARN), no longer starts
+  unless it has `--allow-host-tools`. The test and development workers (`docker-compose.yml`,
+  `scripts/run-all-tests.sh`) and the conformance scripts set it. A workflow with container-less tools needs a
+  container added to those tools or a worker group whose workers opt in with `--allow-host-tools`.
+- **Behaviour change**: on workers and in the server's host executors a task fails when one of its collected outputs
+  (or its `stdin`) resolves outside the task's directories and the job's inputs, or is a link that does not resolve
+  (dangling). A `File` or `Directory` written in the tool's own `InitialWorkDirRequirement` listing is now copied into
+  the working directory there also when the tool runs on the host (container runs already copied it; host runs linked
+  it), so outputs naming it are collected; `cwl-runner` still links it on the host. These copies are bounded per task
+  (100,000 entries, 1 GiB), and any `InitialWorkDirRequirement` directory copy whose source contains its destination
+  or the task's working directory is refused.
+- **Behaviour change**: a staged `InitialWorkDirRequirement` link (and the path checked for it) for a source written
+  as a link followed by `..` now leads to the file the system opens for that path (the link is followed before `..`),
+  not to the lexically shortened path; this holds on every worker and host executor, with or without `--input-root`.
+- **Behaviour change**: all web UI sessions end at the upgrade: sessions are now stored by a hash of their id with the
+  token encrypted, and start-up deletes those stored in the earlier form, so every signed-in user signs in again.
+- **Behaviour change**: a web UI sign-in needs the token-encryption key (`GOWE_TOKEN_KEY` or `--token-key-file`);
+  without one, sign-ins are refused unless the server runs with `--allow-plaintext-tokens`, as delegated submissions
+  already were.
+- **Behaviour change**: one CWL JavaScript expression evaluation (its `expressionLib` included) may take at most
+  `--expression-timeout` (server, worker and `cwl-runner`; default `30s`; `0` = no limit, with a start-up WARN on
+  server and worker); an evaluation over it fails. Limits that are not configurable: an expression result nested
+  deeper than 512 levels, holding more than 4,000,000 values or more than 64 MiB of text, or cyclic, is refused;
+  goja's recursive built-ins (`JSON.parse`, `JSON.stringify`, `Array.prototype.flat`, array-to-text conversion) walk
+  at most 1000 levels; inputs (`inputs`, `self`) are readable to a depth of 20,000.
+- **Behaviour change**: a worker's http(s) stage-in always refuses link-local addresses (`169.254.0.0/16`, which holds
+  the usual metadata address `169.254.169.254`, and `fe80::/10`) and the cloud metadata addresses `100.100.100.200`
+  and `fd00:ec2::254`, checked on the resolved address of every connection, redirects included. Hosts named in
+  `--staging-token-http-hosts`, `--shock-host`, `--http-credentials` or `--http-upload-url` are exempt. The new
+  `--stage-in-deny-private` also refuses loopback, private and unspecified addresses.
+- **Behaviour change**: container image references (`dockerPull`, `dockerImageId`, `gowe:Execution.docker_image`) must
+  not start with `-` or contain white space or control characters, and a relative `.sif` name must not contain a `..`
+  element; registration refuses such a reference (`400`) and the worker checks again before launch. On a worker a
+  relative `.sif` name without `--image-dir` is refused (the task fails before launch); symbolic links inside the image
+  directory are followed as before, and absolute `.sif` paths are used as given.
+- **Behaviour change**: on workers and in the server's host executors a task fails when an output is a FIFO, socket or
+  device. On every executor (`cwl-runner` included) a task fails when an output's `basename` is not a plain file name
+  (empty, `.`, `..`, or containing `/`); a `stdout`/`stderr` file name must be a local relative name.
+
 ## 0.32.x → next
 
 GoWe-issued service tokens give programs such as the model router an identity of their own (`<name>@service.gowe`;
@@ -140,7 +222,7 @@ Provider-token containment (`security!:`). Do these in order:
    `bvbrc-wait-for-pgfams`, `bvbrc-create-genome-group` (or restrict the blessing's `worker_groups` to groups already rolled).
    Why this order: a 0.21 worker that checks out a blessed task injects the token on the old gate (no image digest check, no
    `--containall --cleanenv`, no env allow-list, no post-task scrub).
-6. **Verify**: `/api/v1/health` shows `token_blessing: "enforce"`; submit the pipeline; `gowe_token_grants_total{outcome="granted"}`
+6. **Verify**: `/api/v1/health` (as an authenticated caller) shows `token_blessing: "enforce"`; submit the pipeline; `gowe_token_grants_total{outcome="granted"}`
    increments; `denied_*` stays at zero for expected workloads.
 
 What changes for users: a tool gets the token only if its own document requests it (hints) AND it is blessed; a step cannot

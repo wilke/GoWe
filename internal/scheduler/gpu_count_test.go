@@ -48,7 +48,7 @@ func TestCanMatchTask_GPUCount(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ok, reason := canMatchTask(tt.caps, tt.hints)
+			ok, reason := canMatchTask(tt.caps, tt.hints, false)
 			if ok != tt.want {
 				t.Fatalf("ok = %v (reason %q), want %v", ok, reason, tt.want)
 			}

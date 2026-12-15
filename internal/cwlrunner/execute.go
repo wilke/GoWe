@@ -48,6 +48,7 @@ func (r *Runner) executeLocalWithWorkDir(ctx context.Context, tool *cwl.CommandL
 		PreserveEnv:     r.PreserveEnv,
 		InheritHostEnv:  r.PreserveEntireEnv,
 		EnvVars:         r.EnvVars,
+		TrustPaths:      true, // the local user's own tool and job
 	})
 	if err != nil {
 		return nil, err
@@ -106,6 +107,7 @@ func (r *Runner) containerOptions(mode toolexec.ExecutionMode, tool *cwl.Command
 		Resources:       res,
 		ExtraBinds:      r.ExtraBinds,
 		EnvVars:         r.EnvVars,
+		TrustPaths:      true, // the local user's own tool and job
 	}
 	if mode == toolexec.ModeApptainer {
 		opts.ImageDir = r.ImageDir // #312: scatter iterations resolve relative .sif paths here too

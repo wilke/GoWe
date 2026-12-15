@@ -1,6 +1,7 @@
 package iwdr
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,5 +280,122 @@ func TestStageInplaceUpdateSourceConfined(t *testing.T) {
 	}
 	if len(res.ContainerMounts) != 1 {
 		t.Fatalf("mounts = %+v", res.ContainerMounts)
+	}
+}
+
+// TestTaskScopeOutside_DotDotThroughLink: a path is judged as the kernel
+// resolves it, a link before ".." followed first.
+func TestTaskScopeOutside_DotDotThroughLink(t *testing.T) {
+	base, workDir, victim := fakeTask(t)
+	if err := os.Mkdir(filepath.Join(base, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "sub"), filepath.Join(workDir, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	scope := NewTaskScope(workDir, map[string]any{}, nil)
+	p := workDir + "/lnk/../" + filepath.Base(victim)
+	if !scope.Outside(p) {
+		t.Errorf("Outside(%q) = false", p)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "own.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if p := workDir + "/x/../own.txt"; scope.Outside(p) {
+		t.Errorf("Outside(%q) = true", p)
+	}
+}
+
+// TestTaskScopeOutside_Unresolved: a path that exists but does not resolve
+// (a dangling link, a descriptor of a deleted file) counts as outside; a
+// missing one does not.
+func TestTaskScopeOutside_Unresolved(t *testing.T) {
+	_, workDir, _ := fakeTask(t)
+	scope := NewTaskScope(workDir, map[string]any{}, nil)
+	dangling := filepath.Join(workDir, "dangling")
+	if err := os.Symlink(filepath.Join(workDir, "missing"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if !scope.Outside(dangling) || !Unresolved(dangling) {
+		t.Errorf("dangling link not reported")
+	}
+	if missing := filepath.Join(workDir, "missing"); scope.Outside(missing) || Unresolved(missing) {
+		t.Errorf("missing path reported")
+	}
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		return
+	}
+	del := filepath.Join(t.TempDir(), "deleted")
+	if err := os.WriteFile(del, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(del)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := os.Remove(del); err != nil {
+		t.Fatal(err)
+	}
+	if p := fmt.Sprintf("/proc/self/fd/%d", f.Fd()); !scope.Outside(p) {
+		t.Errorf("Outside(%q) = false", p)
+	}
+}
+
+func TestLocationPaths(t *testing.T) {
+	cases := []struct {
+		loc     string
+		want    []string
+		wantErr bool
+	}{
+		{"file:///a/b%20c", []string{"/a/b c", "/a/b%20c"}, false},
+		{"file:///a/b", []string{"/a/b"}, false},
+		{"file://localhost/a/b", []string{"/a/b", "localhost/a/b"}, false},
+		{"file://otherhost/a/b", nil, true},
+		{"rel/x%2Ey", []string{"rel/x.y", "rel/x%2Ey"}, false},
+		{"s3://bucket/key", nil, false},
+		{"", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.loc, func(t *testing.T) {
+			got, err := LocationPaths(tc.loc)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutermost(t *testing.T) {
+	got := outermost([]string{"/a/b", "/a-c", "/a", "/a/b/c", "/d", "/a"})
+	if strings.Join(got, "|") != "/a-c|/a|/d" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// The in-place mount is the directory holding the source, taken from the
+// path as written: a source whose last element is not a name is refused.
+func TestStageInplaceUpdateSourceLastElement(t *testing.T) {
+	_, workDir, _ := fakeTask(t)
+	sub := filepath.Join(workDir+"_staging", "x", "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(workDir+"_staging", "x", "in.txt")
+	if err := os.WriteFile(staged, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{sub + "/..", sub + "/", sub + "/."} {
+		tool := iwdTool(true, map[string]any{"entry": "$(inputs.f)", "writable": true})
+		// The basename is given: the path alone is judged.
+		inputs := map[string]any{"f": map[string]any{"class": "File", "path": p, "basename": "in.txt"}}
+		_, err := Stage(tool, inputs, workDir, StageOptions{CopyForContainer: true, InplaceUpdate: true})
+		_ = os.Remove(filepath.Join(workDir, "in.txt"))
+		if err == nil || !strings.Contains(err.Error(), "must end in a file name") {
+			t.Errorf("%s: err = %v, want the refusal of a source not ending in a name", p, err)
+		}
 	}
 }

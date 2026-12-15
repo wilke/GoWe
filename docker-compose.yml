@@ -25,6 +25,8 @@ services:
       - "-upload-backend"
       - "local"
       - "-upload-local-dir"
+      # Kept private to the server's account (0700): workers reading uploads
+      # from this shared volume must run as the same uid (root here).
       - "/workdir/uploads"
       - "-upload-download-dirs"
       - "/workdir/uploads,/workdir/outputs,/workdir/scratch"
@@ -52,6 +54,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "none"
+      - "-allow-host-tools"
       - "-name"
       - "worker-1"
       - "-workdir"
@@ -79,6 +82,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "none"
+      - "-allow-host-tools"
       - "-name"
       - "worker-2"
       - "-workdir"
@@ -106,6 +110,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "docker"
+      - "-allow-host-tools"
       - "-name"
       - "worker-docker"
       - "-workdir"

@@ -106,7 +106,8 @@ func TestStageFileObject(t *testing.T) {
 	inputs := map[string]any{}
 	workDir := t.TempDir()
 
-	result, err := Stage(tool, inputs, workDir, StageOptions{CopyForContainer: false})
+	// Trusted sources (the standalone runner): linked.
+	result, err := Stage(tool, inputs, workDir, StageOptions{CopyForContainer: false, TrustSources: true})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -122,6 +123,20 @@ func TestStageFileObject(t *testing.T) {
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
 		t.Error("expected symlink, got regular file")
+	}
+
+	// Confined (worker and server executors): a File written in the tool
+	// document is no job input, so it is copied into the working directory.
+	workDir = t.TempDir()
+	if _, err := Stage(tool, inputs, workDir, StageOptions{CopyForContainer: false}); err != nil {
+		t.Fatalf("confined: %v", err)
+	}
+	info, err = os.Lstat(filepath.Join(workDir, "source.txt"))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("confined: staged entry %v (err %v), want a copy", info, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(workDir, "source.txt")); string(b) != "source content" {
+		t.Errorf("confined: content %q", b)
 	}
 }
 

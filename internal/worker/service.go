@@ -583,7 +583,10 @@ func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest,
 	if !strings.HasSuffix(ref, ".sif") {
 		return "", "", nil
 	}
-	path := toolexec.ResolveApptainerImage(ref, w.imageDir)
+	path, err := toolexec.ResolveApptainerImage(ref, w.imageDir)
+	if err != nil {
+		return "", "", fmt.Errorf("service image: %w", err)
+	}
 	if filepath.IsAbs(path) {
 		fi, serr := os.Stat(path)
 		switch {

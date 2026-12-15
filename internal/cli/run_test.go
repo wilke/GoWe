@@ -87,7 +87,7 @@ func TestDownloadFileOutput_PrefersBasename(t *testing.T) {
 			withTestClient(t, "file contents")
 			outDir := t.TempDir()
 
-			result := downloadFileOutput(tt.fileMap, outDir)
+			result := downloadFileOutput("", tt.fileMap, outDir)
 
 			gotBasename, _ := result["basename"].(string)
 			if gotBasename != tt.wantBasename {
@@ -121,12 +121,12 @@ func TestDownloadFileOutput_CollisionSuffixFallbackPreserved(t *testing.T) {
 	withTestClient(t, "file contents")
 	outDir := t.TempDir()
 
-	first := downloadFileOutput(map[string]any{
+	first := downloadFileOutput("", map[string]any{
 		"class":    "File",
 		"location": "file:///work_1/report.txt",
 		"basename": "report.txt",
 	}, outDir)
-	second := downloadFileOutput(map[string]any{
+	second := downloadFileOutput("", map[string]any{
 		"class":    "File",
 		"location": "file:///work_2/report.txt",
 		"basename": "report.txt",

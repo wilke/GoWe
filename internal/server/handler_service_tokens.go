@@ -100,7 +100,7 @@ func (s *Server) handleCreateServiceToken(w http.ResponseWriter, r *http.Request
 	raw, hash, prefix, err := model.GenerateServiceToken()
 	if err != nil {
 		s.logger.Error("generate service token", "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	now := time.Now().UTC()
@@ -124,7 +124,7 @@ func (s *Server) handleCreateServiceToken(w http.ResponseWriter, r *http.Request
 			return
 		}
 		s.logger.Error("create service token", "name", tok.Name, "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 
@@ -152,7 +152,7 @@ func (s *Server) handleListServiceTokens(w http.ResponseWriter, r *http.Request)
 
 	tokens, err := s.store.ListServiceTokens(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	now := time.Now()
@@ -186,7 +186,7 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 
 	name, found, err := s.store.DeleteServiceToken(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	if !found {

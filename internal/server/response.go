@@ -58,3 +58,17 @@ func respondJSON(w http.ResponseWriter, status int, reqID string, data any, pg *
 		slog.Error("failed to encode response", "error", err)
 	}
 }
+
+// respondInternal answers 500 with apiErr. Its message (often a store or
+// driver error) goes only to a server admin; any other caller, workers
+// included, gets internalErrorMessage with the request id, as the group
+// operations do (internalErrorFor). The full message is always logged with
+// the request id. Every REST handler answers a 500 through here.
+func (s *Server) respondInternal(w http.ResponseWriter, r *http.Request, reqID string, apiErr *model.APIError) {
+	s.logger.Error("request failed with an internal error", "request_id", reqID,
+		"method", r.Method, "path", r.URL.Path, "error", apiErr.Message)
+	if !requestActor(r).IsAdmin {
+		apiErr = &model.APIError{Code: model.ErrInternal, Message: internalErrorMessage + " (request " + reqID + ")"}
+	}
+	respondError(w, reqID, http.StatusInternalServerError, apiErr)
+}

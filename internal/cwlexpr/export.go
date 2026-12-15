@@ -52,6 +52,10 @@ var (
 // MaxResultDepth into script-built values.
 type resultExporter struct {
 	nodes int
+	// bytes counts the text the script put into the result: strings,
+	// object keys and the data of typed arrays and ArrayBuffers, once per
+	// place they appear (caller data returned unchanged does not count).
+	bytes int
 	// path holds the objects being exported on the current path. A cycle is
 	// an object reached again from inside itself; the same object reached
 	// twice along different paths (a shared, non-cyclic reference) is fine.
@@ -77,6 +81,7 @@ type resultExporter struct {
 type exported struct {
 	val    any
 	size   int // values the script built, this one included; 1 per caller ref
+	bytes  int // text the script put in, see resultExporter.bytes
 	height int // script-built container levels, this one included
 	refs   *refNode
 }
@@ -112,6 +117,31 @@ func errCyclic() error {
 	return fmt.Errorf("expression result is cyclic (an object or array contains itself)")
 }
 
+func errTooMuchText() error {
+	return fmt.Errorf("expression result holds more than %d bytes of text", MaxResultStringBytes)
+}
+
+// countBytes adds n bytes of text to the result.
+func (x *resultExporter) countBytes(n int) error {
+	x.bytes += n
+	if x.bytes > MaxResultStringBytes {
+		return errTooMuchText()
+	}
+	return nil
+}
+
+// scalar exports a script value that is not an object.
+func (x *resultExporter) scalar(val any) (exported, error) {
+	if err := x.countNodes(1); err != nil {
+		return exported{}, err
+	}
+	s, _ := val.(string)
+	if err := x.countBytes(len(s)); err != nil {
+		return exported{}, err
+	}
+	return exported{val: val, size: 1, bytes: len(s)}, nil
+}
+
 // countNodes adds n values to the result's size.
 func (x *resultExporter) countNodes(n int) error {
 	x.nodes += n
@@ -128,6 +158,9 @@ func (x *resultExporter) reuse(e exported, depth int) (exported, error) {
 		return exported{}, errTooDeep()
 	}
 	if err := x.countNodes(e.size); err != nil {
+		return exported{}, err
+	}
+	if err := x.countBytes(e.bytes); err != nil {
 		return exported{}, err
 	}
 	if err := x.chargeRefs(e.refs); err != nil {
@@ -348,13 +381,10 @@ func (x *resultExporter) goSize(v any) (int, error) {
 func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 	obj, ok := v.(*goja.Object)
 	if !ok {
-		if err := x.countNodes(1); err != nil {
-			return exported{}, err
-		}
 		if v == nil {
-			return exported{size: 1}, nil
+			return x.scalar(nil)
 		}
-		return exported{val: v.Export(), size: 1}, nil
+		return x.scalar(v.Export())
 	}
 
 	var br *jsBridge
@@ -388,7 +418,12 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 				if err := x.countNodes(1); err != nil {
 					return exported{}, err
 				}
-				return exported{val: obj.Export(), size: 1}, nil
+				val := obj.Export()
+				n := opaqueBytes(val)
+				if err := x.countBytes(n); err != nil {
+					return exported{}, err
+				}
+				return exported{val: val, size: 1, bytes: n}, nil
 			}
 		}
 	}
@@ -412,6 +447,7 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 	var refs []*refNode
 	take := func(c exported) any {
 		res.size += c.size
+		res.bytes += c.bytes
 		res.height = max(res.height, c.height)
 		if c.refs != nil {
 			refs = append(refs, c.refs)
@@ -428,9 +464,7 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 			// Through its view: a write below it must show.
 			c, err = x.export(br.value(g), depth+1)
 		case fromGo:
-			if err = x.countNodes(1); err == nil {
-				c = exported{val: g, size: 1}
-			}
+			c, err = x.scalar(g)
 		case jv == nil:
 			if err = x.countNodes(1); err == nil {
 				c = exported{size: 1}
@@ -507,6 +541,10 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 			if err != nil {
 				return exported{}, err
 			}
+			if err := x.countBytes(len(k)); err != nil {
+				return exported{}, err
+			}
+			res.bytes += len(k)
 			m[k] = ev
 		}
 		if lo != nil && lo.marked {

@@ -717,7 +717,7 @@ func TestCanMatchTask_NoWorkers(t *testing.T) {
 		Groups:   make(map[string]int),
 		Datasets: make(map[string]int),
 	}
-	ok, reason := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine"})
+	ok, reason := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine"}, false)
 	if ok {
 		t.Error("expected canMatchTask to return false with no workers")
 	}
@@ -733,7 +733,7 @@ func TestCanMatchTask_NoConstraints(t *testing.T) {
 		Groups:      map[string]int{"default": 1},
 		Datasets:    make(map[string]int),
 	}
-	ok, _ := canMatchTask(caps, &model.RuntimeHints{})
+	ok, _ := canMatchTask(caps, &model.RuntimeHints{}, false)
 	if !ok {
 		t.Error("expected canMatchTask to return true with no constraints")
 	}
@@ -749,7 +749,7 @@ func TestCanMatchTask_DockerImageNotChecked(t *testing.T) {
 		Groups:      map[string]int{"default": 1},
 		Datasets:    make(map[string]int),
 	}
-	ok, _ := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine"})
+	ok, _ := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine"}, false)
 	if !ok {
 		t.Error("expected true: DockerImage should not be a hard constraint in canMatchTask")
 	}
@@ -768,13 +768,13 @@ func TestCanMatchTask_WorkerGroup(t *testing.T) {
 	}
 
 	// Matching group.
-	ok, _ := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "gpu"})
+	ok, _ := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "gpu"}, false)
 	if !ok {
 		t.Error("expected true: gpu worker exists")
 	}
 
 	// Non-matching group.
-	ok, reason := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "esmfold"})
+	ok, reason := canMatchTask(caps, &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "esmfold"}, false)
 	if ok {
 		t.Error("expected false: no esmfold workers")
 	}
@@ -805,7 +805,7 @@ func TestCanMatchTask_PrestageDatasets(t *testing.T) {
 			{ID: "boltz", Mode: "prestage"},
 		},
 	}
-	ok, _ := canMatchTask(caps, hints)
+	ok, _ := canMatchTask(caps, hints, false)
 	if !ok {
 		t.Error("expected true: worker has boltz dataset")
 	}
@@ -817,7 +817,7 @@ func TestCanMatchTask_PrestageDatasets(t *testing.T) {
 			{ID: "chai", Mode: "prestage"},
 		},
 	}
-	ok, reason := canMatchTask(caps, hints)
+	ok, reason := canMatchTask(caps, hints, false)
 	if ok {
 		t.Error("expected false: no worker with chai dataset")
 	}
@@ -832,7 +832,7 @@ func TestCanMatchTask_PrestageDatasets(t *testing.T) {
 			{ID: "missing_ds", Mode: "cache"},
 		},
 	}
-	ok, _ = canMatchTask(caps, hints)
+	ok, _ = canMatchTask(caps, hints, false)
 	if !ok {
 		t.Error("expected true: cache-mode datasets are preferences, not requirements")
 	}
@@ -862,7 +862,7 @@ func TestCanMatchTask_CombinedConstraints(t *testing.T) {
 			{ID: "boltz", Mode: "prestage"},
 		},
 	}
-	ok, _ := canMatchTask(caps, hints)
+	ok, _ := canMatchTask(caps, hints, false)
 	if !ok {
 		t.Error("expected true: worker satisfies all constraints")
 	}
@@ -875,7 +875,7 @@ func TestCanMatchTask_CombinedConstraints(t *testing.T) {
 			{ID: "chai", Mode: "prestage"},
 		},
 	}
-	ok, reason := canMatchTask(caps, hints)
+	ok, reason := canMatchTask(caps, hints, false)
 	if ok {
 		t.Error("expected false: worker doesn't have chai")
 	}
@@ -1456,7 +1456,7 @@ func TestRequirementKeyForTask(t *testing.T) {
 		{
 			name: "no hints",
 			task: &model.Task{ExecutorType: model.ExecutorTypeWorker},
-			want: taskRequirementKey{},
+			want: taskRequirementKey{HostTool: true}, // no container
 		},
 		{
 			name: "docker image ignored",
@@ -1464,7 +1464,7 @@ func TestRequirementKeyForTask(t *testing.T) {
 				ExecutorType: model.ExecutorTypeWorker,
 				RuntimeHints: &model.RuntimeHints{DockerImage: "alpine"},
 			},
-			want: taskRequirementKey{}, // DockerImage not part of key
+			want: taskRequirementKey{HostTool: true}, // DockerImage not part of key; the hint alone is no container
 		},
 		{
 			name: "group and prestage",
@@ -1483,6 +1483,7 @@ func TestRequirementKeyForTask(t *testing.T) {
 			want: taskRequirementKey{
 				WorkerGroup: "gpu",
 				PrestageIDs: "boltz,chai", // sorted
+				HostTool:    true,
 			},
 		},
 	}

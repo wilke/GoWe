@@ -456,3 +456,70 @@ func TestNormalizeOutputFiles_DirectoryRenameNestedDescendantDirname(t *testing.
 		t.Errorf("grandchild dirname = %v, want %v", grandchild["dirname"], wantNestedPath)
 	}
 }
+
+// TestNormalizeOutputFiles_BasenameNotPlain: a basename that is not a plain
+// file name is refused and nothing moves.
+func TestNormalizeOutputFiles_BasenameNotPlain(t *testing.T) {
+	for _, name := range []string{"../escaped.txt", "sub/x.txt", "..", "."} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			workDir := filepath.Join(root, "work")
+			if err := os.MkdirAll(filepath.Join(workDir, "sub"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			p := writeFile(t, workDir, "out.txt", "data")
+			err := NormalizeOutputFiles(fileNode(p, name), workDir)
+			if err == nil || !strings.Contains(err.Error(), "cannot rename to basename") {
+				t.Fatalf("err = %v", err)
+			}
+			if _, err := os.Stat(p); err != nil {
+				t.Errorf("output moved: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "escaped.txt")); err == nil {
+				t.Error("output moved out of the root")
+			}
+		})
+	}
+}
+
+// TestNormalizeOutputFiles_ParentThroughLink: the rename takes place in the
+// directory the path resolves to (a link before ".." followed), and not at
+// all when that directory is outside the root.
+func TestNormalizeOutputFiles_ParentThroughLink(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(filepath.Join(workDir, "a", "b"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(workDir, "a", "b"), filepath.Join(workDir, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(workDir, "a"), "f", "data")
+	f := fileNode(workDir+"/lnk/../f", "renamed")
+	if err := NormalizeOutputFiles(f, workDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "a", "renamed")); err != nil {
+		t.Fatalf("not renamed in its own directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "renamed")); err == nil {
+		t.Fatal("moved to another directory")
+	}
+
+	// Through a link to a directory outside the root: left alone.
+	ext := filepath.Join(root, "ext", "sub")
+	if err := os.MkdirAll(ext, 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := writeFile(t, filepath.Join(root, "ext"), "g", "outside")
+	if err := os.Symlink(ext, filepath.Join(workDir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	g := fileNode(workDir+"/out/../g", "renamed-g")
+	if err := NormalizeOutputFiles(g, workDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("outside file renamed: %v", err)
+	}
+}

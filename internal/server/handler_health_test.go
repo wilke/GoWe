@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,7 +44,7 @@ func newHealthTestServer(t *testing.T) (*Server, *scheduler.Loop) {
 
 func healthSchedulerField(t *testing.T, srv *Server) string {
 	t.Helper()
-	env := doGet(t, srv, "/api/v1/health")
+	env := doGetHealthAuthed(t, srv)
 	var data map[string]any
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		t.Fatalf("unmarshal health data: %v", err)
@@ -109,4 +112,54 @@ func TestHandleHealth_SchedulerState(t *testing.T) {
 			t.Errorf("scheduler field = %q, want %q", got, scheduler.StateStopped)
 		}
 	})
+}
+
+// doGetHealthAuthed reads /api/v1/health as an authenticated (non-anonymous)
+// caller, which gets the full answer.
+func doGetHealthAuthed(t *testing.T, srv *Server) envelope {
+	t.Helper()
+	w, env := doGetAs(t, srv, "/api/v1/health", secretsTestToken)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/health: status=%d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	return env
+}
+
+// Without credentials (the anonymous user of --allow-anonymous included)
+// health answers status and version only; an authenticated caller gets the
+// rest; bad credentials are refused as on every other API route.
+func TestHealth_DetailOnlyForAuthenticatedCallers(t *testing.T) {
+	srv := testServer(WithTokenBlessingMode("dev")) // anonymous access on
+	doPost(t, srv, "/api/v1/workers/", `{"name":"w1","hostname":"h1","runtime":"docker","group":"private-group"}`)
+
+	env := doGet(t, srv, "/api/v1/health")
+	var public map[string]any
+	if err := json.Unmarshal(env.Data, &public); err != nil {
+		t.Fatal(err)
+	}
+	if len(public) != 2 || public["status"] != "healthy" || public["version"] != "dev" {
+		t.Errorf("unauthenticated health = %v, want only status and version", public)
+	}
+
+	env = doGetHealthAuthed(t, srv)
+	var full map[string]any
+	if err := json.Unmarshal(env.Data, &full); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"status", "version", "go_version", "uptime", "scheduler", "executors", "workers", "token_blessing"} {
+		if _, ok := full[k]; !ok {
+			t.Errorf("authenticated health lacks %q: %v", k, full)
+		}
+	}
+	if !strings.Contains(string(env.Data), "private-group") {
+		t.Errorf("authenticated health lacks the worker group: %s", env.Data)
+	}
+
+	req := httptest.NewRequest("GET", "/api/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer ")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("empty credential: status %d, want 401", w.Code)
+	}
 }

@@ -42,14 +42,20 @@ type Task struct {
 
 	// DependsOn is retained for backward compatibility with existing DB rows.
 	// New code should use StepInstance-level dependency tracking instead.
-	DependsOn  []string  `json:"depends_on,omitempty"`
-	Priority   int       `json:"priority"`
-	RetryCount int       `json:"retry_count"`
-	MaxRetries int       `json:"max_retries"`
-	Stdout     string    `json:"-"`
-	Stderr     string    `json:"-"`
-	ExitCode   *int      `json:"-"`
-	CreatedAt  time.Time `json:"created_at"`
+	DependsOn []string `json:"depends_on,omitempty"`
+	Priority  int      `json:"priority"`
+	// SubmissionPriority is the queue priority of the task's top-level
+	// submission (Submission.Priority), copied by the store at insert and by
+	// a priority change. RootCreatedAt is that submission's creation time.
+	// Both are read-only here: the store ignores them on every write.
+	SubmissionPriority int       `json:"submission_priority,omitempty"`
+	RootCreatedAt      time.Time `json:"-"`
+	RetryCount         int       `json:"retry_count"`
+	MaxRetries         int       `json:"max_retries"`
+	Stdout             string    `json:"-"`
+	Stderr             string    `json:"-"`
+	ExitCode           *int      `json:"-"`
+	CreatedAt          time.Time `json:"created_at"`
 	// DispatchedAt is stamped once per dispatch attempt (submit to the
 	// executor), regardless of executor type — unlike StartedAt, CheckoutTask
 	// never touches this column, so it is never stale while a worker task is
@@ -315,6 +321,33 @@ type HTTPCredential struct {
 // HasTool returns true if this task has a Tool definition for worker execution.
 func (t *Task) HasTool() bool {
 	return t.Tool != nil && len(t.Tool) > 0
+}
+
+// RunsInContainer reports whether a worker with a container runtime runs the
+// task in a container, as the worker decides it. A task with a tool: when
+// the tool declares a DockerRequirement, in its requirements or hints,
+// whatever image fields it has (the worker's CWL executor then runs it in
+// its container runtime, or fails it when it names no image it can use). A
+// task without a tool (legacy): when its _docker_image input is set to
+// anything but null or "" (a value that is not a string is malformed: the
+// worker fails the task). Neither a gowe:Execution.docker_image hint
+// (RuntimeHints.DockerImage) nor a _docker_image input puts a tool in a
+// container. The checkout (store.CheckoutTask, also in its candidate SQL),
+// the scheduler's capability checks and the worker's refusal of host tools
+// all use this rule.
+func (t *Task) RunsInContainer() bool {
+	if t.HasTool() {
+		for _, section := range []string{"requirements", "hints"} {
+			if m, ok := t.Tool[section].(map[string]any); ok {
+				if _, ok := m["DockerRequirement"]; ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	img, ok := t.Inputs["_docker_image"]
+	return ok && img != nil && img != ""
 }
 
 // GPUCount is the number of GPUs the task needs: GPUs when positive, else 1

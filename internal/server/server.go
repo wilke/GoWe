@@ -339,6 +339,8 @@ func New(cfg config.ServerConfig, st store.Store, sched scheduler.Scheduler, log
 		WorkerTimeout:       defaultWorkerTimeout,
 		Credentials:         requeueCreds,
 		HostExecutors:       s,
+		SubmissionSecrets:   s, // the form's secrets are prepared as the REST route's (submission_secrets.go)
+		AuthDenylist:        s.authDenylist,
 	})
 	if s.bvbrcCaller != nil {
 		s.ui.WithBVBRCCaller(s.bvbrcCaller)
@@ -600,6 +602,7 @@ func (s *Server) routes() {
 				r.Get("/tasks/active", s.handleListActiveTasks)
 				r.Put("/tasks/{tid}/priority", s.handleSetTaskPriority)
 				r.Route("/submissions/{id}", func(r chi.Router) {
+					r.Put("/priority", s.handleSetSubmissionPriority)
 					r.Post("/verify-outputs", s.handleAdminVerifyOutputs)
 					r.Post("/redeliver", s.handleAdminRedeliverOutputs)
 				})

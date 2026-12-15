@@ -12,7 +12,9 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/cwlrunner"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/model"
@@ -31,6 +33,7 @@ var (
 	parallel          bool
 	maxJobs           int
 	coresBudget       int
+	exprTimeout       time.Duration
 	noFailFast        bool
 	collectMetrics    bool
 	imageDir          string
@@ -96,6 +99,7 @@ Examples:
 	rootCmd.PersistentFlags().IntVarP(&maxJobs, "jobs", "j", 0, "Maximum concurrent tool executions across the entire run -- top-level steps, scatter iterations, nested sub-workflow steps, and scatter-over-subworkflow iterations all share this one budget (default: number of CPUs)")
 	rootCmd.PersistentFlags().IntVar(&coresBudget, "cores", 0, "Machine core budget: each concurrent tool execution additionally consumes its evaluated ResourceRequirement cores (default 1) from this budget; a requirement larger than the budget is clamped with a warning (default: 0, disabled)")
 	rootCmd.PersistentFlags().BoolVar(&noFailFast, "no-fail-fast", false, "Continue execution after errors (default: fail fast)")
+	rootCmd.PersistentFlags().DurationVar(&exprTimeout, "expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 
 	// Metrics flags.
 	rootCmd.PersistentFlags().BoolVar(&collectMetrics, "metrics", false, "Collect and display execution metrics (duration, memory usage)")
@@ -167,6 +171,7 @@ func newLogger() *slog.Logger {
 }
 
 func newRunner(logger *slog.Logger) *cwlrunner.Runner {
+	cwlexpr.SetTimeLimit(exprTimeout)
 	r := cwlrunner.NewRunner(logger)
 	r.OutDir = outDir
 	r.OutputFormat = outputFormat

@@ -20,6 +20,7 @@ import (
 
 	"github.com/me/gowe/internal/bvbrc"
 	"github.com/me/gowe/internal/config"
+	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/dbconfig"
 	"github.com/me/gowe/internal/executor"
@@ -28,6 +29,7 @@ import (
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/internal/server"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/tokencrypt"
 	"github.com/me/gowe/internal/validate"
@@ -62,6 +64,7 @@ func main() {
 
 	// Scheduler options
 	schedulerPoll := flag.Duration("scheduler-poll", 2*time.Second, "Scheduler poll interval")
+	expressionTimeout := flag.Duration("expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 	workspaceStaging := flag.String("workspace-staging", "", "Workspace staging mode: 'server' (pre/post-stage ws:// on server) or empty (passthrough to workers)")
 	wsStagingURL := flag.String("workspace-url", "", "BV-BRC Workspace service URL for server-side staging and the web UI workspace browser (default: production)")
 	var referenceDirFlags listFlag
@@ -72,7 +75,7 @@ func main() {
 	stuckTaskAction := flag.String("stuck-task-action", "warn", "Action for stuck tasks: 'warn' (log only) or 'fail' (also fail oldest task)")
 	checkoutHoldAfter := flag.Duration("checkout-hold-after", 10*time.Minute, "After a queued task has waited this long for capacity on a worker that runs several tasks, that worker stops taking later tasks that need the same capacity (0 disables)")
 	tokenInjectGroups := flag.String("token-inject-groups", "", "DEPRECATED, staging-only: comma-separated worker groups whose tasks receive the submitter's provider token as a staging credential. It no longer injects the token into any tool environment (that needs the tool to request it AND an administrator blessing); worker tasks now get the staging credential by need, so this flag is unnecessary")
-	tokenBlessing := flag.String("token-blessing", "enforce", "Provider-token policy: 'enforce' (default) injects the token into a tool's environment only if the tool requests it AND an administrator blessed its exact content (gowe admin bless); 'dev' ALSO grants it to unblessed tools (loud: WARN on every grant, banner in the UI, warning on submissions, token_blessing=dev in /api/v1/health) so development workflows run end to end")
+	tokenBlessing := flag.String("token-blessing", "enforce", "Provider-token policy: 'enforce' (default) injects the token into a tool's environment only if the tool requests it AND an administrator blessed its exact content (gowe admin bless); 'dev' ALSO grants it to unblessed tools (loud: WARN on every grant, banner in the UI, warning on submissions, token_blessing=dev in /api/v1/health for authenticated callers) so development workflows run end to end")
 	shockIntermediateExpiration := flag.String("shock-intermediate-expiration", "30D", "Expiration of the Shock nodes workers create for intermediate outputs (no workflow output can point at them) under a shock:// output_destination, in Shock's form: a number followed by M, H or D (e.g. 30D); empty: never expire. Final outputs never expire")
 	devImageDir := flag.String("dev-image-dir", "", "Dev mode only: directory relative .sif images of unblessed token-requesting tools are resolved against to pin the image digest the worker verifies. Without it (or for non-.sif images) an unblessed grant is denied")
 
@@ -104,7 +107,8 @@ func main() {
 	// Shock upload options
 	uploadShockHost := flag.String("upload-shock-host", "", "Shock server host for uploads (e.g., localhost:7445)")
 	uploadShockHTTP := flag.Bool("upload-shock-http", false, "Use HTTP instead of HTTPS for Shock uploads")
-	uploadShockToken := flag.String("upload-shock-token", "", "Shock authentication token for uploads")
+	uploadShockToken := flag.String("upload-shock-token", "", "DEPRECATED, refused in the next release: Shock authentication token for uploads on the command line (readable by every local process); use --upload-shock-token-file")
+	uploadShockTokenFile := flag.String("upload-shock-token-file", "", "File holding the Shock authentication token for uploads (regular file, mode 0600 or stricter)")
 
 	// S3 upload options
 	uploadS3Endpoint := flag.String("upload-s3-endpoint", "", "S3 endpoint for uploads (empty = AWS)")
@@ -112,7 +116,8 @@ func main() {
 	uploadS3Bucket := flag.String("upload-s3-bucket", "", "S3 bucket for uploads")
 	uploadS3Prefix := flag.String("upload-s3-prefix", "uploads/", "S3 key prefix for uploads")
 	uploadS3AccessKey := flag.String("upload-s3-access-key", "", "S3 access key (or AWS_ACCESS_KEY_ID env)")
-	uploadS3SecretKey := flag.String("upload-s3-secret-key", "", "S3 secret key (or AWS_SECRET_ACCESS_KEY env)")
+	uploadS3SecretKey := flag.String("upload-s3-secret-key", "", "DEPRECATED, refused in the next release: S3 secret key on the command line (readable by every local process); use --upload-s3-secret-key-file (or AWS_SECRET_ACCESS_KEY env)")
+	uploadS3SecretKeyFile := flag.String("upload-s3-secret-key-file", "", "File holding the S3 secret key for uploads (regular file, mode 0600 or stricter); wins over AWS_SECRET_ACCESS_KEY")
 	uploadS3PathStyle := flag.Bool("upload-s3-path-style", false, "Use path-style S3 addressing")
 	uploadS3DisableSSL := flag.Bool("upload-s3-disable-ssl", false, "Disable SSL for S3 uploads")
 
@@ -123,6 +128,8 @@ func main() {
 	uploadDownloadDirs := flag.String("upload-download-dirs", "", "Comma-separated list of directories allowed for file download")
 
 	flag.Parse()
+	argvSet := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { argvSet[f.Name] = true })
 
 	if *showVersion {
 		fmt.Println("gowe-server " + Version)
@@ -135,6 +142,10 @@ func main() {
 	}
 
 	logger := logging.NewLogger(logging.ParseLevel(cfg.LogLevel), cfg.LogFormat)
+	cwlexpr.SetTimeLimit(*expressionTimeout)
+	if *expressionTimeout <= 0 {
+		logger.Warn("CWL expression time limit disabled (--expression-timeout): an endless expression blocks the scheduler")
+	}
 
 	// Validate TLS flags: cert and key must be provided together.
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
@@ -241,8 +252,9 @@ func main() {
 	// Configure provider-token encryption at rest. A configured key encrypts the
 	// submitter's token in submissions.user_token, a service identity's storage
 	// credential in submissions.storage_token and any bearer or storage
-	// credential in tasks.runtime_hints. With no key, delegated submissions
-	// (those carrying a provider token or a storage token) are refused unless
+	// credential in tasks.runtime_hints, and a web UI session's token in
+	// sessions.token. With no key, delegated submissions (those carrying a
+	// provider token or a storage token) and web UI logins are refused unless
 	// --allow-plaintext-tokens is set.
 	tokenCipher, err := loadTokenCipher(*tokenKeyFile)
 	if err != nil {
@@ -264,7 +276,7 @@ func main() {
 	default:
 		// Fail closed: no key, no explicit opt-in.
 		st.ConfigureTokenEncryption(nil, true)
-		logger.Warn("no token-encryption key configured; delegated submissions carrying a provider token will be refused — set GOWE_TOKEN_KEY (or pass --allow-plaintext-tokens to allow plaintext)")
+		logger.Warn("no token-encryption key configured; delegated submissions carrying a provider token and web UI logins will be refused — set GOWE_TOKEN_KEY (or pass --allow-plaintext-tokens to allow plaintext)")
 	}
 
 	// F11 sweep: clear delegated credentials and delivered secrets left on
@@ -490,11 +502,31 @@ func main() {
 	// below).
 	downloadDirs := parseDownloadDirs(*uploadDownloadDirs, *uploadLocalDir)
 
+	// Upload proxy secrets: the file forms, or the deprecated argv forms
+	// (still accepted for this release, with a WARN).
+	shockTokenFlag := secretFlag{argvFlag: "upload-shock-token", fileFlag: "upload-shock-token-file"}
+	shockToken, deprecated, err := shockTokenFlag.resolve(argvSet[shockTokenFlag.argvFlag], *uploadShockToken, *uploadShockTokenFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if deprecated {
+		logger.Warn(shockTokenFlag.argvDeprecation())
+	}
+	s3SecretFlag := secretFlag{argvFlag: "upload-s3-secret-key", fileFlag: "upload-s3-secret-key-file"}
+	s3SecretKey, deprecated, err := s3SecretFlag.resolve(argvSet[s3SecretFlag.argvFlag], *uploadS3SecretKey, *uploadS3SecretKeyFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if deprecated {
+		logger.Warn(s3SecretFlag.argvDeprecation())
+	}
+
 	// Configure file upload proxy.
 	if *uploadBackend != "" {
 		// Resolve S3 credentials from env if not provided
 		s3AccessKey := *uploadS3AccessKey
-		s3SecretKey := *uploadS3SecretKey
 		if s3AccessKey == "" {
 			s3AccessKey = os.Getenv("AWS_ACCESS_KEY_ID")
 		}
@@ -510,7 +542,7 @@ func main() {
 			Shock: server.ShockUploadConfig{
 				Host:    *uploadShockHost,
 				UseHTTP: *uploadShockHTTP,
-				Token:   *uploadShockToken,
+				Token:   shockToken,
 			},
 			S3: server.S3UploadConfig{
 				Endpoint:        *uploadS3Endpoint,
@@ -525,6 +557,12 @@ func main() {
 			Local: server.LocalUploadConfig{
 				Dir: *uploadLocalDir,
 			},
+		}
+		if *uploadBackend == "local" && *uploadLocalDir != "" {
+			if err := server.PrepareLocalUploadDir(*uploadLocalDir); err != nil {
+				fmt.Fprintf(os.Stderr, "--upload-local-dir: %v\n", err)
+				os.Exit(1)
+			}
 		}
 		serverOpts = append(serverOpts, server.WithFileUploadConfig(uploadCfg))
 		logger.Info("file upload proxy enabled", "backend", *uploadBackend)
@@ -626,11 +664,12 @@ func main() {
 
 	if len(referenceDirFlags) > 0 {
 		writable := append([]string{*uploadLocalDir}, downloadDirs...)
-		writable = append(writable, scheduler.StagingParents()...)
+		writable = append(writable, serverfs.StagingParents()...)
 		// Server files a reference dir must not contain.
 		home, _ := os.UserHomeDir()
 		sensitive, private, err := referenceDirSecrets(home, dbPath,
-			*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile)
+			*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile,
+			*uploadShockTokenFile, *uploadS3SecretKeyFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
 			os.Exit(2)

@@ -171,6 +171,7 @@ log_info "Starting gowe-worker..."
 "$BIN_DIR/gowe-worker" \
     --server "$SERVER_URL" \
     --runtime none \
+    --allow-host-tools \
     --group default \
     --poll 200ms \
     --workdir "$WORK_DIR/worker" \

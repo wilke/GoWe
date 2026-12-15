@@ -74,13 +74,13 @@ func (s *Server) handleForceReleaseService(w http.ResponseWriter, r *http.Reques
 
 	sub, err := s.store.GetSubmission(r.Context(), subID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -127,7 +127,7 @@ func (s *Server) handleForceReleaseService(w http.ResponseWriter, r *http.Reques
 		case errors.As(err, &refused):
 			respondError(w, reqID, http.StatusConflict, &model.APIError{Code: model.ErrConflict, Message: refused.Reason})
 		default:
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		}
 		return

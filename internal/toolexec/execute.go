@@ -20,21 +20,33 @@ import (
 // ResolveApptainerImage resolves a DockerRequirement image name for Apptainer.
 // If the image ends with ".sif", it is treated as a local SIF file:
 //   - Absolute paths are used as-is.
-//   - Relative paths are resolved against imageDir (from --image-dir flag).
-//   - If imageDir is empty, the relative path is passed through for Apptainer to resolve.
+//   - Relative paths are resolved against imageDir (from --image-dir flag,
+//     made absolute); the name itself must stay below it lexically
+//     (runtimearg.Image refuses ".."). Symlinks inside imageDir are followed
+//     wherever they point: the image dir is the operator's. Without imageDir
+//     a relative path is refused.
 //
-// Non-.sif images are prefixed with "docker://" for registry pulls.
-func ResolveApptainerImage(dockerImage, imageDir string) string {
-	if strings.HasSuffix(dockerImage, ".sif") {
-		if filepath.IsAbs(dockerImage) {
-			return dockerImage
-		}
-		if imageDir != "" {
-			return filepath.Join(imageDir, dockerImage)
-		}
-		return dockerImage
+// Non-.sif images are prefixed with "docker://" for registry pulls. Every
+// reference must pass runtimearg.Image. A missing file is not an error here
+// (the runtime reports it).
+func ResolveApptainerImage(dockerImage, imageDir string) (string, error) {
+	if err := runtimearg.Image(dockerImage); err != nil {
+		return "", err
 	}
-	return "docker://" + dockerImage
+	if !strings.HasSuffix(dockerImage, ".sif") {
+		return "docker://" + dockerImage, nil
+	}
+	if filepath.IsAbs(dockerImage) {
+		return dockerImage, nil
+	}
+	if imageDir == "" {
+		return "", fmt.Errorf("container image %q is a relative .sif path: the worker needs --image-dir to resolve it", dockerImage)
+	}
+	imageDir, err := filepath.Abs(imageDir)
+	if err != nil {
+		return "", fmt.Errorf("container image %q: image dir: %w", dockerImage, err)
+	}
+	return filepath.Join(imageDir, dockerImage), nil
 }
 
 // secretMaskMinLength is the minimum secret value length eligible for
@@ -219,13 +231,9 @@ func (e *Executor) executeLocal(ctx context.Context, opts *Options) (*Result, er
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin %s: %w", stdinPath, err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -307,14 +315,20 @@ func (e *Executor) executeLocal(ctx context.Context, opts *Options) (*Result, er
 	// Move stdout/stderr from temp files to the workDir after command completion.
 	if stdoutCapture != "" && stdoutTempPath != "" {
 		stdoutFile.Close()
-		stdoutFinalPath := filepath.Join(workDir, stdoutCapture)
+		stdoutFinalPath, err := iwdr.LocalDest(workDir, stdoutCapture, "stdout")
+		if err != nil {
+			return nil, err
+		}
 		if err := moveFile(stdoutTempPath, stdoutFinalPath); err != nil {
 			return nil, fmt.Errorf("move stdout file: %w", err)
 		}
 	}
 	if stderrCapture != "" && stderrTempPath != "" {
 		stderrFile.Close()
-		stderrFinalPath := filepath.Join(workDir, stderrCapture)
+		stderrFinalPath, err := iwdr.LocalDest(workDir, stderrCapture, "stderr")
+		if err != nil {
+			return nil, err
+		}
 		if err := moveFile(stderrTempPath, stderrFinalPath); err != nil {
 			return nil, fmt.Errorf("move stderr file: %w", err)
 		}
@@ -454,6 +468,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 			if strings.HasPrefix(hostPath, volumeMountPoint+"/") {
 				continue // Already accessible via the named volume.
 			}
+			// The resolved host path is what gets mounted: check that one.
+			if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
 			// Out-of-volume files: use host path translation.
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
 			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
@@ -534,6 +552,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 		// Mount input files that are outside working directory.
 		mounts := CollectInputMounts(inputs)
 		for containerPath, hostPath := range mounts {
+			// The resolved host path is what gets mounted: check that one.
+			if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
+				return nil, fmt.Errorf("input mount: %w", err)
+			}
 			translatedPath := translateDockerPath(hostPath, opts.DockerHostPathMap)
 			mountArgs, err := dockerBindMount(translatedPath, containerPath, true)
 			if err != nil {
@@ -617,13 +639,9 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin: %w", err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -640,11 +658,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 	stdoutBuf := newTailBuffer(maxLogCapture)
 	var stdoutFile *os.File
 	if stdoutCapture != "" {
-		stdoutPath := filepath.Join(workDir, stdoutCapture)
 		var err error
-		stdoutFile, err = os.Create(stdoutPath)
+		stdoutFile, err = createCapture(workDir, stdoutCapture, "stdout")
 		if err != nil {
-			return nil, fmt.Errorf("create stdout file: %w", err)
+			return nil, err
 		}
 		defer stdoutFile.Close()
 		cmd.Stdout = io.MultiWriter(stdoutFile, stdoutBuf)
@@ -663,11 +680,10 @@ func (e *Executor) executeInDocker(ctx context.Context, opts *Options) (*Result,
 	stderrBuf := newTailBuffer(maxLogCapture)
 	var stderrFile *os.File
 	if stderrCapture != "" {
-		stderrPath := filepath.Join(workDir, stderrCapture)
 		var err error
-		stderrFile, err = os.Create(stderrPath)
+		stderrFile, err = createCapture(workDir, stderrCapture, "stderr")
 		if err != nil {
-			return nil, fmt.Errorf("create stderr file: %w", err)
+			return nil, err
 		}
 		defer stderrFile.Close()
 		cmd.Stderr = io.MultiWriter(stderrFile, stderrBuf)
@@ -822,6 +838,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// Use --mount instead of --bind to handle colons in paths.
 	mounts := CollectInputMounts(inputs)
 	for containerPath, hostPath := range mounts {
+		// The resolved host path is what gets mounted: check that one.
+		if err := CheckInputPath(hostPath, opts.InputRoots); err != nil {
+			return nil, fmt.Errorf("input mount: %w", err)
+		}
 		mountArgs, err := apptainerMount(hostPath, containerPath, "ro")
 		if err != nil {
 			return nil, fmt.Errorf("input mount: %w", err)
@@ -920,11 +940,17 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// path rather than re-resolving, so the verified file is the one run.
 	resolvedImage := opts.ResolvedImage
 	if resolvedImage == "" {
-		resolvedImage = ResolveApptainerImage(dockerImage, opts.ImageDir)
+		var err error
+		if resolvedImage, err = ResolveApptainerImage(dockerImage, opts.ImageDir); err != nil {
+			return nil, err
+		}
 	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
-	if err := runtimearg.Image(resolvedImage); err != nil {
-		return nil, err
+	// The submitted reference passed runtimearg.Image in the resolution; the
+	// resolved path may hold the operator's --image-dir (white space
+	// allowed), so only the option form is refused here.
+	if strings.HasPrefix(resolvedImage, "-") {
+		return nil, fmt.Errorf("container image %q starts with '-'", resolvedImage)
 	}
 	apptainerArgs = append(apptainerArgs, resolvedImage)
 
@@ -958,13 +984,9 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 
 	// Handle stdin.
 	if cmdResult.Stdin != "" {
-		stdinPath := cmdResult.Stdin
-		if !filepath.IsAbs(stdinPath) {
-			stdinPath = filepath.Join(workDir, stdinPath)
-		}
-		stdin, err := os.Open(stdinPath)
+		stdin, err := e.openStdin(workDir, cmdResult.Stdin)
 		if err != nil {
-			return nil, fmt.Errorf("open stdin: %w", err)
+			return nil, err
 		}
 		defer stdin.Close()
 		cmd.Stdin = stdin
@@ -981,11 +1003,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	stdoutBuf := newTailBuffer(maxLogCapture)
 	var stdoutFile *os.File
 	if stdoutCapture != "" {
-		stdoutPath := filepath.Join(workDir, stdoutCapture)
 		var err error
-		stdoutFile, err = os.Create(stdoutPath)
+		stdoutFile, err = createCapture(workDir, stdoutCapture, "stdout")
 		if err != nil {
-			return nil, fmt.Errorf("create stdout file: %w", err)
+			return nil, err
 		}
 		defer stdoutFile.Close()
 		cmd.Stdout = io.MultiWriter(stdoutFile, stdoutBuf)
@@ -1004,11 +1025,10 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	stderrBuf := newTailBuffer(maxLogCapture)
 	var stderrFile *os.File
 	if stderrCapture != "" {
-		stderrPath := filepath.Join(workDir, stderrCapture)
 		var err error
-		stderrFile, err = os.Create(stderrPath)
+		stderrFile, err = createCapture(workDir, stderrCapture, "stderr")
 		if err != nil {
-			return nil, fmt.Errorf("create stderr file: %w", err)
+			return nil, err
 		}
 		defer stderrFile.Close()
 		cmd.Stderr = io.MultiWriter(stderrFile, stderrBuf)

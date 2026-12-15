@@ -439,3 +439,30 @@ func TestBuilder_NoInputBinding(t *testing.T) {
 func boolPtr(b bool) *bool {
 	return &b
 }
+
+// TestBuilder_StreamNamesStayLocal: stdout and stderr name files inside the
+// output directory.
+func TestBuilder_StreamNamesStayLocal(t *testing.T) {
+	tests := []struct {
+		name, stdout, stderr string
+		wantErr              bool
+	}{
+		{"plain names", "out.txt", "err.txt", false},
+		{"subdirectory", "logs/out.txt", "", false},
+		{"expression", "$(inputs.n).txt", "", false},
+		{"parent stdout", "../out.txt", "", true},
+		{"absolute stdout", "/tmp/out.txt", "", true},
+		{"parent stderr", "", "a/../../err.txt", true},
+		{"absolute stderr", "", "/tmp/err.txt", true},
+		{"expression to parent", "$(inputs.n)/../../x", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := &cwl.CommandLineTool{BaseCommand: "true", Stdout: tc.stdout, Stderr: tc.stderr}
+			_, err := NewBuilder(nil).Build(tool, map[string]any{"n": "x"}, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Build error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

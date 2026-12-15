@@ -77,6 +77,10 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// only when gpuShareRefusal finds nothing wrong, else dropped with a
 		// WARN (never a registration error).
 		GPUShare bool `json:"gpu_share"`
+		// Whether the worker runs tools without a container on its host
+		// (--allow-host-tools); optional, absent (an older worker) is
+		// stored as not reported, which CheckoutTask treats as true.
+		HostTools *bool `json:"host_tools"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -181,6 +185,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		RegisteredAt: now,
 		PeerAddr:     peerAddr(r),
 		ServiceMode:  req.ServiceMode,
+		HostTools:    req.HostTools,
 	}
 	// Self-reported capacity; non-positive or above the sane range means "not
 	// reported" (legacy), so per-host claimed sums cannot overflow.
@@ -274,7 +279,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		var err error
 		old, reason, err = s.checkServiceWorkerResume(r.Context(), req.WorkerID, worker, workerAuth, req.Resumable)
 		if err != nil {
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				model.NewInternalError(err.Error()))
 			return
 		}
@@ -287,7 +292,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 			// since is not resumed.
 			res, err := s.store.ResumeServiceWorker(r.Context(), &resumed, old.KeyID)
 			if err != nil {
-				respondError(w, reqID, http.StatusInternalServerError,
+				s.respondInternal(w, r, reqID,
 					model.NewInternalError(err.Error()))
 				return
 			}
@@ -310,7 +315,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 
 	if resume == nil {
 		if err := s.store.CreateWorker(r.Context(), worker); err != nil {
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				model.NewInternalError(err.Error()))
 			return
 		}
@@ -637,7 +642,7 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// current_task write.
 	worker.LastSeen = now
 	if err := s.store.TouchWorker(r.Context(), worker.ID, worker.State, worker.LastSeen, peerAddr(r), usage); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1010,7 +1015,7 @@ func (s *Server) handleWorkerServices(w http.ResponseWriter, r *http.Request) {
 	// One more than the limit tells a cut list from a full one.
 	services, err := s.store.RunningServicesForWorker(r.Context(), worker.ID, model.MaxHeartbeatServices+1)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1062,7 +1067,7 @@ func (s *Server) handleWorkerCheckout(w http.ResponseWriter, r *http.Request) {
 
 	task, err := s.store.CheckoutTask(r.Context(), id, worker.Group, worker.Runtime)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1107,7 +1112,7 @@ func (s *Server) handleWorkerTaskStatus(w http.ResponseWriter, r *http.Request) 
 
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1153,7 +1158,7 @@ func (s *Server) handleWorkerTaskStatus(w http.ResponseWriter, r *http.Request) 
 	// checkout/requeue writes (external_id, started_at — the F-J clobber class).
 	applied, err := s.store.CASTaskState(r.Context(), tid, task.State, newState)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1236,7 +1241,7 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1290,7 +1295,7 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 		if newState == model.TaskStateSkipped && task.ServiceStopRequestedAt == nil {
 			sub, err := s.store.GetSubmission(r.Context(), task.SubmissionID)
 			if err != nil {
-				respondError(w, reqID, http.StatusInternalServerError,
+				s.respondInternal(w, r, reqID,
 					model.NewInternalError(err.Error()))
 				return
 			}
@@ -1356,7 +1361,7 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 	// check above covers the practical, tick-wide races — F-K).
 	applied, err := s.store.TerminalizeTask(r.Context(), task)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1447,7 +1452,7 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		workers, err = s.store.ListWorkers(r.Context())
 	}
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -1504,7 +1509,7 @@ func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id stri
 
 	worker, err := s.store.GetWorker(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return nil, false
 	}
@@ -1533,7 +1538,7 @@ func (s *Server) authorizeWorker(w http.ResponseWriter, r *http.Request, id stri
 	if worker.KeyID == "" && wa.CanJoinGroup(worker.Group) && (!worker.ServiceMode || wa.NamesGroup(worker.Group)) {
 		adopted, err := s.store.AdoptWorkerKey(r.Context(), id, wa.KeyID)
 		if err != nil {
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				model.NewInternalError(err.Error()))
 			return nil, false
 		}

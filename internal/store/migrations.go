@@ -695,6 +695,43 @@ var alterStatements = []struct {
 		column:   "gpu_share",
 		alterSQL: "ALTER TABLE workers ADD COLUMN gpu_share INTEGER NOT NULL DEFAULT 0",
 	},
+	// host_tools: whether the worker runs tools without a container on its
+	// host (1/0); NULL = not reported (an older worker), treated as 1.
+	{
+		table:    "workers",
+		column:   "host_tools",
+		alterSQL: "ALTER TABLE workers ADD COLUMN host_tools INTEGER",
+	},
+	// Queue order (#419). submissions.priority: the admin-set queue priority
+	// of a top-level submission (-100..100), copied to every submission of
+	// its tree. root_submission_id: the top-level ancestor (the row's own id
+	// for a top-level submission), written at insert. On tasks, copied at
+	// insert and kept by every other write except SetSubmissionPriority:
+	// submission_priority (the root's priority) and root_created_at (the
+	// root's created_at), the leading keys of the worker queue order.
+	// '' = not yet backfilled (migrate fills them).
+	{
+		table:    "submissions",
+		column:   "priority",
+		alterSQL: "ALTER TABLE submissions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+	},
+	{
+		table:    "submissions",
+		column:   "root_submission_id",
+		alterSQL: "ALTER TABLE submissions ADD COLUMN root_submission_id TEXT NOT NULL DEFAULT ''",
+		indexSQL: "CREATE INDEX IF NOT EXISTS idx_submissions_root ON submissions(root_submission_id)",
+	},
+	{
+		table:    "tasks",
+		column:   "submission_priority",
+		alterSQL: "ALTER TABLE tasks ADD COLUMN submission_priority INTEGER NOT NULL DEFAULT 0",
+	},
+	{
+		table:    "tasks",
+		column:   "root_created_at",
+		alterSQL: "ALTER TABLE tasks ADD COLUMN root_created_at TEXT NOT NULL DEFAULT ''",
+		indexSQL: "CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(state, executor_type, submission_priority DESC, priority DESC, root_created_at, created_at)",
+	},
 }
 
 // migrate executes all schema DDL statements, alter migrations, and post-migration indexes.
@@ -741,6 +778,18 @@ func migrate(ctx context.Context, db *sqlDB) error {
 		return fmt.Errorf("backfill tasks.is_service: %w", err)
 	}
 
+	// Sessions are keyed by a hash of the session id (hex, never starting
+	// with "sess") and hold an encrypted token. Rows of the earlier form
+	// (the id itself as key, the token in plaintext) are deleted: their
+	// users log in again. Idempotent: no row of the current form matches.
+	if _, err := db.ExecContext(ctx, `DELETE FROM sessions WHERE id LIKE 'sess%'`); err != nil {
+		return fmt.Errorf("delete sessions of the earlier form: %w", err)
+	}
+
+	if err := backfillQueueOrder(ctx, db); err != nil {
+		return err
+	}
+
 	// Label vocabulary table.
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS label_vocabulary (
@@ -759,6 +808,57 @@ func migrate(ctx context.Context, db *sqlDB) error {
 		}
 	}
 
+	return nil
+}
+
+// backfillQueueOrder fills the queue order columns (#419) of rows written
+// before they existed, or by an older server after a downgrade. Idempotent:
+// it runs at every start-up and only touches rows still empty.
+//
+// Submissions: a top-level row is its own root; a child takes its parent's
+// root through the parent task (one nesting level per pass; a child whose
+// parent task or submission is gone becomes its own root); a child's
+// priority is its root's. Tasks: the priority of their submission and the
+// created_at of its root, else (submission gone) their own created_at.
+func backfillQueueOrder(ctx context.Context, db *sqlDB) error {
+	if _, err := db.ExecContext(ctx,
+		`UPDATE submissions SET root_submission_id = id
+		 WHERE root_submission_id = '' AND COALESCE(parent_task_id, '') = ''`); err != nil {
+		return fmt.Errorf("backfill submissions.root_submission_id: %w", err)
+	}
+	parentRoot := `(SELECT p.root_submission_id FROM tasks pt JOIN submissions p ON p.id = pt.submission_id
+	                 WHERE pt.id = submissions.parent_task_id AND p.root_submission_id != '')`
+	for {
+		res, err := db.ExecContext(ctx,
+			`UPDATE submissions SET root_submission_id = `+parentRoot+`
+			 WHERE root_submission_id = '' AND `+parentRoot+` IS NOT NULL`)
+		if err != nil {
+			return fmt.Errorf("backfill child submissions.root_submission_id: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("backfill child submissions.root_submission_id: %w", err)
+		} else if n == 0 {
+			break
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE submissions SET root_submission_id = id WHERE root_submission_id = ''`); err != nil {
+		return fmt.Errorf("backfill orphan submissions.root_submission_id: %w", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE submissions SET priority = (SELECT r.priority FROM submissions r WHERE r.id = submissions.root_submission_id)
+		 WHERE root_submission_id != id
+		   AND priority != (SELECT r.priority FROM submissions r WHERE r.id = submissions.root_submission_id)`); err != nil {
+		return fmt.Errorf("backfill child submissions.priority: %w", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE tasks SET
+		   submission_priority = COALESCE((SELECT sb.priority FROM submissions sb WHERE sb.id = tasks.submission_id), 0),
+		   root_created_at = COALESCE((SELECT r.created_at FROM submissions sb JOIN submissions r ON r.id = sb.root_submission_id
+		                               WHERE sb.id = tasks.submission_id), tasks.created_at)
+		 WHERE root_created_at = ''`); err != nil {
+		return fmt.Errorf("backfill tasks queue order: %w", err)
+	}
 	return nil
 }
 

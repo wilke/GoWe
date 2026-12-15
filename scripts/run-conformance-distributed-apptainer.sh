@@ -232,6 +232,7 @@ for i in $(seq 1 $NUM_WORKERS); do
     ./bin/worker \
         -server "${SERVER_URL}" \
         -runtime apptainer \
+        -allow-host-tools \
         -name "worker-${i}" \
         -workdir "$WORKER_WORKDIR" \
         -stage-out "file://$DATA_DIR" \

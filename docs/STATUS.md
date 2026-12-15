@@ -176,6 +176,8 @@ End-to-end CGA → CodonTree + cgMLST + WG-SNP pipeline. Verified working on H37
 #### Task Priority
 - `priority` field on Task model (higher = checked out sooner)
 - `PUT /api/v1/admin/tasks/{tid}/priority` admin endpoint
+- Worker queue order by top-level submission priority and age, then task priority and age (#419);
+  `PUT /api/v1/admin/submissions/{id}/priority`, `gowe admin set-priority`, UI control for admins
 - `ORDER BY priority DESC, created_at` in checkout
 
 #### Admin UI

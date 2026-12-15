@@ -31,10 +31,11 @@ const (
 
 func loopPtr[T any](v T) *T { return &v }
 
-// loopTask is a legacy task; charged sets the resource charge a charging
-// server attaches at checkout.
+// loopTask is a legacy task in a container (the test runtimes are not the
+// bare one); charged sets the resource charge a charging server attaches at
+// checkout.
 func loopTask(id string, charged bool) *model.Task {
-	task := &model.Task{ID: id, Inputs: map[string]any{"_base_command": []any{"true"}}}
+	task := &model.Task{ID: id, Inputs: map[string]any{"_base_command": []any{"true"}, "_docker_image": "alpine:3"}}
 	if charged {
 		task.ChargedCores = loopPtr(1)
 		task.ChargedRamMB = loopPtr[int64](100)

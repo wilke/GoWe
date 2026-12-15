@@ -259,6 +259,7 @@ for i in $(seq 1 "$NUM_WORKERS"); do
     ./bin/gowe-worker \
         --server "$SERVER_URL" \
         --runtime "$WORKER_RUNTIME" \
+        --allow-host-tools \
         --name "worker-${i}" \
         --workdir "$WORK_DIR/workdir/w${i}" \
         --stage-out "file://$WORK_DIR/uploads" \

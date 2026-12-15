@@ -11,9 +11,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/me/gowe/internal/iwdr"
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
 )
+
+// inputScope is the scope of a task in taskDir whose job has the given
+// File/Directory paths as inputs.
+func inputScope(taskDir string, paths ...string) *iwdr.TaskScope {
+	job := map[string]any{}
+	for i, p := range paths {
+		job[string(rune('a'+i))] = map[string]any{"class": "File", "path": p}
+	}
+	return iwdr.NewTaskScope(taskDir, job, nil)
+}
 
 func quietWorker(t *testing.T) *Worker {
 	t.Helper()
@@ -205,7 +216,9 @@ func TestOutputStager_SymlinkedOutputCopiesContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := staging.NewFileStager("file://" + stage)
-	out := w.newOutputStager(context.Background(), task, st, taskDir).stage(fileObj(link), "").(map[string]any)
+	s := w.newOutputStager(context.Background(), task, st, taskDir)
+	s.scope = inputScope(taskDir, real)
+	out := s.stage(fileObj(link), "").(map[string]any)
 	loc := out["location"].(string)
 	if loc != "file://"+filepath.Join(stage, "t1", "in", "link.txt") {
 		t.Fatalf("location = %s", loc)
@@ -250,6 +263,7 @@ func TestOutputStager_DistinctSourcesSameDestFails(t *testing.T) {
 	writeOut(t, e2, "2")
 	stage := t.TempDir()
 	s := w.newOutputStager(context.Background(), task, staging.NewFileStager("file://"+stage), taskDir)
+	s.scope = inputScope(taskDir, e1, e2)
 	s.stage(fileObj(e1), "")
 	second := s.stage(fileObj(e2), "").(map[string]any)
 	err := s.err()
@@ -319,7 +333,12 @@ func TestOutputStager_OutsideDirectoryUntouched(t *testing.T) {
 		stage := t.TempDir()
 		rec := &recordingStager{inner: staging.NewFileStager("file://" + stage)}
 		dir := map[string]any{"class": "Directory", "path": ext, "location": "file://" + ext, "basename": "run"}
-		out := w.newOutputStager(context.Background(), task, rec, taskDir).stage(dir, "").(map[string]any)
+		s := w.newOutputStager(context.Background(), task, rec, taskDir)
+		s.scope = inputScope(taskDir, ext)
+		out := s.stage(dir, "").(map[string]any)
+		if err := s.err(); err != nil {
+			t.Fatal(err)
+		}
 		if out["location"] != "file://"+ext || out["path"] != ext {
 			t.Fatalf("outside directory rewritten: %v", out)
 		}
@@ -345,7 +364,12 @@ func TestOutputStager_OutsideDirectoryUntouched(t *testing.T) {
 			"listing": []any{map[string]any{"class": "Directory", "path": filepath.Join(ext, "sub"), "basename": "sub",
 				"listing": []any{fileObj(f)}}},
 		}
-		out := w.newOutputStager(context.Background(), task, rec, taskDir).stage(dir, "").(map[string]any)
+		s := w.newOutputStager(context.Background(), task, rec, taskDir)
+		s.scope = inputScope(taskDir, ext)
+		out := s.stage(dir, "").(map[string]any)
+		if err := s.err(); err != nil {
+			t.Fatal(err)
+		}
 		if out["location"] != "file://"+ext {
 			t.Fatalf("outside directory location rewritten: %v", out["location"])
 		}
@@ -383,7 +407,12 @@ func TestOutputStager_SymlinkedDirectoryInsideOutDir(t *testing.T) {
 		stage := t.TempDir()
 		rec := &recordingStager{inner: staging.NewFileStager("file://" + stage)}
 		dir := map[string]any{"class": "Directory", "path": link, "location": "file://" + link, "basename": "db"}
-		out := w.newOutputStager(context.Background(), task, rec, taskDir).stage(dir, "").(map[string]any)
+		s := w.newOutputStager(context.Background(), task, rec, taskDir)
+		s.scope = inputScope(taskDir, ext)
+		out := s.stage(dir, "").(map[string]any)
+		if err := s.err(); err != nil {
+			t.Fatal(err)
+		}
 		if out["location"] != "file://"+link {
 			t.Fatalf("location rewritten: %v", out["location"])
 		}
@@ -537,13 +566,17 @@ func TestExecuteWithCWLTool_StageOutLayoutAndCollision(t *testing.T) {
 	t.Run("collision fails the task and keeps the dir", func(t *testing.T) {
 		w, stage := setup(t)
 		ext := t.TempDir()
-		js := `{"o1":{"class":"File","location":"file://` + ext + `/p/r.txt","path":"` + ext + `/p/r.txt"},"o2":{"class":"File","location":"file://` + ext + `/q/r.txt","path":"` + ext + `/q/r.txt"}}`
-		task := &model.Task{ID: "task_col", Job: map[string]any{}, Tool: treeTool(
-			"mkdir -p "+ext+"/p "+ext+"/q && echo 1 > "+ext+"/p/r.txt && echo 2 > "+ext+"/q/r.txt && printf '%s' '"+js+"' > cwl.output.json",
+		p, q := filepath.Join(ext, "p", "r.txt"), filepath.Join(ext, "q", "r.txt")
+		writeOut(t, p, "1")
+		writeOut(t, q, "2")
+		js := `{"o1":{"class":"File","location":"file://` + p + `","path":"` + p + `"},"o2":{"class":"File","location":"file://` + q + `","path":"` + q + `"}}`
+		tool := treeTool("printf '%s' '"+js+"' > cwl.output.json",
 			map[string]any{
 				"o1": map[string]any{"type": "File"},
 				"o2": map[string]any{"type": "File"},
-			})}
+			})
+		tool["inputs"] = map[string]any{"a": map[string]any{"type": "File"}, "b": map[string]any{"type": "File"}}
+		task := &model.Task{ID: "task_col", Job: map[string]any{"a": fileObj(p), "b": fileObj(q)}, Tool: tool}
 		res := runCWLTask(t, w, task)
 		if res.State != model.TaskStateFailed {
 			t.Fatalf("expected FAILED from collision (state=%q outputs=%v)", res.State, res.Outputs)
@@ -566,9 +599,11 @@ func TestExecuteWithCWLTool_StageOutLayoutAndCollision(t *testing.T) {
 		run := filepath.Join(ext, "run")
 		writeOut(t, filepath.Join(run, "s1_R1.fastq.gz"), "many GB")
 		js := `{"run_dir":{"class":"Directory","location":"file://` + run + `","path":"` + run + `","basename":"run"}}`
-		task := &model.Task{ID: "task_pt", Job: map[string]any{}, Tool: treeTool(
-			"printf '%s' '"+js+"' > cwl.output.json",
-			map[string]any{"run_dir": map[string]any{"type": "Directory"}})}
+		tool := treeTool("printf '%s' '"+js+"' > cwl.output.json",
+			map[string]any{"run_dir": map[string]any{"type": "Directory"}})
+		tool["inputs"] = map[string]any{"run": map[string]any{"type": "Directory"}}
+		task := &model.Task{ID: "task_pt", Tool: tool, Job: map[string]any{"run": map[string]any{
+			"class": "Directory", "path": run, "location": "file://" + run, "basename": "run"}}}
 		res := runCWLTask(t, w, task)
 		if res.State != model.TaskStateSuccess {
 			t.Fatalf("state=%q stderr=%q", res.State, res.Stderr)

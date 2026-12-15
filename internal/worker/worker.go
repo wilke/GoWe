@@ -56,6 +56,7 @@ type Worker struct {
 	inputPathMap      map[string]string        // Input path mapping for host->container translation
 	extraBinds        []toolexec.ExtraBind     // Extra bind mounts for containers
 	datasets          map[string]string        // Merged dataset map: ID → host path
+	inputRoots        []string                 // Allow-list for local job inputs (workerInputRoots); nil = none
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
@@ -70,6 +71,7 @@ type Worker struct {
 	keptMu            sync.Mutex               // Serializes the kept-dir sweep with archiving/creating a task dir
 	wdLock            *workDirLock             // Owner or sharer flock on the workdir (workdirlock.go; nil: none, no sweep)
 	inheritHostEnv    bool                     // Degraded: local/bare tools inherit the full worker env
+	allowHostTools    bool                     // Tools without a container may run on the host (--allow-host-tools)
 	noContainall      bool                     // Degraded: apptainer runs without --containall
 	serviceMode       bool                     // --service-mode: runs gowe:Service tasks only (service.go)
 	advertiseHost     string                   // Host reported in service statuses (--advertise-host)
@@ -133,6 +135,12 @@ type Config struct {
 	// Additive with auto-discovered datasets from PreStageDir.
 	Datasets map[string]string
 
+	// InputRoots are directories local job inputs may come from besides
+	// the work, stage-out, pre-stage, dataset and extra-bind directories
+	// (--input-root, repeatable; see workerInputRoots). None: local inputs
+	// are not confined.
+	InputRoots []string
+
 	// Secrets are environment variables injected into every container.
 	// Never sent to the server or stored in task data.
 	Secrets map[string]string
@@ -179,6 +187,12 @@ type Config struct {
 	// apptainer invocations. Degraded mode; reported in the registration
 	// labels.
 	ApptainerNoContainall bool
+
+	// AllowHostTools lets tools without a container run directly on the
+	// worker host as the worker's user (--allow-host-tools). Without it such
+	// a task is reported FAILED before anything is staged or run. Reported
+	// at registration (host_tools) and in the registration labels.
+	AllowHostTools bool
 
 	// WorkspaceStager enables the ws:// workspace stager for BV-BRC.
 	WorkspaceStager bool
@@ -369,6 +383,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		UploadPath:     cfg.Stager.HTTP.UploadPath,
 
 		StagingTokenHosts: cfg.Stager.HTTP.StagingTokenHosts,
+		DenyPrivate:       cfg.Stager.HTTP.DenyPrivate,
+		ApprovedHosts:     cfg.Stager.Shock.Hosts,
 		Logger:            logger,
 	}
 
@@ -480,6 +496,11 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		logger.Info("registered datasets", "datasets", datasets)
 	}
 
+	inputRoots, err := workerInputRoots(cfg, extraBinds, datasets, logger)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Worker{
 		client:            client,
 		runtime:           rt,
@@ -506,11 +527,13 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		inputPathMap:      cfg.InputPathMap,
 		extraBinds:        extraBinds,
 		datasets:          datasets,
+		inputRoots:        inputRoots,
 		secrets:           cfg.Secrets,
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
 		keptTaskDirTTL:    cfg.KeptTaskDirTTL,
 		inheritHostEnv:    cfg.InheritHostEnv,
+		allowHostTools:    cfg.AllowHostTools,
 		noContainall:      cfg.ApptainerNoContainall,
 		active:            newActiveTaskSet(),
 		concurrency:       slots,
@@ -662,6 +685,12 @@ func degradedLabels(cfg Config) map[string]string {
 		}
 		labels["apptainer_containall"] = "false"
 	}
+	if cfg.AllowHostTools {
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels["host_tools"] = "true"
+	}
 	return labels
 }
 
@@ -733,6 +762,7 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	}
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
+	regOpts.HostTools = w.allowHostTools
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
 		regOpts.Resumable = true
@@ -1179,6 +1209,13 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		}
 	}
 
+	// A tool without a container would run on this host as the worker's
+	// user: only with --allow-host-tools.
+	if err := w.hostToolRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
+
 	// GPU access for this task: the worker's static config, or devices of its
 	// own (possibly after a wait), or none.
 	gpu, err := w.taskGPU(runCtx, task, hold)
@@ -1227,6 +1264,33 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// Legacy path: use _base_command from task.Inputs (legacyTaskRefusal
 	// checked its shape before anything ran).
 	return w.executeLegacy(runCtx, task, taskDir, gpu, releaseGPU)
+}
+
+// hostToolRefusal returns why a task is not run, or nil: without
+// --allow-host-tools, a task that would run directly on the worker host,
+// that is one that does not run in a container by the rule the server's
+// checkout applies (model.Task.RunsInContainer: a tool with a
+// DockerRequirement, a legacy task with a _docker_image input) or that the
+// worker has no container runtime for. A gowe:Execution.docker_image hint
+// alone does not put a tool in a container on a worker, so it does not
+// count. Services always run in a container (executeService checks the
+// image).
+func (w *Worker) hostToolRefusal(task *model.Task) error {
+	if w.allowHostTools || w.serviceMode {
+		return nil
+	}
+	if task.RunsInContainer() {
+		if task.HasTool() {
+			if w.containerRuntime == "docker" || w.containerRuntime == "apptainer" {
+				return nil
+			}
+		} else if _, bare := w.runtime.(*BareRuntime); !bare {
+			return nil
+		}
+	}
+	return errors.New("this worker runs tools only in a container: the tool declares no DockerRequirement " +
+		"(or the worker has no container runtime), so it would run directly on the worker host; " +
+		"a worker started with --allow-host-tools runs such tools")
 }
 
 // legacyTaskRefusal returns why a task without a tool is not run, or nil:
@@ -1755,15 +1819,15 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageOutStart := time.Now()
 	stagedOutputs := make(map[string]any)
 	walker := w.newOutputStager(ctx, task, outStager, taskDir)
-	// Under a shock:// destination every refusal (an output outside the
-	// task's own directories, a name collision) is found before the first
-	// upload, and nothing is uploaded after one; a Directory without a
-	// listing gets one.
-	if walker.shockDest {
-		walker.precheckShock(result.Outputs, "")
-	}
+	walker.scope = result.Scope
+	// Every refusal is found before the first stage-out, and nothing is
+	// staged out after one: an output outside the task's own directories
+	// (under a destination other than shock:// also allowed: an input of
+	// the job), and under a shock:// destination a name collision; there a
+	// Directory without a listing gets one.
+	walker.precheck(result.Outputs)
 	for outputID, output := range result.Outputs {
-		if walker.shockDest && walker.err() != nil {
+		if walker.err() != nil {
 			stagedOutputs[outputID] = output
 			continue
 		}
@@ -1883,8 +1947,16 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 
 	// Rematerialize file literals in job inputs if paths don't exist locally.
+	// With input roots, job paths must be absolute (toolexec.CheckJobInputs),
+	// so literals go below the absolute task dir even with a relative --workdir.
+	literalBase := taskDir
+	if len(w.inputRoots) > 0 {
+		if abs, err := filepath.Abs(taskDir); err == nil {
+			literalBase = abs
+		}
+	}
 	for k, v := range task.Job {
-		if rematerialized, err := fileliteral.RematerializeRecursive(v, taskDir); err != nil {
+		if rematerialized, err := fileliteral.RematerializeRecursive(v, literalBase); err != nil {
 			w.logger.Warn("rematerialize file literal", "input", k, "error", err)
 		} else {
 			task.Job[k] = rematerialized
@@ -1907,6 +1979,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		ResolveSecondary:      task.StepInstanceID == "",
 		RemoveDefaultListings: true,
 		ExtraBinds:            w.extraBinds,
+		InputRoots:            w.inputRoots,
 		SecretEnvVars:         w.secrets,
 		EnvVars:               w.envVars,
 		InheritHostEnv:        w.inheritHostEnv,
@@ -1979,6 +2052,14 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		w.logger.Debug("remapped input paths", "path_map", w.inputPathMap)
 	}
 
+	// Local inputs must lie below the worker's input roots (when set)
+	// before stage-in reads or links any of them.
+	for k, v := range job {
+		if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+			return nil, err
+		}
+	}
+
 	// Stage-in remote files (worker owns this step).
 	stager := w.stager
 	if task.RuntimeHints != nil && task.RuntimeHints.StagerOverrides != nil {
@@ -1996,6 +2077,12 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		// Workflow-level secondaryFiles the server could not look up.
 		if err := resolveJobSecondaryFiles(job, task.RuntimeHints.SecondaryFilesInputs, cfg.CWLDir); err != nil {
 			return nil, err
+		}
+		// The companions just resolved, before loadContents reads any file.
+		for k, v := range job {
+			if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := loadJobContents(job, loadIDs, cfg.CWLDir); err != nil {

@@ -42,11 +42,20 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 			return nil, fmt.Errorf("parse cwl.output.json: %w", err)
 		}
 		// Process File/Directory objects to resolve paths and add metadata.
-		processOutputObjects(outputs, workDir)
+		if err := e.processOutputObjects(outputs, workDir); err != nil {
+			return nil, err
+		}
+		if err := e.checkOutputs(outputs, workDir); err != nil {
+			return nil, err
+		}
 		// A hand-written cwl.output.json can declare a basename that
 		// disagrees with the file it names on disk; honor basename (#212).
 		if err := cwloutput.NormalizeOutputFiles(outputs, workDir); err != nil {
 			return nil, fmt.Errorf("normalize output file basenames: %w", err)
+		}
+		// Check again what the renames left.
+		if err := e.checkOutputs(outputs, workDir); err != nil {
+			return nil, err
 		}
 		return outputs, nil
 	}
@@ -69,6 +78,9 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 				}
 			}
 			stdoutPath := filepath.Join(workDir, stdoutFile)
+			if err := e.refuse("stdout file", stdoutPath); err != nil {
+				return nil, fmt.Errorf("output %s: %w", outputID, err)
+			}
 			if fileInfo, err := os.Stat(stdoutPath); err == nil && !fileInfo.IsDir() {
 				fileObj, err := createFileObject(stdoutPath, false)
 				if err != nil {
@@ -96,6 +108,9 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 				}
 			}
 			stderrPath := filepath.Join(workDir, stderrFile)
+			if err := e.refuse("stderr file", stderrPath); err != nil {
+				return nil, fmt.Errorf("output %s: %w", outputID, err)
+			}
 			if fileInfo, err := os.Stat(stderrPath); err == nil && !fileInfo.IsDir() {
 				fileObj, err := createFileObject(stderrPath, false)
 				if err != nil {
@@ -123,6 +138,15 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 					for fieldName, fieldValue := range recordMap {
 						if fileMap, ok := fieldValue.(map[string]any); ok {
 							if class, _ := fileMap["class"].(string); class == "File" {
+								p, err := e.checkObject(fileMap, workDir)
+								if err != nil {
+									return nil, fmt.Errorf("output %s: %w", outputID, err)
+								}
+								if p != "" {
+									// Read the path checked (a relative
+									// one is taken in workDir).
+									fileMap["path"] = p
+								}
 								processedFile, err := processOutputFileObject(fileMap)
 								if err == nil {
 									recordMap[fieldName] = processedFile
@@ -164,12 +188,21 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 
 		// Add secondaryFiles to collected output.
 		if len(output.SecondaryFiles) > 0 {
-			collected = e.addSecondaryFilesToOutput(collected, output.SecondaryFiles, workDir, inputs)
+			collected, err = e.addSecondaryFilesToOutput(collected, output.SecondaryFiles, workDir, inputs)
+			if err != nil {
+				return nil, fmt.Errorf("output %s: %w", outputID, err)
+			}
 		}
 
 		// Apply format to collected File objects.
 		applyFormatToOutput(collected, output.Format, inputs, namespaces)
 		outputs[outputID] = collected
+	}
+
+	// Every collected File/Directory must resolve inside the task's
+	// directories or to an input of the job (outputEval results included).
+	if err := e.checkOutputs(outputs, workDir); err != nil {
+		return nil, err
 	}
 
 	// outputEval may have mutated a File's basename in memory without the
@@ -180,6 +213,10 @@ func (e *Executor) collectOutputs(tool *cwl.CommandLineTool, workDir string, inp
 	// never renamed.
 	if err := cwloutput.NormalizeOutputFiles(outputs, workDir); err != nil {
 		return nil, fmt.Errorf("normalize output file basenames: %w", err)
+	}
+	// Check again what the renames left.
+	if err := e.checkOutputs(outputs, workDir); err != nil {
+		return nil, err
 	}
 
 	return outputs, nil
@@ -202,7 +239,10 @@ func (e *Executor) collectRecordOutput(fields []cwl.OutputRecordField, workDir s
 
 		// Add secondaryFiles to collected File objects.
 		if len(field.SecondaryFiles) > 0 {
-			collected = e.addSecondaryFilesToOutput(collected, field.SecondaryFiles, workDir, inputs)
+			collected, err = e.addSecondaryFilesToOutput(collected, field.SecondaryFiles, workDir, inputs)
+			if err != nil {
+				return nil, fmt.Errorf("field %s: %w", field.Name, err)
+			}
 		}
 
 		// Apply format to collected File objects.
@@ -217,41 +257,51 @@ func (e *Executor) collectRecordOutput(fields []cwl.OutputRecordField, workDir s
 }
 
 // addSecondaryFilesToOutput adds secondary files to File objects in the output.
-func (e *Executor) addSecondaryFilesToOutput(output any, schemas []cwl.SecondaryFileSchema, workDir string, inputs map[string]any) any {
+func (e *Executor) addSecondaryFilesToOutput(output any, schemas []cwl.SecondaryFileSchema, workDir string, inputs map[string]any) (any, error) {
 	switch v := output.(type) {
 	case map[string]any:
 		if class, ok := v["class"].(string); ok && class == "File" {
 			// Add secondary files to this File object.
-			e.addSecondaryFiles(v, schemas, workDir, inputs)
+			if err := e.addSecondaryFiles(v, schemas, workDir, inputs); err != nil {
+				return nil, err
+			}
 		}
-		return v
+		return v, nil
 
 	case []map[string]any:
 		// Process each File object in the array.
 		for _, item := range v {
 			if class, ok := item["class"].(string); ok && class == "File" {
-				e.addSecondaryFiles(item, schemas, workDir, inputs)
+				if err := e.addSecondaryFiles(item, schemas, workDir, inputs); err != nil {
+					return nil, err
+				}
 			}
 		}
-		return v
+		return v, nil
 
 	case []any:
 		// Process each item in the array.
 		for i, item := range v {
-			v[i] = e.addSecondaryFilesToOutput(item, schemas, workDir, inputs)
+			r, err := e.addSecondaryFilesToOutput(item, schemas, workDir, inputs)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = r
 		}
-		return v
+		return v, nil
 
 	default:
-		return output
+		return output, nil
 	}
 }
 
-// addSecondaryFiles adds secondary files to a File object.
-func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.SecondaryFileSchema, workDir string, inputs map[string]any) {
+// addSecondaryFiles adds secondary files to a File object. A secondary file
+// that resolves outside the task's directories and the job's inputs is an
+// error; a missing one is skipped.
+func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.SecondaryFileSchema, workDir string, inputs map[string]any) error {
 	path, ok := fileObj["path"].(string)
 	if !ok {
-		return
+		return nil
 	}
 
 	var secondaryFiles []any
@@ -281,6 +331,9 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 				if sfr.path == "" {
 					continue
 				}
+				if err := e.refuse("secondary file", sfr.path); err != nil {
+					return err
+				}
 
 				// Check if secondary file/directory exists.
 				info, err := os.Stat(sfr.path)
@@ -291,7 +344,7 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 				// Create File or Directory object.
 				var secObj map[string]any
 				if info.IsDir() {
-					secObj, err = createDirectoryObject(sfr.path)
+					secObj, err = e.createDirectoryObject(sfr.path)
 				} else {
 					secObj, err = createFileObject(sfr.path, false)
 				}
@@ -349,6 +402,9 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 			if secondaryPath == "" {
 				continue
 			}
+			if err := e.refuse("secondary file", secondaryPath); err != nil {
+				return err
+			}
 
 			// Check if secondary file/directory exists.
 			info, err := os.Stat(secondaryPath)
@@ -359,7 +415,7 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 			// Create File or Directory object.
 			var secObj map[string]any
 			if info.IsDir() {
-				secObj, err = createDirectoryObject(secondaryPath)
+				secObj, err = e.createDirectoryObject(secondaryPath)
 			} else {
 				secObj, err = createFileObject(secondaryPath, false)
 			}
@@ -373,6 +429,7 @@ func (e *Executor) addSecondaryFiles(fileObj map[string]any, schemas []cwl.Secon
 	if len(secondaryFiles) > 0 {
 		fileObj["secondaryFiles"] = secondaryFiles
 	}
+	return nil
 }
 
 // secondaryFileResult represents a secondary file from an expression result.
@@ -505,6 +562,13 @@ func (e *Executor) collectOutputBinding(binding *cwl.OutputBinding, outputType a
 				}
 			}
 
+			// Worker and server executors: a match must resolve inside the
+			// task's directories or to an input of the job (e.g. not through
+			// a directory link the tool made).
+			if err := e.refuse("match", match); err != nil {
+				return nil, fmt.Errorf("output glob %q: %w", pattern, err)
+			}
+
 			info, statErr := os.Stat(match)
 			if statErr != nil {
 				return nil, statErr
@@ -529,7 +593,7 @@ func (e *Executor) collectOutputBinding(binding *cwl.OutputBinding, outputType a
 				if loadListing == "" {
 					loadListing = "deep_listing" // Default to deep_listing for directories.
 				}
-				obj, err = createDirectoryObjectWithListing(match, loadListing)
+				obj, err = e.createDirectoryObjectWithListing(match, loadListing)
 			} else {
 				obj, err = createFileObject(match, binding.LoadContents)
 			}
@@ -773,40 +837,55 @@ func loadFileContents(path string) (string, error) {
 
 // processOutputObjects recursively processes File/Directory objects in outputs
 // to resolve relative paths and add metadata (checksum, size, etc.).
-func processOutputObjects(outputs map[string]any, workDir string) {
+// A File that resolves outside the task's directories and the job's inputs
+// is an error (before anything is read from it).
+func (e *Executor) processOutputObjects(outputs map[string]any, workDir string) error {
 	for k, v := range outputs {
-		outputs[k] = processOutputValue(v, workDir)
+		r, err := e.processOutputValue(v, workDir)
+		if err != nil {
+			return fmt.Errorf("output %s: %w", k, err)
+		}
+		outputs[k] = r
 	}
+	return nil
 }
 
 // processOutputValue processes a single output value recursively.
-func processOutputValue(v any, workDir string) any {
+func (e *Executor) processOutputValue(v any, workDir string) (any, error) {
 	switch val := v.(type) {
 	case map[string]any:
 		if class, ok := val["class"].(string); ok && class == "File" {
-			return processFileOutput(val, workDir)
+			return e.processFileOutput(val, workDir)
 		}
 		if class, ok := val["class"].(string); ok && class == "Directory" {
-			return processDirectoryOutput(val, workDir)
+			return processDirectoryOutput(val, workDir), nil
 		}
 		// Recursively process nested maps.
 		for k, item := range val {
-			val[k] = processOutputValue(item, workDir)
+			r, err := e.processOutputValue(item, workDir)
+			if err != nil {
+				return nil, err
+			}
+			val[k] = r
 		}
-		return val
+		return val, nil
 	case []any:
 		for i, item := range val {
-			val[i] = processOutputValue(item, workDir)
+			r, err := e.processOutputValue(item, workDir)
+			if err != nil {
+				return nil, err
+			}
+			val[i] = r
 		}
-		return val
+		return val, nil
 	default:
-		return v
+		return v, nil
 	}
 }
 
 // processFileOutput processes a File object from cwl.output.json.
 // Resolves relative paths and adds metadata.
-func processFileOutput(obj map[string]any, workDir string) map[string]any {
+func (e *Executor) processFileOutput(obj map[string]any, workDir string) (map[string]any, error) {
 	// Translate container paths to host paths.
 	// Standard CWL container working directory is /var/spool/cwl.
 	containerWorkDir := "/var/spool/cwl"
@@ -856,13 +935,16 @@ func processFileOutput(obj map[string]any, workDir string) map[string]any {
 	}
 
 	if path == "" {
-		return obj
+		return obj, nil
+	}
+	if err := e.refuse("File", path); err != nil {
+		return nil, err
 	}
 
 	// Add file metadata if not present.
 	info, err := os.Stat(path)
 	if err != nil {
-		return obj
+		return obj, nil
 	}
 
 	if _, hasSize := obj["size"]; !hasSize {
@@ -880,7 +962,7 @@ func processFileOutput(obj map[string]any, workDir string) map[string]any {
 		obj["basename"] = filepath.Base(path)
 	}
 
-	return obj
+	return obj, nil
 }
 
 // processDirectoryOutput processes a Directory object from cwl.output.json.
@@ -932,12 +1014,14 @@ func processDirectoryOutput(obj map[string]any, workDir string) map[string]any {
 // - "no_listing" or "": don't include listing
 // - "shallow_listing": include only immediate children without recursive directory listings
 // - "deep_listing": include full recursive listing
-func createDirectoryObject(path string) (map[string]any, error) {
-	return createDirectoryObjectWithListing(path, "deep_listing")
+func (e *Executor) createDirectoryObject(path string) (map[string]any, error) {
+	return e.createDirectoryObjectWithListing(path, "deep_listing")
 }
 
 // createDirectoryObjectWithListing creates a CWL Directory object with specified loadListing behavior.
-func createDirectoryObjectWithListing(path string, loadListing string) (map[string]any, error) {
+// A listing entry that resolves outside the task's directories and the job's
+// inputs is an error (before it is read).
+func (e *Executor) createDirectoryObjectWithListing(path string, loadListing string) (map[string]any, error) {
 	absPath, _ := filepath.Abs(path)
 	basename := filepath.Base(path)
 
@@ -962,15 +1046,18 @@ func createDirectoryObjectWithListing(path string, loadListing string) (map[stri
 	var listing []map[string]any
 	for _, entry := range entries {
 		entryPath := filepath.Join(path, entry.Name())
+		if err := e.refuse("Directory listing entry", entryPath); err != nil {
+			return nil, err
+		}
 		if entry.IsDir() {
 			var dirObj map[string]any
 			var err error
 			if loadListing == "deep_listing" {
 				// Recursive listing for deep_listing.
-				dirObj, err = createDirectoryObjectWithListing(entryPath, loadListing)
+				dirObj, err = e.createDirectoryObjectWithListing(entryPath, loadListing)
 			} else {
 				// shallow_listing: don't recurse into subdirectories.
-				dirObj, err = createDirectoryObjectWithListing(entryPath, "no_listing")
+				dirObj, err = e.createDirectoryObjectWithListing(entryPath, "no_listing")
 			}
 			if err == nil {
 				listing = append(listing, dirObj)

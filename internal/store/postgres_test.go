@@ -136,7 +136,7 @@ func TestPostgresDialect_Fragments(t *testing.T) {
 }
 
 func TestPostgresDialect_JSONPathRejectsUnsafePaths(t *testing.T) {
-	for _, path := range []string{"", ".", "a..b", ".a", "a.", "A", "a-b", "a'b", "a b", "a,b", "a}b", "a\"b"} {
+	for _, path := range []string{"", ".", "a..b", ".a", "a.", "Ä", "a-b", "a'b", "a b", "a,b", "a}b", "a\"b"} {
 		t.Run(fmt.Sprintf("%q", path), func(t *testing.T) {
 			defer func() {
 				if recover() == nil {
@@ -147,6 +147,9 @@ func TestPostgresDialect_JSONPathRejectsUnsafePaths(t *testing.T) {
 		})
 	}
 	if got := pgJSONPath("stager_overrides.http_credential"); got != `'{stager_overrides,http_credential}'` {
+		t.Errorf("pgJSONPath = %s", got)
+	}
+	if got := pgJSONPath("requirements.DockerRequirement"); got != `'{requirements,DockerRequirement}'` {
 		t.Errorf("pgJSONPath = %s", got)
 	}
 }
@@ -618,6 +621,33 @@ func TestPostgres_CheckoutToleratesNonObjectHints(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		if _, err := st.CheckoutTask(ctx, "wrk_pg", "", model.RuntimeNone); err != nil {
 			t.Fatalf("checkout #%d: %v", i+1, err)
+		}
+	}
+}
+
+// The checkout's container predicate renders for both dialects without a
+// database (a path the PostgreSQL dialect refuses panics at render time).
+func TestRunsInContainerSQL_Dialects(t *testing.T) {
+	for _, tc := range []struct {
+		d    dialect
+		want []string
+	}{
+		{sqliteDialect{}, []string{
+			`json_type(tool, '$.requirements.DockerRequirement') IS NOT NULL`,
+			`json_type(tool, '$.hints.DockerRequirement') IS NOT NULL`,
+			`json_extract(inputs,'$._docker_image')`,
+		}},
+		{postgresDialect{}, []string{
+			`(CASE WHEN tool IS JSON OBJECT THEN tool::json #> '{requirements,DockerRequirement}' IS NOT NULL END)`,
+			`(CASE WHEN tool IS JSON OBJECT THEN tool::json #> '{hints,DockerRequirement}' IS NOT NULL END)`,
+			`(CASE WHEN inputs IS JSON OBJECT THEN inputs::json #>> '{_docker_image}' END)`,
+		}},
+	} {
+		got := runsInContainerSQL(tc.d)
+		for _, w := range tc.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%T: %s\nmissing %s", tc.d, got, w)
+			}
 		}
 	}
 }

@@ -441,6 +441,23 @@ receives it. A Task is eligible for a worker only if:
 - dataset affinity is satisfied: every `prestage` dataset id is advertised by the worker;
   `cache` dataset matches are preferred but not required.
 
+Among the eligible Tasks a batch worker MUST be offered them in **queue order** (#419): the
+priority of the Task's top-level submission (`submissions.priority`, -100..100, default 0,
+higher first), then the Task's own priority (higher first), then the creation time of the
+top-level submission (older first), then the Task's creation time (older first). A
+sub-workflow child submission takes the place and the priority of its top-level ancestor, so
+every task of one user-visible submission shares one position. The keys are stored on the
+task row at insert (`tasks.submission_priority`, `tasks.root_created_at`; the root on
+`submissions.root_submission_id`), never computed by walking the parent chain at checkout.
+Within the first eligible tasks in that order a GPU worker prefers GPU tasks, and among tasks
+of the same queue rank (equal on every key but the task's own age) the best `cache` dataset
+match wins; otherwise the first in queue order is taken. The hold rule's "behind the waiting
+task" uses the same order. A service-mode worker keeps the order by task priority, then task
+age. Only a server admin MAY change a submission's priority, and only on a top-level
+submission (`PUT /api/v1/admin/submissions/{id}/priority`); the change applies to its tasks
+not yet handed out (and its sub-workflow submissions), never interrupts running tasks, and is
+logged with the actor, the old and the new value.
+
 ### 9.3 Liveness and recovery
 
 The scheduler MUST treat a worker as dead after missed heartbeats and MUST return its
@@ -511,9 +528,11 @@ When the server stages on behalf of a run (`cmd/server`):
   post-stage outputs to a BV-BRC Workspace on the server (§7 phases 1.5 / 5.5). Empty =
   passthrough to workers.
 - `--upload-backend shock|s3|local` selects the file-upload proxy backend, configured by:
-  - Shock — `--upload-shock-host`, `--upload-shock-http`, `--upload-shock-token`.
+  - Shock — `--upload-shock-host`, `--upload-shock-http`, `--upload-shock-token-file` (the argv form
+    `--upload-shock-token` is deprecated: start-up WARN, refused from the next release).
   - S3 — `--upload-s3-endpoint`, `--upload-s3-region`, `--upload-s3-bucket`, `--upload-s3-prefix`,
-    `--upload-s3-access-key`, `--upload-s3-secret-key`, `--upload-s3-path-style`, `--upload-s3-disable-ssl`.
+    `--upload-s3-access-key`, `--upload-s3-secret-key-file` (argv `--upload-s3-secret-key` deprecated likewise),
+    `--upload-s3-path-style`, `--upload-s3-disable-ssl`.
   - Local — `--upload-local-dir`; `--upload-download-dirs` allow-lists download roots.
 
 ### 10.4 Worker-side stage-in
@@ -603,7 +622,7 @@ middleware; worker endpoints via `X-Worker-Key`; admin endpoints require the adm
 | Services | `GET /services[?all=true&label=k:v&limit=N]` — long-running `gowe:Service` tasks with their endpoint, GPUs, charges, worker and a scrubbed reason (≤ 300 characters); admins see all, other signed-in callers those of their own submissions and of the worker groups they manage, anonymous `401` |
 | BV-BRC proxy | `GET /apps`, `GET /apps/{id}`, `GET /apps/{id}/cwl-tool`, `GET /workspace`, file up/download |
 | Streaming | `GET /sse/submissions/{id}` (server-sent events) |
-| Admin | `GET /admin/tasks/active`, `PUT /admin/tasks/{tid}/priority`, `POST /admin/submissions/{id}/verify-outputs`, `POST /admin/submissions/{id}/redeliver[?dry_run=true]` (§10.6, §13.5), worker-key, user/role and label management |
+| Admin | `GET /admin/tasks/active`, `PUT /admin/tasks/{tid}/priority`, `PUT /admin/submissions/{id}/priority` (§9.2), `POST /admin/submissions/{id}/verify-outputs`, `POST /admin/submissions/{id}/redeliver[?dry_run=true]` (§10.6, §13.5), worker-key, user/role and label management |
 | Metrics | `GET /metrics` (Prometheus text format) — **NOT** part of `/api/v1` and **NOT** served by the main listener: it runs on its own `http.Server` bound to `--metrics-addr` (default `""` = disabled), with no auth middleware and no request logging. Task queue/run/staging duration histograms, submission wall-time histograms, per-tick scheduler phase histograms, retry/failure/skip counters, and task/submission/worker/queue-depth gauges. The `workflow`/`step` labels are user-authored and cardinality-capped (default 200 distinct values, overflow → `_other`); `--metrics-workflow-label=false` drops the workflow label to `_all` entirely. |
 
 The full route table is defined in `internal/server/`.
@@ -715,7 +734,7 @@ external providers — GoWe stores no user passwords. Rationale for the auth mod
   Otherwise the token is **never** placed in a tool environment. The server option
   `--token-blessing=dev` (default `enforce`) additionally grants the token to an *unblessed*
   requesting tool, pinning the image digest server-side from `--dev-image-dir`; it is announced
-  loudly (WARN on every grant, `token_blessing: "dev"` in `/api/v1/health`, a UI banner, a
+  loudly (WARN on every grant, `token_blessing: "dev"` in `/api/v1/health` for authenticated callers, a UI banner, a
   warning on the submission response) and relaxes nothing else.
 - Staging credential. Separately from injection, a worker task carries the submitter's token as
   an HTTP credential **only so the worker can stage data**, and only when needed, in both

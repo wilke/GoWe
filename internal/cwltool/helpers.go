@@ -13,6 +13,7 @@ import (
 	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/secondaryfiles"
+	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/staging"
 )
@@ -22,13 +23,15 @@ import (
 // Only inputs declared in the tool's inputs are included; undeclared inputs are ignored.
 // Also processes loadContents for File inputs (with 64KB limit).
 func MergeToolDefaults(tool *cwl.CommandLineTool, inputs map[string]any, cwlDir string) (map[string]any, error) {
-	return mergeToolDefaults(tool, inputs, cwlDir, "")
+	return mergeToolDefaults(tool, inputs, cwlDir, "", nil)
 }
 
 // mergeToolDefaults is MergeToolDefaults materializing file-literal defaults
 // under literalDir (empty = the shared $TMPDIR/cwl-literals, see
-// Config.LiteralDir).
-func mergeToolDefaults(tool *cwl.CommandLineTool, inputs map[string]any, cwlDir, literalDir string) (map[string]any, error) {
+// Config.LiteralDir). With inputRoots (Config.InputRoots), every merged
+// value, tool defaults included, must pass toolexec.CheckLocalInputs before
+// loadContents reads it and before anything stages it.
+func mergeToolDefaults(tool *cwl.CommandLineTool, inputs map[string]any, cwlDir, literalDir string, inputRoots []string) (map[string]any, error) {
 	merged := make(map[string]any)
 
 	// First pass: Merge all input values without validation.
@@ -41,6 +44,10 @@ func mergeToolDefaults(tool *cwl.CommandLineTool, inputs map[string]any, cwlDir,
 		} else if v, exists := inputs[inputID]; exists {
 			// Explicitly provided null with no default - keep null.
 			val = v
+		}
+
+		if err := toolexec.CheckLocalInputs(inputID, val, inputRoots, cwlDir); err != nil {
+			return nil, err
 		}
 
 		// Process loadContents for File inputs (with 64KB limit).

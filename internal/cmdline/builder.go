@@ -4,6 +4,7 @@ package cmdline
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -263,6 +264,9 @@ func (b *Builder) BuildWithOptions(tool *cwl.CommandLineTool, inputs map[string]
 		if err != nil {
 			return nil, fmt.Errorf("stdout: %w", err)
 		}
+		if stdout != "" && !filepath.IsLocal(stdout) {
+			return nil, fmt.Errorf("stdout %q must be a relative file name inside the output directory", stdout)
+		}
 		result.Stdout = stdout
 	}
 
@@ -270,6 +274,9 @@ func (b *Builder) BuildWithOptions(tool *cwl.CommandLineTool, inputs map[string]
 		stderr, err := b.evaluator.EvaluateString(tool.Stderr, ctx)
 		if err != nil {
 			return nil, fmt.Errorf("stderr: %w", err)
+		}
+		if stderr != "" && !filepath.IsLocal(stderr) {
+			return nil, fmt.Errorf("stderr %q must be a relative file name inside the output directory", stderr)
 		}
 		result.Stderr = stderr
 	}

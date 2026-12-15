@@ -286,6 +286,7 @@ type taskRequirementKey struct {
 	PrestageIDs string // sorted, comma-joined
 	Cores       int    // RuntimeHints.Cores (0 = none)
 	RamMB       int64  // RuntimeHints.RamMB (0 = none)
+	HostTool    bool   // runs without a container (needsHostTools)
 }
 
 // stuckTracker tracks per-requirement-key progress of QUEUED tasks.
@@ -1062,7 +1063,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		if len(step.Scatter) == 0 && tmpTask.RuntimeHints != nil {
 			req = cwltool.ResourceRequest{Cores: tmpTask.RuntimeHints.Cores, RamMB: tmpTask.RuntimeHints.RamMB}
 		}
-		canMatch, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req))
+		canMatch, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask))
 		if !canMatch {
 			return l.deferOrFailPreflight(ctx, si, reason)
 		}
@@ -1486,7 +1487,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 						continue
 					}
 				}
-				if ok, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req)); !ok {
+				if ok, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask)); !ok {
 					return l.deferOrFailPreflight(ctx, si, fmt.Sprintf("scatter iteration %d: %s", i, reason))
 				}
 			}
@@ -2246,11 +2247,14 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 //   - Capacity: RuntimeHints.Cores / RamMB against each worker's self-reported
 //     max CPUs / memory bounded by its host's capacity (EffectiveMaxCPUs /
 //     EffectiveMaxMemMB; a worker that reports neither fits, #324)
+//   - Host tools: hostTool (a task that runs without a container,
+//     needsHostTools) needs a worker that did not register host_tools false
+//     (CheckoutTask's rule; an older worker that reported nothing counts)
 //
 // DockerRequirement (DockerImage) is NOT checked here because CWL treats it as
 // a hint — workers without container runtimes can still execute tools bare.
 // Container runtime matching is handled by CheckoutTask at checkout time.
-func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints) (bool, string) {
+func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool) (bool, string) {
 	if caps.OnlineCount == 0 {
 		return false, "no online workers"
 	}
@@ -2276,11 +2280,16 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints) (bool, st
 	}
 
 	// Fast path: no constraints beyond "any worker".
-	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 {
+	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool {
 		return true, ""
 	}
 
 	for _, w := range caps.Workers {
+		// Check host tools: a worker that declared it runs no tool on its
+		// host takes only tasks that run in a container.
+		if hostTool && !runsHostTools(w) {
+			continue
+		}
 		// Check GPU requirement: a GPU worker, whose GPU capacity fits the
 		// count (unknown capacity: at most one GPU, as CheckoutTask).
 		if wantGPU && !w.GPUEnabled {
@@ -2366,10 +2375,46 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints) (bool, st
 				wantGPUs, largest))
 		}
 	}
+	if hostTool {
+		hasHostTools := false
+		for _, w := range caps.Workers {
+			wGroup := w.Group
+			if wGroup == "" {
+				wGroup = "default"
+			}
+			if runsHostTools(w) && (wantGroup == "" || wGroup == wantGroup) {
+				hasHostTools = true
+				break
+			}
+		}
+		if !hasHostTools {
+			where := "online"
+			if wantGroup != "" {
+				where = fmt.Sprintf("online in group %q", wantGroup)
+			}
+			reasons = append(reasons, fmt.Sprintf("no worker %s runs tools without a container: the tool declares no DockerRequirement, "+
+				"so it needs a worker started with --allow-host-tools", where))
+		}
+	}
 	if len(reasons) == 0 {
 		reasons = append(reasons, "no single worker satisfies all constraints simultaneously")
 	}
 	return false, strings.Join(reasons, "; ")
+}
+
+// runsHostTools reports whether w takes tasks that run without a container:
+// it did not register host_tools false (an older worker that reported
+// nothing counts), as CheckoutTask applies it.
+func runsHostTools(w *model.Worker) bool {
+	return w.HostTools == nil || *w.HostTools
+}
+
+// needsHostTools reports whether task, a worker task, runs without a
+// container (model.Task.RunsInContainer is false) and so needs a worker that
+// runs tools on its host. A sub-workflow proxy and an ExpressionTool run
+// on no worker and never need one.
+func needsHostTools(task *model.Task) bool {
+	return !isSubWorkflow(task.Tool) && !isExpressionTool(task.Tool) && !task.RunsInContainer()
 }
 
 // gpuLimit is the most GPUs one task can get on w, as CheckoutTask applies
@@ -3305,7 +3350,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 
 		// Build a synthetic RuntimeHints for canMatchTask from the key.
 		hints := hintsFromRequirementKey(key)
-		canMatch, reason := canMatchTask(caps, hints)
+		canMatch, reason := canMatchTask(caps, hints, key.HostTool)
 
 		// Emit an early warning at half the stuck threshold when no worker can match.
 		if l.stuck.staleTicks[key] == l.config.StuckTaskThreshold/2 && !canMatch {
@@ -3313,7 +3358,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
 				"stale_ticks", l.stuck.staleTicks[key],
 				"threshold", l.config.StuckTaskThreshold)
 		}
@@ -3327,14 +3372,14 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
 				"stale_ticks", l.stuck.staleTicks[key])
 		} else {
 			l.logger.Warn("stuck tasks: queued but not being picked up",
 				"count", count,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
 				"stale_ticks", l.stuck.staleTicks[key])
 		}
 
@@ -3403,7 +3448,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 
 // requirementKeyForTask builds a taskRequirementKey from a task's runtime hints.
 func requirementKeyForTask(task *model.Task) taskRequirementKey {
-	key := taskRequirementKey{}
+	key := taskRequirementKey{HostTool: needsHostTools(task)}
 	if task.RuntimeHints != nil {
 		key.WorkerGroup = task.RuntimeHints.WorkerGroup
 		key.Cores = task.RuntimeHints.Cores
@@ -3463,7 +3508,10 @@ func buildStuckTaskError(key taskRequirementKey, reason string, caps *WorkerCapa
 	if key.Cores > 0 || key.RamMB > 0 {
 		fmt.Fprintf(&b, " cores>=%d ram_mb>=%d", key.Cores, key.RamMB)
 	}
-	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 {
+	if key.HostTool {
+		b.WriteString(" host_tools (no container: --allow-host-tools)")
+	}
+	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 && !key.HostTool {
 		b.WriteString(" (no specific constraints)")
 	}
 	b.WriteString("\n")
@@ -4030,7 +4078,7 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	// its contents fails the step; a worker task loads them itself, and a
 	// child submission applies loadContents again (contents.go).
 	opts := stepinput.Options{Files: files,
-		LiteralDir: func() (string, error) { return literalDir(task.SubmissionID) }}
+		LiteralDir: func() (string, error) { return serverfs.LiteralDir(task.SubmissionID) }}
 	if len(step.Scatter) > 0 {
 		opts.SkipAllValueFrom = true
 	}

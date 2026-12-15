@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/timing"
 	"github.com/me/gowe/internal/tokencheck"
@@ -102,6 +104,44 @@ type UI struct {
 	// hostExecutors decides who may use a server host executor (nil:
 	// everyone, as before).
 	hostExecutors HostExecutors
+	// secrets prepares the secrets of a new submission (nil: a workflow
+	// with declared secret inputs is refused).
+	secrets SubmissionSecrets
+	// denylist refuses denylisted users and tokens at login and on every
+	// authenticated request (nil: none).
+	denylist AuthDenylist
+	// authenticate exchanges a username and password for a provider token
+	// (authenticateBVBRC; tests replace it).
+	authenticate func(ctx context.Context, username, password string) (string, error)
+}
+
+// SubmissionSecrets prepares the secrets of a new submission as the REST
+// submission route does: the values of the workflow's declared secret inputs
+// (cwltool:Secrets) are moved out of the inputs into the encrypted secrets
+// store, a placeholder left in their place, and the server's default
+// retention applied. Implemented once by *server.Server, which the REST
+// route uses too.
+type SubmissionSecrets interface {
+	// PrepareSecrets validates supplied and retention (empty: the server
+	// default), moves every declared secret input present in inputs into
+	// the secrets (inputs is changed in place) and returns them. A refusal
+	// is a validation error.
+	PrepareSecrets(wf *model.Workflow, inputs map[string]any, supplied map[string]string, retention string) (*PreparedSecrets, *model.APIError)
+}
+
+// PreparedSecrets is the answer of SubmissionSecrets.PrepareSecrets: what a
+// new submission stores as Secrets, SecretNames and SecretsRetention.
+type PreparedSecrets struct {
+	Secrets   map[string]string
+	Names     []string
+	Retention string
+}
+
+// AuthDenylist is the server's local denylist of usernames and provider
+// token ids (--auth-denylist), which the REST API checks on every request.
+// Implemented by *server.AuthDenylist (a nil one denies nothing).
+type AuthDenylist interface {
+	Denied(username, tokenID string) bool
 }
 
 // HostExecutors is the server host executor policy (only admins, and the
@@ -186,6 +226,14 @@ type Config struct {
 	// on a server host executor the user may not use (the server passes
 	// itself). nil allows every executor.
 	HostExecutors HostExecutors
+	// SubmissionSecrets prepares the secrets of a submission made with the
+	// form, as the REST API does (the server passes itself). nil refuses a
+	// workflow that declares secret inputs.
+	SubmissionSecrets SubmissionSecrets
+	// AuthDenylist refuses a denylisted user or token at login and ends an
+	// existing session of one on its next request (the server passes its
+	// --auth-denylist). nil denies nothing.
+	AuthDenylist AuthDenylist
 }
 
 // DefaultUploadMaxSize is the workspace upload cap when none is configured.
@@ -209,7 +257,7 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 	if workerTimeout <= 0 {
 		workerTimeout = DefaultWorkerTimeout
 	}
-	return &UI{
+	u := &UI{
 		store:               st,
 		sessions:            NewSessionManager(st),
 		logger:              logger.With("component", "ui"),
@@ -228,7 +276,11 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 		workerTimeout:       workerTimeout,
 		credentials:         cfg.Credentials,
 		hostExecutors:       cfg.HostExecutors,
+		secrets:             cfg.SubmissionSecrets,
+		denylist:            cfg.AuthDenylist,
 	}
+	u.authenticate = u.authenticateBVBRC
+	return u
 }
 
 // href prepends the configured base path (empty when unset) to a
@@ -286,7 +338,7 @@ func (ui *UI) WithMetrics(m *metrics.Registry) {
 // HandleLogin renders the login page.
 func (ui *UI) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	// If already logged in, redirect to dashboard.
-	if sess, _ := ui.sessions.GetSessionFromRequest(r); sess != nil {
+	if sess, _ := ui.sessionFromRequest(r); sess != nil {
 		http.Redirect(w, r, ui.href("/"), http.StatusSeeOther)
 		return
 	}
@@ -322,7 +374,7 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate with BV-BRC.
-	token, err := ui.authenticateBVBRC(r.Context(), username, password)
+	token, err := ui.authenticate(r.Context(), username, password)
 	if err != nil {
 		ui.logger.Warn("login failed", "username", username, "error", err)
 		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
@@ -339,6 +391,12 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if model.IsServiceUsername(sessionUsername) {
 		ui.logger.Warn("login refused: token username in the reserved service realm", "username", sessionUsername)
+		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
+		return
+	}
+	// The auth denylist, as the REST API applies it.
+	if ui.denylist != nil && ui.denylist.Denied(sessionUsername, tokenInfo.TokenID) {
+		ui.logger.Warn("login refused: user or token on the auth denylist", "username", sessionUsername)
 		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
 		return
 	}
@@ -360,7 +418,7 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	// Set session cookie.
 	SetSessionCookie(w, sess, ui.secureCookie(r), ui.basePath)
 
-	ui.logger.Info("user logged in", "username", username, "session", sess.ID)
+	ui.logger.Info("user logged in", "username", username, "session", sessionLogID(sess.ID))
 	http.Redirect(w, r, ui.href("/"), http.StatusSeeOther)
 }
 
@@ -368,9 +426,9 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 func (ui *UI) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if sess, _ := ui.sessions.GetSessionFromRequest(r); sess != nil {
 		if err := ui.sessions.DeleteSession(r.Context(), sess.ID); err != nil {
-			slog.Error("logout: failed to delete session", "session_id", sess.ID, "error", err)
+			slog.Error("logout: failed to delete session", "session_id", sessionLogID(sess.ID), "error", err)
 		}
-		ui.logger.Info("user logged out", "username", sess.Username, "session", sess.ID)
+		ui.logger.Info("user logged out", "username", sess.Username, "session", sessionLogID(sess.ID))
 	}
 	ClearSessionCookie(w, ui.basePath)
 	http.Redirect(w, r, ui.href("/login"), http.StatusSeeOther)
@@ -386,22 +444,29 @@ func (ui *UI) HandleDashboard(w http.ResponseWriter, r *http.Request) {
 		slog.Error("dashboard: failed to list workflows", "error", err)
 	}
 
+	// Submissions and counts: the user's own; a server admin's: everyone's
+	// (the submissions list's rule).
+	owner := ""
+	if sess != nil && !sess.IsAdmin() {
+		owner = sess.Username
+	}
+
 	// Get recent submissions (top-level only; scatter children would flood the list).
-	submissions, _, err := ui.store.ListSubmissions(r.Context(), model.ListOptions{Limit: 5, ExcludeChildren: true})
+	submissions, _, err := ui.store.ListSubmissions(r.Context(), model.ListOptions{Limit: 5, ExcludeChildren: true, SubmittedBy: owner})
 	if err != nil {
 		slog.Error("dashboard: failed to list submissions", "error", err)
 	}
 
 	// Count submissions by state for the last 24 hours.
-	// Note: CountSubmissionsByState is global — counts include child submissions.
+	// Note: the counts include child submissions.
 	since24h := time.Now().UTC().Add(-24 * time.Hour)
-	stats24h, err := ui.store.CountSubmissionsByState(r.Context(), since24h, "")
+	stats24h, err := ui.store.CountSubmissionsByState(r.Context(), since24h, owner)
 	if err != nil {
 		slog.Error("dashboard: failed to count submissions by state (24h)", "error", err)
 	}
 
 	// Count currently running (all time — running is a live state).
-	allStats, err := ui.store.CountSubmissionsByState(r.Context(), time.Time{}, "")
+	allStats, err := ui.store.CountSubmissionsByState(r.Context(), time.Time{}, owner)
 	if err != nil {
 		slog.Error("dashboard: failed to count submissions by state (all-time)", "error", err)
 	}
@@ -829,8 +894,35 @@ func (ui *UI) HandleSubmissionDetail(w http.ResponseWriter, r *http.Request) {
 		"TimingBars":                 buildTimingBars(timingReport),
 		"Warning":                    warning,
 		"Now":                        time.Now().UTC(), // service status lines are judged stale against it
+		// The priority control: server admins now, top-level submissions.
+		"CanSetPriority": ui.groups != nil && requestGroupActor(r).IsAdmin && sub.ParentTaskID == "",
 	}
 	ui.render(w, "submissions/detail", data)
+}
+
+// HandleSubmissionPriority sets the queue priority of a top-level
+// submission (GroupAdmin.SetSubmissionPriority decides: server admins only)
+// and redirects (303) to its page.
+// POST /submissions/{id}/priority
+func (ui *UI) HandleSubmissionPriority(w http.ResponseWriter, r *http.Request) {
+	if !ui.requireGroupAdmin(w, r) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	id := ui.pathParam(r, "id")
+	priority, err := strconv.Atoi(strings.TrimSpace(r.FormValue("priority")))
+	if err != nil {
+		ui.renderGroupError(w, r, &GroupError{Kind: GroupErrInvalid, Message: "priority must be an integer"})
+		return
+	}
+	if _, err := ui.groups.SetSubmissionPriority(r.Context(), requestGroupActor(r), id, priority); err != nil {
+		ui.renderGroupError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, ui.href("/submissions/"+url.PathEscape(id)), http.StatusSeeOther)
 }
 
 // HandleSubmissionCreate renders the submission creation form.
@@ -1006,6 +1098,20 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		ui.logger.Warn("DEV MODE: submission accepted with an unblessed token-requesting tool", "workflow", wf.Name, "detail", tw.Message)
 	}
 
+	// Declared secret inputs (cwltool:Secrets) go to the encrypted secrets
+	// store, a placeholder in their place, as the REST API does.
+	var prepared *PreparedSecrets
+	if ui.secrets != nil {
+		var apiErr *model.APIError
+		if prepared, apiErr = ui.secrets.PrepareSecrets(wf, inputs, nil, ""); apiErr != nil {
+			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
+			return
+		}
+	} else if len(wf.SecretInputs) > 0 {
+		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrValidation)+": this workflow declares secret inputs; submit it through the API")), http.StatusSeeOther)
+		return
+	}
+
 	now := time.Now().UTC()
 	sub := &model.Submission{
 		ID:           "sub_" + uuid.New().String(),
@@ -1016,6 +1122,11 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		Outputs:      map[string]any{},
 		Labels:       labels,
 		CreatedAt:    now,
+	}
+	if prepared != nil {
+		sub.Secrets = prepared.Secrets
+		sub.SecretNames = prepared.Names
+		sub.SecretsRetention = prepared.Retention
 	}
 	if sess != nil {
 		sub.SubmittedBy = sess.Username
@@ -1164,6 +1275,17 @@ func (ui *UI) HandleSubmissionDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The server staging directories go with a top-level submission and
+	// its descendants (read before the delete removes the proxy tasks); a
+	// child's may hold outputs of its ancestors and stay.
+	var treeIDs []string
+	if sub.ParentTaskID == "" {
+		if treeIDs, err = store.SubmissionTreeIDs(r.Context(), ui.store, id); err != nil {
+			ui.logger.Warn("delete submission: list child submissions", "submission_id", id, "error", err)
+			treeIDs = []string{id}
+		}
+	}
+
 	// Cancel any in-flight work before deleting rows so workers see the
 	// cancellation on their next poll rather than reporting to a missing task.
 	now := time.Now().UTC()
@@ -1205,6 +1327,12 @@ func (ui *UI) HandleSubmissionDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+
+	if len(treeIDs) > 0 {
+		if err := serverfs.RemoveSubmissionDirs(treeIDs...); err != nil {
+			ui.logger.Warn("delete submission: remove staging directories", "submission_id", id, "error", err)
+		}
 	}
 
 	// Redirect to the submission list after deletion.
@@ -1338,8 +1466,8 @@ func (ui *UI) HandleSubmissionExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=submissions_%s.csv", time.Now().Format("20060102_150405")))
 
-	// Write CSV header
-	fmt.Fprintln(w, "ID,Workflow ID,Workflow Name,State,Submitted By,Created At,Completed At,Total Tasks,Completed Tasks,Failed Tasks")
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"ID", "Workflow ID", "Workflow Name", "State", "Submitted By", "Created At", "Completed At", "Total Tasks", "Completed Tasks", "Failed Tasks"})
 
 	// Write data rows
 	for _, sub := range submissions {
@@ -1358,19 +1486,33 @@ func (ui *UI) HandleSubmissionExport(w http.ResponseWriter, r *http.Request) {
 			completedAt = sub.CompletedAt.Format(time.RFC3339)
 		}
 
-		fmt.Fprintf(w, "%s,%s,%q,%s,%s,%s,%s,%d,%d,%d\n",
-			sub.ID,
-			sub.WorkflowID,
-			sub.WorkflowName,
-			sub.State,
-			sub.SubmittedBy,
+		_ = cw.Write([]string{
+			csvCell(sub.ID),
+			csvCell(sub.WorkflowID),
+			csvCell(sub.WorkflowName),
+			csvCell(string(sub.State)),
+			csvCell(sub.SubmittedBy),
 			sub.CreatedAt.Format(time.RFC3339),
 			completedAt,
-			summary.Total,
-			summary.Success,
-			summary.Failed,
-		)
+			strconv.Itoa(summary.Total),
+			strconv.Itoa(summary.Success),
+			strconv.Itoa(summary.Failed),
+		})
 	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		slog.Error("submission export: failed to write CSV", "error", err)
+	}
+}
+
+// csvCell returns s for a text cell of the submission export, with a leading
+// ' when a spreadsheet would otherwise read it as a formula (first character
+// =, +, -, @, tab or carriage return).
+func csvCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
 }
 
 // resetFailedTaskForQueue prepares a FAILED task snapshot for re-execution
@@ -1772,11 +1914,14 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 		ui.renderError(w, "Failed to load workers", err)
 		return
 	}
-	// Every signed-in user sees this page, for every group: the peer address
-	// is for server admins (and group managers, through the API) only. It is
-	// blanked on copies, never on the objects the store returned.
-	if sess == nil || !sess.IsAdmin() {
-		allWorkers = workersWithoutPeerAddr(allWorkers)
+	// Every signed-in user sees this page, for every group; a server admin
+	// sees every field, everyone else only the fleet roster's
+	// (model.Worker.FleetView, as GET /api/v1/fleet), before the search
+	// filter so it matches only what is shown. The store's objects are not
+	// modified.
+	admin := sess != nil && sess.IsAdmin()
+	if !admin {
+		allWorkers = workersFleetView(allWorkers)
 	}
 
 	// Parse filters.
@@ -1811,10 +1956,11 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 		workers = append(workers, wk)
 	}
 
-	// Build task→submission map for linking current tasks.
+	// Build task→submission map for linking current tasks (admins only: the
+	// fleet roster names the task, not its submission).
 	taskSubmission := map[string]string{}
 	for _, wk := range workers {
-		if wk.CurrentTask != "" {
+		if admin && wk.CurrentTask != "" {
 			if t, err := ui.store.GetTask(r.Context(), wk.CurrentTask); err == nil && t != nil {
 				taskSubmission[wk.CurrentTask] = t.SubmissionID
 			}
@@ -1834,14 +1980,12 @@ func (ui *UI) HandleWorkerList(w http.ResponseWriter, r *http.Request) {
 	ui.render(w, "workers", data)
 }
 
-// workersWithoutPeerAddr returns shallow copies of ws with PeerAddr blanked;
-// ws and the workers it points to are not modified.
-func workersWithoutPeerAddr(ws []*model.Worker) []*model.Worker {
+// workersFleetView returns the fleet roster view (model.Worker.FleetView) of
+// each worker of ws; ws and the workers it points to are not modified.
+func workersFleetView(ws []*model.Worker) []*model.Worker {
 	out := make([]*model.Worker, len(ws))
 	for i, wk := range ws {
-		cp := *wk
-		cp.PeerAddr = ""
-		out[i] = &cp
+		out[i] = wk.FleetView()
 	}
 	return out
 }

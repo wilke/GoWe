@@ -16,7 +16,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 
 	users, err := s.store.ListUsers(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -86,7 +86,7 @@ func (s *Server) handleSetUserRole(w http.ResponseWriter, r *http.Request) {
 	// Get user.
 	user, err := s.store.GetUser(r.Context(), username)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -107,7 +107,7 @@ func (s *Server) handleSetUserRole(w http.ResponseWriter, r *http.Request) {
 	// Update role.
 	user.Role = role
 	if err := s.store.UpdateUser(r.Context(), user); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -127,7 +127,7 @@ func (s *Server) handleSetTaskPriority(w http.ResponseWriter, r *http.Request) {
 
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -151,7 +151,7 @@ func (s *Server) handleSetTaskPriority(w http.ResponseWriter, r *http.Request) {
 	// concurrent checkout/report writes (external_id, started_at, state — the
 	// same class as the F-J poll bug).
 	if err := s.store.UpdateTaskPriority(r.Context(), tid, req.Priority); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -163,6 +163,30 @@ func (s *Server) handleSetTaskPriority(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSetSubmissionPriority sets the queue priority of a top-level
+// submission (SetSubmissionPriority decides).
+// PUT /api/v1/admin/submissions/{id}/priority {"priority": n}
+func (s *Server) handleSetSubmissionPriority(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	var req struct {
+		Priority *int `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Priority == nil {
+		msg := `body must be {"priority": <integer>}`
+		if err != nil {
+			msg = "invalid JSON body: " + err.Error()
+		}
+		respondError(w, reqID, http.StatusBadRequest, &model.APIError{Code: model.ErrValidation, Message: msg})
+		return
+	}
+	out, err := s.SetSubmissionPriority(r.Context(), requestActor(r), chi.URLParam(r, "id"), *req.Priority)
+	if err != nil {
+		respondGroupError(w, reqID, err)
+		return
+	}
+	respondOK(w, reqID, out)
+}
+
 // handleListActiveTasks returns all QUEUED and RUNNING tasks across all submissions.
 // GET /api/v1/admin/tasks/active
 func (s *Server) handleListActiveTasks(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +194,7 @@ func (s *Server) handleListActiveTasks(w http.ResponseWriter, r *http.Request) {
 
 	active, err := s.store.GetActiveTasks(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}

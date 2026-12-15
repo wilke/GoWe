@@ -128,7 +128,7 @@ Key settings:
 | `MONGO_PORT` | `27017` | MongoDB port |
 | `GOWE_RUNTIME` | `apptainer` | Worker container runtime |
 | `GOWE_WORKDIR` | `/tmp/gowe-worker` | Worker scratch directory |
-| `SHOCK_TOKEN` | _(empty)_ | Shock token of the server's upload proxy (never passed to workers) |
+| `SHOCK_TOKEN` | _(empty)_ | Shock token of the server's upload proxy (never passed to workers; written to `$DATA_DIR/server/shock-token`, mode 0600, and given to the server as `--upload-shock-token-file`) |
 | `GOWE_SHOCK_HOST` | _(empty)_ | Shock host workers may stage through (`--shock-host`), over https; empty: workers use no Shock |
 | `GOWE_SHOCK_USE_HTTP` | `false` | Plain http to `GOWE_SHOCK_HOST` (`--shock-use-http`); loopback IP addresses only (see below) |
 | `GOWE_GPU` | `false` | Enable GPU passthrough |

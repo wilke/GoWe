@@ -77,6 +77,19 @@ type GroupAdmin interface {
 	// documents, logs or external id). No user or the anonymous user is
 	// refused (unauthorized).
 	ListActiveTasks(ctx context.Context, actor GroupActor, q ActiveTaskQuery) (*model.ActiveTaskList, error)
+	// SetSubmissionPriority sets the queue priority of a top-level
+	// submission (and of its sub-workflow submissions and tasks), server
+	// admins only; a sub-workflow submission is invalid (the message names
+	// its top-level submission). The change is logged with the actor, the
+	// old and the new value.
+	SetSubmissionPriority(ctx context.Context, actor GroupActor, submissionID string, priority int) (*SubmissionPriorityChange, error)
+}
+
+// SubmissionPriorityChange is the answer of SetSubmissionPriority.
+type SubmissionPriorityChange struct {
+	SubmissionID string `json:"submission_id"`
+	OldPriority  int    `json:"old_priority"`
+	Priority     int    `json:"priority"`
 }
 
 // ActiveTaskQuery is what a caller of ListActiveTasks may choose.

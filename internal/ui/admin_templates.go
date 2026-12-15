@@ -139,8 +139,8 @@ const adminFleetTemplate = `{{define "content"}}
                             <span class="text-sm text-gray-700">{{.State}}</span>
                         </span>
                     </td>
-                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900" title="{{.ID}}">{{.Name}}{{if or (eq (index .Labels "inherit_host_env") "true") (eq (index .Labels "apptainer_containall") "false")}}
-                        <span class="ml-1 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800" title="Reduced tool isolation:{{if eq (index .Labels "inherit_host_env") "true"}} inherit_host_env{{end}}{{if eq (index .Labels "apptainer_containall") "false"}} no-containall{{end}}">degraded</span>{{end}}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900" title="{{.ID}}">{{.Name}}{{if or (eq (index .Labels "inherit_host_env") "true") (eq (index .Labels "apptainer_containall") "false") (eq (index .Labels "host_tools") "true")}}
+                        <span class="ml-1 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800" title="Reduced tool isolation:{{if eq (index .Labels "inherit_host_env") "true"}} inherit_host_env{{end}}{{if eq (index .Labels "apptainer_containall") "false"}} no-containall{{end}}{{if eq (index .Labels "host_tools") "true"}} host-tools{{end}}">degraded</span>{{end}}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{.Group}}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{.Runtime}}</td>
                     <td class="px-6 py-4 whitespace-nowrap">
@@ -333,7 +333,7 @@ const adminOutputsTemplate = `{{define "content"}}
                     </button>
                 </form>
                 <form method="POST" action="{{base}}/admin/outputs/redeliver" class="space-y-3"
-                      onsubmit="return confirm('Re-deliver mismatched outputs for this submission? This re-uploads files and updates submission state.');">
+                      data-confirm="Re-deliver mismatched outputs for this submission? This re-uploads files and updates submission state.">
                     <div>
                         <label class="block text-xs font-medium text-gray-500 mb-1">Submission ID</label>
                         <input type="text" name="submission_id" required value="{{.SubmissionID}}" placeholder="sub_..."

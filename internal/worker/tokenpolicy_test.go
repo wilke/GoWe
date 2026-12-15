@@ -194,6 +194,7 @@ func newCWLTestWorker(t *testing.T, imageDir string, logBuf io.Writer) *Worker {
 		logger:           lg,
 		containerRuntime: "apptainer",
 		imageDir:         imageDir,
+		allowHostTools:   true, // most tests run tools on the host
 		httpStager:       execution.NewHTTPStager(execution.HTTPStagerConfig{}, nil),
 	}
 }

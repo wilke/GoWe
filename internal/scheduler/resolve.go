@@ -65,8 +65,8 @@ func ResolveTaskInputs(
 	}
 	if task.SubmissionID != "" {
 		// File literals of step defaults go to the submission's private
-		// directory (literalDir).
-		opts.LiteralDir = func() (string, error) { return literalDir(task.SubmissionID) }
+		// directory (serverfs.LiteralDir).
+		opts.LiteralDir = func() (string, error) { return serverfs.LiteralDir(task.SubmissionID) }
 	}
 	resolved, err := stepinput.ResolveInputs(inputs, submissionInputs, stepOutputs, opts)
 	if err != nil {

@@ -56,18 +56,29 @@ func resolveIWDListing(listingRaw any, inputs map[string]any, evaluator *cwlexpr
 // Returns ContainerMounts for items with absolute entryname paths.
 // allowAbsoluteEntryname controls whether absolute paths in entryname are permitted.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
+// toolDoc marks an item written in the tool document's listing (not the
+// result of a listing expression).
+func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy, toolDoc bool) ([]ContainerMount, error) {
 	switch v := item.(type) {
 	case map[string]any:
 		// Check if this is a File or Directory object (has "class" field).
+		// A File or Directory written in the tool document (toolDoc) is no input of
+		// the job: on a confined run it is copied into the working
+		// directory (as a writable entry is), so that outputs naming it stay
+		// inside the task's directories.
 		if class, ok := v["class"].(string); ok {
+			copyLiteral := toolDoc && !policy.trusted()
+			lp := policy
+			if copyLiteral {
+				lp = policy.forToolLiteral() // bounded copies
+			}
 			switch class {
 			case "File":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDFile(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDFile(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, lp)
 			case "Directory":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDDirectory(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDDirectory(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, lp)
 			}
 		}
 		// Otherwise treat as Dirent.
@@ -80,7 +91,7 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 			if sub == nil {
 				continue
 			}
-			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy, toolDoc)
 			if err != nil {
 				return nil, err
 			}
@@ -355,6 +366,9 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	if srcPath == "" {
 		return nil, nil
 	}
+	if err := policy.checkSource(srcPath); err != nil {
+		return nil, fmt.Errorf("InitialWorkDirRequirement entry: %w", err)
+	}
 
 	// Handle absolute entryname for container execution.
 	// Per CWL spec: "When executing in a container, entryname may be an absolute path."
@@ -383,31 +397,45 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	// regardless of container execution. The container must bind-mount the original location.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
+		if err := policy.chargeFile(srcPath); err != nil {
+			return nil, fmt.Errorf("stage %q: %w", destName, err)
+		}
 		if err := copyFile(srcPath, destPath); err != nil {
 			return nil, fmt.Errorf("stage %q: %w", destName, err)
 		}
-		stageIWDSecondaryFiles(fileObj, workDir, destName, writable, stagedPaths, copyForContainer, inplaceUpdate)
+		if err := stageIWDSecondaryFiles(fileObj, workDir, destName, writable, stagedPaths, copyForContainer, inplaceUpdate, policy); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
-	// Non-writable or inplaceUpdate: symlink.
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		absSrc = srcPath
+	// Non-writable or inplaceUpdate: symlink, to the path that was checked.
+	absSrc := policy.linkTarget(srcPath)
+	// The in-place mount is the directory holding the file, taken from the
+	// unclean path (rawDir): only meaningful when its last element names
+	// the file itself.
+	if inplaceUpdate && copyForContainer && !policy.trusted() && !plainLastElement(absSrc) {
+		return nil, fmt.Errorf("InplaceUpdateRequirement: source %q must end in a file name (not \"/\", \".\" or \"..\")", srcPath)
 	}
 	if err := os.Symlink(absSrc, destPath); err != nil {
 		return nil, err
 	}
-	stageIWDSecondaryFiles(fileObj, workDir, destName, writable, stagedPaths, copyForContainer, inplaceUpdate)
+	if err := stageIWDSecondaryFiles(fileObj, workDir, destName, writable, stagedPaths, copyForContainer, inplaceUpdate, policy); err != nil {
+		return nil, err
+	}
 
 	// When inplaceUpdate + container: the symlink target must be bind-mounted
 	// so the container can follow the symlink and write to the original file.
 	if inplaceUpdate && copyForContainer {
-		if _, err := policy.mountSource(filepath.Dir(absSrc), false); err != nil {
+		srcDir := filepath.Dir(absSrc)
+		if !policy.trusted() {
+			srcDir = rawDir(absSrc) // judged and mounted as one string
+		}
+		if _, err := policy.mountSource(srcDir, false); err != nil {
 			return nil, fmt.Errorf("InplaceUpdateRequirement: %w", err)
 		}
 		return []ContainerMount{{
-			HostPath:      filepath.Dir(absSrc),
-			ContainerPath: filepath.Dir(absSrc),
+			HostPath:      srcDir,
+			ContainerPath: srcDir,
 		}}, nil
 	}
 	return nil, nil
@@ -415,10 +443,12 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 
 // stageIWDSecondaryFiles stages secondaryFiles alongside a staged file.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, writable bool, stagedPaths map[string]string, copyForContainer bool, inplaceUpdate bool) {
+// Only a refusal by policy's source check is an error; other failures skip
+// the secondary file.
+func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, writable bool, stagedPaths map[string]string, copyForContainer bool, inplaceUpdate bool, policy *sourcePolicy) error {
 	secFiles, ok := fileObj["secondaryFiles"].([]any)
 	if !ok {
-		return
+		return nil
 	}
 	for _, sf := range secFiles {
 		sfObj, ok := sf.(map[string]any)
@@ -434,6 +464,9 @@ func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, wr
 		if sfPath == "" {
 			continue
 		}
+		if err := policy.checkSource(sfPath); err != nil {
+			return fmt.Errorf("InitialWorkDirRequirement entry secondary file: %w", err)
+		}
 		sfDest, err := localDest(workDir, filepath.Base(sfPath))
 		if err != nil {
 			continue
@@ -444,10 +477,10 @@ func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, wr
 		if shouldCopy {
 			_ = copyFile(sfPath, sfDest)
 		} else {
-			absSf, _ := filepath.Abs(sfPath)
-			_ = os.Symlink(absSf, sfDest)
+			_ = os.Symlink(policy.linkTarget(sfPath), sfDest)
 		}
 	}
+	return nil
 }
 
 // stageIWDDirectory stages a CWL Directory object into the work directory.
@@ -461,6 +494,12 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 		srcPath = p
 	} else if loc, ok := dirObj["location"].(string); ok {
 		srcPath = strings.TrimPrefix(loc, "file://")
+	}
+
+	if srcPath != "" {
+		if err := policy.checkSource(srcPath); err != nil {
+			return nil, fmt.Errorf("InitialWorkDirRequirement entry: %w", err)
+		}
 	}
 
 	// Handle absolute entryname for container execution.
@@ -514,17 +553,14 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 	// With InplaceUpdateRequirement: dirs MUST be symlinked so mutations affect the original.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
-		if err := copyTree(srcPath, destPath); err != nil {
+		if err := copyTree(srcPath, destPath, policy.treeOptions()); err != nil {
 			return nil, fmt.Errorf("stage %q: %w", destName, err)
 		}
 		return nil, nil
 	}
 
-	// Non-writable or inplaceUpdate: symlink.
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		absSrc = srcPath
-	}
+	// Non-writable or inplaceUpdate: symlink, to the path that was checked.
+	absSrc := policy.linkTarget(srcPath)
 	if err := os.Symlink(absSrc, destPath); err != nil {
 		return nil, err
 	}
@@ -593,7 +629,7 @@ func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir
 		return nil, err
 	}
 	if isDir {
-		err = copyTree(src, dest)
+		err = copyTree(src, dest, policy.treeOptions())
 	} else {
 		err = copyFile(src, dest)
 	}

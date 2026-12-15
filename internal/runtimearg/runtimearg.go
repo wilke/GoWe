@@ -5,7 +5,9 @@ package runtimearg
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // MountValue checks a path used as the value of a --mount field
@@ -35,14 +37,23 @@ func BindValue(p string) error {
 }
 
 // Image checks an image reference placed as a positional argument: it must
-// not be empty and must not start with "-", which the runtime would parse as
-// an option.
+// not be empty, must not start with "-", which the runtime would parse as
+// an option, and must not contain white space or a control character, which
+// no registry reference or image file name GoWe resolves has. A relative
+// ".sif" name (resolved below the worker's --image-dir) must stay below that
+// directory: no ".." leaving it.
 func Image(ref string) error {
 	if ref == "" {
 		return fmt.Errorf("empty container image")
 	}
 	if strings.HasPrefix(ref, "-") {
 		return fmt.Errorf("container image %q starts with '-'", ref)
+	}
+	if strings.IndexFunc(ref, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("container image %q contains white space or a control character", ref)
+	}
+	if strings.HasSuffix(ref, ".sif") && !filepath.IsAbs(ref) && !filepath.IsLocal(ref) {
+		return fmt.Errorf("container image %q leaves the image directory", ref)
 	}
 	return nil
 }

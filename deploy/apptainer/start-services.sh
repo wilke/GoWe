@@ -188,10 +188,14 @@ else
     # anonymous uploads, so without one every proxy upload would fail).
     if [ "$SERVER_ONLY" = false ] || [ -n "${SHOCK_HOST:-}" ]; then
         if [ -n "$SHOCK_TOKEN" ]; then
+            # The server reads the token from a 0600 file, never from its
+            # command line (readable by every local process).
+            (umask 077 && printf '%s\n' "$SHOCK_TOKEN" > "$DATA_DIR/server/shock-token")
+            chmod 600 "$DATA_DIR/server/shock-token"
             SERVER_ARGS+=(
                 -upload-backend shock
                 -upload-shock-host "$SHOCK_HOST"
-                -upload-shock-token "$SHOCK_TOKEN"
+                -upload-shock-token-file /data/shock-token
             )
             if [ "$SHOCK_USE_HTTP" = true ]; then
                 SERVER_ARGS+=(-upload-shock-http)

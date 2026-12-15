@@ -23,6 +23,12 @@ import (
 // A view nothing was written to, directly or below it, is exported as the
 // caller's own Go value (as goja exported a wrapped Go value), so reading
 // never changes the result's Go types.
+//
+// Each view keeps the longest path it was read through from inputs, self
+// or runtime, and a read that would make it longer than MaxInputDepth
+// throws: goja's built-ins that walk nested data recurse once per level
+// (see MaxNestingDepth), also where no guard bounds them (plain scripts,
+// see script).
 type jsBridge struct {
 	vm   *goja.Runtime
 	seen map[goKey]*goja.Object
@@ -167,11 +173,33 @@ func (b *jsBridge) child(parent *viewBase, c any) (v goja.Value, isView bool) {
 		return v, false
 	}
 	cb := vw.base()
+	b.deepen(parent, cb)
 	cb.addParent(parent)
 	if cb.written || cb.dirtyBelow {
 		parent.markDirtyBelow()
 	}
 	return v, true
+}
+
+// deepen records that view c was read from view p.
+func (b *jsBridge) deepen(p, c *viewBase) {
+	if p.depth < c.depth {
+		return
+	}
+	if p.depth >= MaxInputDepth {
+		panic(b.vm.NewTypeError(fmt.Sprintf("input data is nested deeper than %d levels", MaxInputDepth)))
+	}
+	c.depth = p.depth + 1
+}
+
+// deepenStored is deepen for a value a view holds (read before or
+// written): a view in it is read from p again.
+func (b *jsBridge) deepenStored(p *viewBase, v goja.Value) {
+	if obj, ok := v.(*goja.Object); ok {
+		if vw := viewOf(obj); vw != nil {
+			b.deepen(p, vw.base())
+		}
+	}
 }
 
 // clean reports whether nothing was written to v or below it, so v's Go
@@ -260,6 +288,7 @@ type viewBase struct {
 	keyed      bool
 	written    bool
 	dirtyBelow bool // a view reached from this one was written
+	depth      int  // the longest path it was read through (see jsBridge)
 	// The views this one was read from: the first, then any others.
 	parent  *viewBase
 	parents []*viewBase
@@ -353,6 +382,7 @@ func (o *lazyObject) Get(key string) goja.Value {
 		}
 	}
 	if v, ok := o.vals[key]; ok {
+		o.b.deepenStored(&o.viewBase, v)
 		return v
 	}
 	c, ok := o.origGet(key)
@@ -480,6 +510,7 @@ func (a *lazyArray) Get(idx int) goja.Value {
 		return nil
 	}
 	if v := a.stored(idx); v != nil {
+		a.b.deepenStored(&a.viewBase, v)
 		return v
 	}
 	if idx >= a.origLen {

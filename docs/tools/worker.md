@@ -33,14 +33,16 @@ gowe-worker [flags]
 | `--server` | `http://localhost:8080` | GoWe server URL |
 | `--name` | hostname | Worker name for identification |
 | `--group` | `default` | Worker group for targeted scheduling |
-| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on every worker |
+| `--worker-key-file` | `""` | File holding the authentication key sent as `X-Worker-Key` (regular file, mode 0600 or stricter, and not under `--workdir`/`--image-dir`/`--pre-stage-dir`/`--extra-bind`/`--dataset`/`--input-root` paths, which tools can read) — a per-worker key issued by an admin, or a shared static key. Key file only: `--worker-key` (argv) and `GOWE_WORKER_KEY` (environment) are refused because both are readable by same-uid host processes (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and tools without DockerRequirement run on the host on a worker with `--allow-host-tools` |
 | `--worker-key` | `""` | **Refused (any use, even with an empty value).** A key on argv is readable in `/proc/<pid>/cmdline`; the worker exits with an error pointing at `--worker-key-file` |
 | `--inherit-host-env` | `false` | Degraded: tools run directly on the host (`--runtime none`) inherit the worker's full environment instead of an allow-list. WARN at start; registered as label `inherit_host_env=true` |
 | `--apptainer-no-containall` | `false` | Degraded: run Apptainer without `--containall` (`--cleanenv` is kept). WARN at start; registered as label `apptainer_containall=false` |
-| `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none |
+| `--allow-host-tools` | `false` | Degraded: run tools without a container (no `DockerRequirement`; legacy `_base_command` tasks on the bare runtime) directly on the host as the worker's user, which can read the worker key file, `--secret`/`--secret-file` values and other tasks' directories. Use only for trusted single-tenant groups. Without it such a task is reported FAILED before anything is staged or run, and the server (which gets `host_tools` at registration) offers the worker only tasks that name a container image, so tasks without one wait for a worker that has the flag. Required when the worker has no container runtime (`--runtime none`, or no declared runtime installed): it refuses to start otherwise. WARN at start; registered as label `host_tools=true`. See [Container runtime](#container-runtime) |
+| `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none. Without docker or apptainer installed, `--allow-host-tools` is required |
 | `--workdir` | `$TMPDIR/gowe-worker` | Local working directory for task execution |
-| `--stage-out` | `local` | Output staging mode (local, file://, http://, https://) |
+| `--stage-out` | `local` | Output staging mode (local, file://, http://, https://). Whatever the destination, an output is staged out only when its real path is inside the task's own directories (task dir, `_tmp`, `_staging`, `_output`) or inside an input of the job; otherwise the task fails (permanent) before anything is staged out, naming the output. A Directory output copied as a tree must not hold a symbolic link leaving them either. See [CWL-Specs](../CWL-Specs.md#322-commandoutputbinding) for the same rule at output collection and for `stdin`/`stdout`/`stderr` |
 | `--poll` | `5s` | Poll interval for checking new tasks |
+| `--expression-timeout` | `30s` | Wall-clock time limit for one CWL JavaScript expression evaluation (`expressionLib` included); an evaluation over it fails the task, like any expression error. `0` = no limit. See [CWL-Specs §3.9.7](../CWL-Specs.md#397-evaluation-limits) |
 | `--stage-mode` | `copy` | File staging mode (`copy`, `symlink`, `reference`) |
 | `--keep-task-dirs` | `false` | Retain task working directories after successful completion (failed tasks are always kept) |
 | `--kept-task-dir-ttl` | `0` | Remove kept task directories (failed, cancelled, `--debug`, `--keep-task-dirs`, `.attempt-N`) whose `<dir>.kept` marker is older than this, at start-up and hourly. `0` never removes them; otherwise at least `1h` (e.g. `720h`). See [Removing kept directories](#removing-kept-directories) |
@@ -55,6 +57,8 @@ gowe-worker [flags]
 | `--image-dir` | `""` | Base directory for resolving relative `.sif` image paths in `DockerRequirement` |
 
 When `--image-dir` is set and `DockerRequirement.dockerPull` ends with `.sif`, relative paths are resolved against this directory. Absolute `.sif` paths are used as-is. Non-`.sif` names are prefixed with `docker://` for registry pull.
+
+Before launch the worker refuses (task FAILED) an image reference that starts with `-` or contains white space or a control character, a relative `.sif` name without `--image-dir`, and a relative `.sif` name that leaves the image directory by its own text (`..`). `--image-dir` confines only relative `.sif` names, and only lexically: symlinks inside the image directory are followed wherever they point (e.g. `x.sif` → `../ragstack/x.sif` or an absolute target), since the directory is the operator's. An absolute `.sif` path from a workflow is accepted as before.
 
 #### GPU Configuration
 
@@ -126,6 +130,37 @@ gowe-worker --extra-bind /scratch,/opt/licenses
 gowe-worker --dataset boltz=/data/boltz,chai=/data/chai
 ```
 
+#### Local Input Roots
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--input-root` | none | Directory local job inputs may come from (repeatable, also comma-separated; each must be an existing directory) |
+
+A job may name a local `File` or `Directory` by path (`path`, or a `file://` / scheme-less `location`). The worker uses such an input in place: it is bind-mounted into the tool container, copied or linked during stage-in, and read for `loadContents`. With at least one `--input-root`, every local path of the job and of the tool's input defaults (records, arrays, `secondaryFiles` and `listing` entries included, an entry counting as a `File`/`Directory` whatever its `class`; a tool default's relative path taken below the tool's directory) must lie, with symlinks resolved, below one of the worker's input roots: the `--input-root` directories, `--workdir` (task directories and their staging directories), a `file://` `--stage-out` directory, `--shared-stage-out-dir`, `--pre-stage-dir`, every `--dataset` path and every `--extra-bind` path. `--image-dir` is not one. The check runs before stage-in, again after the worker resolves `secondaryFiles`, and on the merged inputs (job and tool defaults) before `loadContents` or `InitialWorkDirRequirement` read or copy anything, and every input mount (its resolved host path) is checked again before the container starts; a refused input fails the task with an error naming the input, the path and `--input-root`. A local path or location in the job itself must be absolute (the server always sends absolute ones); a relative one fails the task. Every source an `InitialWorkDirRequirement` entry is copied, linked or mounted from (a job input, an expression result, a literal entry, a listing item, their `secondaryFiles`) must pass the same rule, and copying a `Directory` for such an entry follows a symlink in it to a file outside the directory only when that file lies below a root. Remote inputs (`http(s)://`, `s3://`, `ws://`, `shock://`) are staged into the task's own directory and are not affected.
+
+Without any `--input-root` local inputs are not confined (as before this flag existed) and the worker logs a WARN at start-up. Set it on every worker whose submitters should not reach arbitrary host paths, and list the directories real jobs use: when the server and the workers share a file system, the server's upload directory (CLI uploads arrive as absolute paths below it) and, with `--stage-out local`, the work directories of the other workers whose outputs later steps read. The worker key file must not lie below an `--input-root`.
+
+```bash
+gowe-worker --input-root /shared/gowe/uploads --input-root /shared/gowe/workers
+```
+
+The worker's own work directory (`--workdir`) is always one of its input roots, so the kept task directories of other
+tasks on the same worker (failed and cancelled tasks, `--keep-task-dirs`, `gowe submit --debug`, `<task id>.attempt-N`)
+lie inside the allow-list: a later job on that worker may name files in them as inputs, and a task may then emit them as
+outputs. Set `--kept-task-dir-ttl` so they do not stay indefinitely, and give each trust group dedicated workers (their
+own group and work directory) rather than sharing a worker between submitters who must not read each other's files.
+
+#### Output confinement
+
+On a worker every collected output (glob match, `cwl.output.json` entry, `outputEval` result, `secondaryFiles`,
+`Directory` listing entries at any depth) and the tool's `stdin` must resolve inside the task's own directories or to an
+input of the job; an output that resolves elsewhere, does not resolve (a dangling link), or is a FIFO, socket or device
+fails the task. The checks run after the tool has exited. A process the tool left running could still change a link
+in the task directory after its check (residual risk). Containers end with the tool: Docker and Apptainer with
+`--containall` (its own PID namespace) take every process of the tool with them. A tool run on the host
+(`--allow-host-tools`) or under `--apptainer-no-containall` may leave processes behind; run such workers only for
+trusted single-tenant groups.
+
 #### Secret Environment Variables
 
 | Flag | Default | Description |
@@ -134,6 +169,8 @@ gowe-worker --dataset boltz=/data/boltz,chai=/data/chai
 | `--secret-file` | `""` | File with secret env vars (`NAME=value` per line, `#` comments) |
 
 Secrets are injected into every container the worker runs. They are never sent to the server, stored in task data, or exposed in the API/UI/logs. Only secret names are logged at startup.
+
+**Worker secrets are shared with every submitter who may use the worker's group.** Every tool the worker runs, whoever submitted it, gets every `--secret` value in its environment; there is no per-tool or per-user scoping. Log redaction masks the values in reported logs, but a tool can still write them to its output files, send them over the network, or use them. Give a worker only secrets that every user allowed to target its group (see the worker group access policy) may hold, and put workers that need a secret for a few trusted tools in a group of their own, restricted to those users.
 
 ```bash
 # Inline secrets (repeatable)
@@ -164,10 +201,41 @@ HUGGING_FACE_HUB_TOKEN=hf_abc123
 | `--http-timeout` | `5m` | HTTP request timeout |
 | `--http-retries` | `3` | Number of retry attempts |
 | `--http-retry-delay` | `1s` | Initial retry delay (exponential backoff) |
-| `--http-credentials` | | Path to credentials JSON file |
+| `--http-credentials` | | Path to credentials JSON file. A request carrying one of these credentials does not follow a redirect to another scheme, host or port (see [Stage-in network rule](#stage-in-network-rule)) |
 | `--http-upload-url` | | URL template for StageOut uploads |
 | `--http-upload-method` | `PUT` | HTTP method for uploads (PUT or POST) |
 | `--staging-token-http-hosts` | (none) | Hosts that may receive the submitter's staging token over http(s): `host` or `host:port`, matched exactly and case-insensitively against the URL's host, with the scheme's default port filled in on both sides (`data.example.org` = `data.example.org:443` for https, = `:80` for http; no wildcards; `example.org` does not match `example.org:8443`). ASCII names only (`[A-Za-z0-9.-]`, a non-ASCII name in its `xn--` form) or a bracketed IPv6 address; port 1-65535 without leading zeros; anything else is a start-up error. Repeatable, also comma-separated. Sent only over `https` with TLS verification on (never with `--insecure`, which is refused together with a non-loopback entry), or `http` to a loopback IP address (`127.0.0.0/8`, `[::1]`; not `localhost`; a WARN at start-up for each such entry). Default: the token is never sent over http(s). See [Per-Task Credentials](#per-task-credentials) |
+| `--stage-in-deny-private` | `false` | Also refuse http(s) staging connections to loopback (`127.0.0.0/8`, `::1`), private (RFC 1918, `fc00::/7`) and unspecified addresses. Link-local and cloud metadata addresses are always refused. See [Stage-in network rule](#stage-in-network-rule) |
+
+#### Stage-in network rule
+
+The http(s) stager checks every connection it makes (submitted `http://` /
+`https://` inputs, every redirect hop, and `--http-upload-url` uploads) on
+the **resolved** IP address, right before connecting, so a name that
+resolves to a refused address and a redirect to one are refused alike:
+
+- Always refused: link-local addresses (`169.254.0.0/16`, `fe80::/10`, also
+  IPv4-mapped) and cloud metadata addresses (`100.100.100.200`,
+  `fd00:ec2::254`; `169.254.169.254` is link-local).
+- With `--stage-in-deny-private`, also: loopback (`127.0.0.0/8`, `::1`),
+  private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) and
+  unspecified (`0.0.0.0`, `::`) addresses.
+- Exempt: hosts the operator named, matched on the host and port being
+  dialled: `--staging-token-http-hosts` and `--shock-host` entries (an entry
+  without a port covers ports 80 and 443), the host of `--http-upload-url`,
+  and `--http-credentials` entries (`host:port`, `host` on any port, or
+  `*.domain`). Such a host may resolve to any address.
+
+A refused connection fails the staging at once (no retry) with `address
+refused by the worker's stage-in network rule (<reason> <address>)`; the
+error does not carry the URL's path or query. Nothing is sent to a refused
+address. Shock (`shock://`) and Workspace (`ws://`) staging use their own
+clients and are not affected.
+
+A request that carries a credential, the task's staging token or a
+`--http-credentials` entry, does not follow a redirect to another scheme,
+host or port (`redirect to another scheme, host or port refused: the request
+carries a credential (to https://other.example)`), and is not retried.
 
 #### Logging
 
@@ -331,6 +399,11 @@ gowe-worker --server http://localhost:8080 --runtime apptainer \
 | `--shared-fs` | `false` | Enable shared filesystem stager |
 | `--shared-path-map` | `""` | Path mapping: `host1=local1:host2=local2` |
 | `--shared-stage-out-dir` | `""` | Shared filesystem stage-out directory |
+
+Files uploaded to a server with `--upload-backend local` live in the server's upload directory, which the server keeps
+private to its own Unix account (mode 0700, and a 0700 folder per upload). A worker that reads such uploads as
+`file://` inputs from a shared file system must run under the server's Unix account (same uid); under another account
+the stage-in of an upload fails with a permission error.
 
 ## Examples
 
@@ -569,32 +642,42 @@ Workers advertise their runtime capabilities to the scheduler. The scheduler onl
 dispatches tasks to workers that can execute them: tasks with `DockerRequirement`
 are only sent to workers with a container runtime (`docker` or `apptainer`).
 
-A worker can advertise multiple runtimes as a comma-separated list. Container
-runtimes implicitly include bare (local) execution — a task without
-`DockerRequirement` can run on any worker.
+A worker can advertise multiple runtimes as a comma-separated list. A task
+without `DockerRequirement` (a bare or host tool) would run directly on the
+worker host as the worker's user; a worker runs one only when started with
+`--allow-host-tools`. The worker reports this at registration (`host_tools`),
+and the server offers a worker without it only tasks that name a container
+image (a `DockerRequirement` `dockerPull` or `gowe:Execution.docker_image`);
+the others wait for a worker that has the flag. A worker of an older release
+reports nothing and is offered both kinds, as before. A task that reaches a
+worker without the flag anyway (an older server, or a tool with
+`gowe:Execution.docker_image` but no `DockerRequirement`, which the worker
+runs on the host) is reported FAILED before anything is staged or run.
+`none` next to a container runtime changes nothing: `none,apptainer` behaves
+like `apptainer`.
 
 | `--runtime` value | Container tasks | Bare tasks |
 |---|---|---|
-| `none` | Skipped | Yes |
-| `docker` | Yes (Docker) | Yes (implicit) |
-| `apptainer` | Yes (Apptainer) | Yes (implicit) |
-| `none,apptainer` | Yes (Apptainer) | Yes |
+| `none` | Skipped | Only with `--allow-host-tools` (required to start) |
+| `docker` | Yes (Docker) | Only with `--allow-host-tools` |
+| `apptainer` | Yes (Apptainer) | Only with `--allow-host-tools` |
+| `none,apptainer` | Yes (Apptainer) | Only with `--allow-host-tools` |
 
 ```bash
-# Use Docker for containerized tasks (also handles bare tasks)
+# Use Docker for containerized tasks
 gowe-worker --runtime docker
 
-# Use Apptainer for HPC environments (also handles bare tasks)
+# Use Apptainer for HPC environments
 gowe-worker --runtime apptainer
 
 # Apptainer with local SIF images
 gowe-worker --runtime apptainer --image-dir /scout/containers/
 
 # No containers - only bare execution (DockerRequirement tasks are skipped)
-gowe-worker --runtime none
+gowe-worker --runtime none --allow-host-tools
 
-# Explicit multi-runtime: advertise both capabilities
-gowe-worker --runtime none,apptainer
+# Apptainer, and also tools without a container on the host
+gowe-worker --runtime none,apptainer --allow-host-tools
 ```
 
 ### Custom work directory
@@ -732,9 +815,11 @@ storage host only, and is used for nothing else), and for `http://`/`https://` s
 - A request carrying the token does not follow a redirect to another scheme,
   host or port: the request fails with `redirect to another scheme, host or
   port refused ... (to https://other.example)` (scheme and host only, never
-  the target's path or query), and is not retried. Redirects within the same
-  scheme, host and port, and redirects of requests without the token, are
-  followed as before.
+  the target's path or query), and is not retried. The same holds for a
+  request carrying a `--http-credentials` credential. Redirects within the
+  same scheme, host and port, and redirects of requests without any
+  credential, are followed (subject to the
+  [stage-in network rule](#stage-in-network-rule)).
 
 The task's `HTTPHeaders` override is applied to every request as before.
 
@@ -765,19 +850,20 @@ uses this to match tasks to capable workers.
 
 ### none (default)
 
-Executes commands directly on the host system. Tasks with `DockerRequirement`
-are **not dispatched** to `none`-only workers — they stay queued until a
-container-capable worker picks them up.
+Executes commands directly on the host system, so it needs
+`--allow-host-tools` (the worker refuses to start without it). Tasks with
+`DockerRequirement` are **not dispatched** to `none`-only workers — they stay
+queued until a container-capable worker picks them up.
 
 ```bash
-gowe-worker --runtime none
+gowe-worker --runtime none --allow-host-tools
 ```
 
 ### docker
 
-Executes containerized tasks via Docker. Also handles bare tasks (no
-`DockerRequirement`) by running commands locally. Requires Docker daemon
-running and user in docker group.
+Executes containerized tasks via Docker. Handles bare tasks (no
+`DockerRequirement`) by running commands locally only with
+`--allow-host-tools`. Requires Docker daemon running and user in docker group.
 
 ```bash
 gowe-worker --runtime docker
@@ -785,8 +871,9 @@ gowe-worker --runtime docker
 
 ### apptainer
 
-Executes containerized tasks via Apptainer (Singularity). Also handles bare
-tasks. Suitable for HPC clusters and rootless container execution.
+Executes containerized tasks via Apptainer (Singularity). Handles bare tasks
+only with `--allow-host-tools`. Suitable for HPC clusters and rootless
+container execution.
 
 ```bash
 gowe-worker --runtime apptainer
@@ -795,12 +882,13 @@ gowe-worker --runtime apptainer
 ### Multi-runtime
 
 Workers can advertise multiple runtimes. The scheduler dispatches container
-tasks only to workers with a container runtime; bare tasks go to any worker.
-At execution time, the worker selects the appropriate runtime per task.
+tasks only to workers with a container runtime; bare tasks only to workers
+started with `--allow-host-tools` (or of an older release). At execution time,
+the worker selects the appropriate runtime per task.
 
 ```bash
 # Can handle both bare and Apptainer tasks
-gowe-worker --runtime none,apptainer
+gowe-worker --runtime none,apptainer --allow-host-tools
 ```
 
 ## Service Mode

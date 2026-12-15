@@ -62,9 +62,13 @@ func TestWorkerGroupsNavAndPeerColumn(t *testing.T) {
 			if got := strings.Contains(body, "192.0.2.50"); got != c.peer {
 				t.Errorf("peer address shown = %v, want %v", got, c.peer)
 			}
-			// Hostname and last seen are shown for an offline worker too.
-			if !strings.Contains(body, "off.example") || !strings.Contains(body, "1h ago") {
-				t.Error("the offline worker's hostname or last seen is missing")
+			// Last seen is shown for an offline worker too; the hostname to
+			// server admins only (others see the fleet roster's fields).
+			if !strings.Contains(body, "1h ago") {
+				t.Error("the offline worker's last seen is missing")
+			}
+			if got := strings.Contains(body, "off.example"); got != c.peer {
+				t.Errorf("hostname shown = %v, want %v", got, c.peer)
 			}
 		})
 	}

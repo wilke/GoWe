@@ -66,10 +66,14 @@ type ActiveTaskEntry struct {
 	ExecutorType ExecutorType `json:"executor_type"`
 	// WorkerGroup is the task's worker_group hint ("default" when empty or
 	// unreadable).
-	WorkerGroup string     `json:"worker_group"`
-	Priority    int        `json:"priority"`
-	CreatedAt   time.Time  `json:"created_at"`
-	StartedAt   *time.Time `json:"started_at,omitempty"`
+	WorkerGroup string `json:"worker_group"`
+	// SubmissionPriority is the priority of the task's top-level submission
+	// (Submission.Priority); with Priority, the top-level submission's age
+	// and CreatedAt it is the task's place in the worker queue.
+	SubmissionPriority int        `json:"submission_priority"`
+	Priority           int        `json:"priority"`
+	CreatedAt          time.Time  `json:"created_at"`
+	StartedAt          *time.Time `json:"started_at,omitempty"`
 	// Owner is the submission's submitter ("" when the submission row is
 	// gone, which only an admin sees).
 	Owner        string `json:"owner"`
@@ -83,7 +87,8 @@ type ActiveTaskEntry struct {
 }
 
 // ActiveTaskList is an active tasks list: at most the limit's entries,
-// highest priority then oldest first, with the true totals.
+// in the worker queue order (submission priority, task priority, top-level
+// submission age, task age), with the true totals.
 type ActiveTaskList struct {
 	Tasks []ActiveTaskEntry `json:"tasks"`
 	// Total is the number of tasks the state filter selects (before the cap).

@@ -66,6 +66,16 @@ func scanTimePtr(raw *string) (*time.Time, error) {
 	return &t, nil
 }
 
+// queueTime parses tasks.root_created_at, which only orders the queue:
+// zero when empty (not backfilled yet) or unreadable, never an error.
+func queueTime(raw string) time.Time {
+	t, err := parseTimeOrZero(raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // parseTimeOrZero parses an RFC3339Nano time string, returning zero time for empty strings.
 func parseTimeOrZero(value string) (time.Time, error) {
 	if value == "" {
@@ -670,11 +680,21 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 		secretNamesCol = &s
 	}
 
+	// Queue order (#419): a top-level submission is its own root and keeps
+	// sub.Priority; a child takes the root and the priority of its parent
+	// task's submission tree (itself and sub.Priority when that is gone).
+	// Read in the INSERT, so no set-priority can fall between read and write.
+	parentRoot := `(SELECT p.root_submission_id FROM tasks pt JOIN submissions p ON p.id = pt.submission_id
+	                WHERE pt.id = ? AND p.root_submission_id != '')`
+	parentPriority := `(SELECT r.priority FROM tasks pt JOIN submissions p ON p.id = pt.submission_id
+	                    JOIN submissions r ON r.id = p.root_submission_id WHERE pt.id = ?)`
 	_, err = ex.ExecContext(ctx,
 		`INSERT INTO submissions (id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state,
 		 prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, submitted_inputs,
-		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at,
+		 root_submission_id, priority)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		         COALESCE(`+parentRoot+`, ?), COALESCE(`+parentPriority+`, ?))`,
 		sub.ID, sub.WorkflowID, sub.WorkflowName, string(sub.State),
 		string(inputsJSON), string(outputsJSON), s.dialect.jsonDoc(string(labelsJSON)),
 		sub.SubmittedBy, formatTime(sub.CreatedAt), completedAt,
@@ -685,6 +705,7 @@ func (s *SQLStore) insertSubmission(ctx context.Context, ex execer, sub *model.S
 		string(submittedInputsJSON),
 		secretsCol, secretNamesCol, sub.SecretsRetention, formatTimePtr(sub.SecretsPurgedAt),
 		storedStorageToken, storageHost, formatTimePtr(sub.StorageTokenPurgedAt),
+		sub.ParentTaskID, sub.ID, sub.ParentTaskID, sub.Priority,
 	)
 	return err
 }
@@ -731,7 +752,8 @@ func (s *SQLStore) GetSubmission(ctx context.Context, id string) (*model.Submiss
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, error, output_destination, output_state,
 		 prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, submitted_inputs,
-		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at
+		 secrets, secret_names, secrets_retention, secrets_purged_at, storage_token, storage_host, storage_token_purged_at,
+		 priority
 		 FROM submissions WHERE id = ?`, id,
 	).Scan(&sub.ID, &sub.WorkflowID, &sub.WorkflowName, &state,
 		&inputsJSON, &outputsJSON, &labelsJSON,
@@ -741,7 +763,8 @@ func (s *SQLStore) GetSubmission(ctx context.Context, id string) (*model.Submiss
 		&prestageStartedAt, &prestageCompletedAt, &poststageStartedAt, &poststageCompletedAt,
 		&submittedInputsJSON,
 		&secretsCol, &secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt,
-		&sub.StorageToken, &sub.StorageHost, &storageTokenPurgedAt)
+		&sub.StorageToken, &sub.StorageHost, &storageTokenPurgedAt,
+		&sub.Priority)
 
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -935,7 +958,7 @@ func (s *SQLStore) ListSubmissions(ctx context.Context, opts model.ListOptions) 
 // only GetSubmission (the scheduler's dispatch, retry and requeue path)
 // decrypts it. storage_host (plain, set and cleared with the token) is read
 // instead; non-empty means the submission carries a storage token.
-const submissionListColumns = `id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state, prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, secret_names, secrets_retention, secrets_purged_at, storage_host`
+const submissionListColumns = `id, workflow_id, workflow_name, state, inputs, outputs, labels, submitted_by, created_at, completed_at, user_token, token_expiry, auth_provider, parent_task_id, output_destination, output_state, prestage_started_at, prestage_completed_at, poststage_started_at, poststage_completed_at, secret_names, secrets_retention, secrets_purged_at, storage_host, priority`
 
 // scanSubmissionRows scans submissionListColumns rows, skipping (with an error
 // log) rows that fail token decryption or JSON/timestamp parsing so one corrupt
@@ -958,7 +981,7 @@ func (s *SQLStore) scanSubmissionRows(rows *sql.Rows) ([]*model.Submission, erro
 			&sub.OutputDestination, &sub.OutputState,
 			&prestageStartedAt, &prestageCompletedAt, &poststageStartedAt, &poststageCompletedAt,
 			&secretNamesJSON, &sub.SecretsRetention, &secretsPurgedAt,
-			&sub.StorageHost); err != nil {
+			&sub.StorageHost, &sub.Priority); err != nil {
 			return nil, err
 		}
 
@@ -1801,7 +1824,7 @@ const taskColumns = `id, submission_id, step_id, step_instance_id, state, execut
 	 stdout, stderr, exit_code, created_at, started_at, completed_at,
 	 tool, job, runtime_hints, scatter_index, dispatched_at, stage_in_ms, stage_out_ms,
 	 charged_cores, charged_ram_mb, charged_gpus, is_service, service_lost_at, service_missing_at,
-	 service_stop_requested_at, service_status, gpu_assignment`
+	 service_stop_requested_at, service_status, gpu_assignment, submission_priority, root_created_at`
 
 // checkInjectBlessed refuses to persist a non-terminal task that asks for the
 // user's token to be injected into the tool environment without naming the
@@ -1944,7 +1967,10 @@ func (s *SQLStore) insertTask(ctx context.Context, ex execQueryer, task *model.T
 
 	_, err = ex.ExecContext(ctx,
 		`INSERT INTO tasks (`+taskColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		         COALESCE((SELECT sb.priority FROM submissions sb WHERE sb.id = ?), 0),
+		         COALESCE((SELECT r.created_at FROM submissions sb JOIN submissions r ON r.id = sb.root_submission_id
+		                   WHERE sb.id = ?), ?))`,
 		task.ID, task.SubmissionID, task.StepID, task.StepInstanceID, string(task.State),
 		string(task.ExecutorType), task.ExternalID, task.BVBRCAppID,
 		string(inputsJSON), string(outputsJSON), string(dependsOnJSON),
@@ -1957,6 +1983,10 @@ func (s *SQLStore) insertTask(ctx context.Context, ex execQueryer, task *model.T
 		isService, formatTimePtr(task.ServiceLostAt), formatTimePtr(task.ServiceMissingAt),
 		formatTimePtr(task.ServiceStopRequestedAt), serviceStatusJSON,
 		nil, // gpu_assignment: only CheckoutTask writes it
+		// Queue order (#419): the priority of the task's submission (its
+		// root's) and its root's created_at, read in the INSERT; a task
+		// without a submission row sorts by its own created_at.
+		task.SubmissionID, task.SubmissionID, formatTime(task.CreatedAt),
 	)
 	return err
 }
@@ -2427,7 +2457,7 @@ func (s *SQLStore) GetActiveTasks(ctx context.Context) ([]*model.Task, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+taskColumns+`
 		 FROM tasks WHERE state IN (?, ?, ?, ?)
-		 ORDER BY priority DESC, created_at`,
+		 ORDER BY submission_priority DESC, priority DESC, root_created_at, created_at`,
 		string(model.TaskStatePending), string(model.TaskStateScheduled),
 		string(model.TaskStateQueued), string(model.TaskStateRunning))
 	if err != nil {
@@ -2612,6 +2642,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 	var state, executorType, createdAt string
 	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 	var isService int64
+	var rootCreatedAt string
 
 	err := row.Scan(
 		&task.ID, &task.SubmissionID, &task.StepID, &task.StepInstanceID, &state,
@@ -2624,6 +2655,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 		&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 		&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
 		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
+		&task.SubmissionPriority, &rootCreatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -2635,6 +2667,7 @@ func (s *SQLStore) scanTask(row scanner) (*model.Task, error) {
 	task.State = model.TaskState(state)
 	task.ExecutorType = model.ExecutorType(executorType)
 	task.IsService = isService != 0
+	task.RootCreatedAt = queueTime(rootCreatedAt)
 	if task.ServiceLostAt, err = scanTimePtr(serviceLostAt); err != nil {
 		return nil, err
 	}
@@ -2704,6 +2737,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 		var state, executorType, createdAt string
 		var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 		var isService int64
+		var rootCreatedAt string
 
 		if err := rows.Scan(
 			&task.ID, &task.SubmissionID, &task.StepID, &task.StepInstanceID, &state,
@@ -2716,6 +2750,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 			&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 			&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
 			&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
+			&task.SubmissionPriority, &rootCreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2723,6 +2758,7 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 		task.State = model.TaskState(state)
 		task.ExecutorType = model.ExecutorType(executorType)
 		task.IsService = isService != 0
+		task.RootCreatedAt = queueTime(rootCreatedAt)
 		if t, err := scanTimePtr(serviceLostAt); err != nil {
 			slog.Error("skipping corrupt task row", "id", task.ID, "error", err)
 			continue
@@ -2808,30 +2844,41 @@ func (s *SQLStore) scanTasks(rows *sql.Rows) ([]*model.Task, error) {
 }
 
 // --- Session operations ---
+//
+// A session row is keyed by sessionKey(id), never by the id itself (the
+// session cookie), and its provider token is stored like a submission's
+// (encryptToken, bound to the row by sessionTokenAAD). Callers pass and get
+// the id; only the database holds the key.
 
 func (s *SQLStore) CreateSession(ctx context.Context, sess *model.Session) error {
-	s.logger.Debug("sql", "op", "insert", "table", "sessions", "id", sess.ID)
+	key := sessionKey(sess.ID)
+	s.logger.Debug("sql", "op", "insert", "table", "sessions", "key", key)
 
-	_, err := s.db.ExecContext(ctx,
+	storedToken, err := s.encryptToken(sess.Token, sessionTokenAAD(key))
+	if err != nil {
+		return fmt.Errorf("session token: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO sessions (id, user_id, username, role, token, token_exp, created_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.UserID, sess.Username, sess.Role,
-		sess.Token, sess.TokenExp.Unix(),
+		key, sess.UserID, sess.Username, sess.Role,
+		storedToken, sess.TokenExp.Unix(),
 		sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(),
 	)
 	return err
 }
 
 func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, error) {
-	s.logger.Debug("sql", "op", "select", "table", "sessions", "id", id)
+	key := sessionKey(id)
+	s.logger.Debug("sql", "op", "select", "table", "sessions", "key", key)
 
 	var sess model.Session
 	var tokenExp, createdAt, expiresAt int64
 
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, username, role, token, token_exp, created_at, expires_at
-		 FROM sessions WHERE id = ?`, id,
-	).Scan(&sess.ID, &sess.UserID, &sess.Username, &sess.Role,
+		`SELECT user_id, username, role, token, token_exp, created_at, expires_at
+		 FROM sessions WHERE id = ?`, key,
+	).Scan(&sess.UserID, &sess.Username, &sess.Role,
 		&sess.Token, &tokenExp, &createdAt, &expiresAt)
 
 	if err == sql.ErrNoRows {
@@ -2840,7 +2887,11 @@ func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, e
 	if err != nil {
 		return nil, err
 	}
+	if sess.Token, err = s.decryptToken(sess.Token, sessionTokenAAD(key)); err != nil {
+		return nil, fmt.Errorf("session token: %w", err)
+	}
 
+	sess.ID = id
 	sess.TokenExp = time.Unix(tokenExp, 0)
 	sess.CreatedAt = time.Unix(createdAt, 0)
 	sess.ExpiresAt = time.Unix(expiresAt, 0)
@@ -2849,9 +2900,10 @@ func (s *SQLStore) GetSession(ctx context.Context, id string) (*model.Session, e
 }
 
 func (s *SQLStore) DeleteSession(ctx context.Context, id string) error {
-	s.logger.Debug("sql", "op", "delete", "table", "sessions", "id", id)
+	key := sessionKey(id)
+	s.logger.Debug("sql", "op", "delete", "table", "sessions", "key", key)
 
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, key)
 	return err
 }
 
@@ -2924,7 +2976,7 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -2934,14 +2986,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
-		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare,
+		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare, nullableBool(w.HostTools),
 	)
 	return err
 }
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -2964,14 +3016,14 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var state, runtime, labelsJSON, datasetsJSON, lastSeen, registeredAt string
 	var gpuEnabled, serviceMode, gpuShare int
 	var maxCPUs, maxMem sql.NullInt64
-	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem sql.NullInt64
+	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem, hostTools sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
 	var gpusJSON, usageJSON, usageAt, incarnation *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
-		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare); err != nil {
+		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare, &hostTools); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -3017,6 +3069,10 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	if cgroupMem.Valid {
 		v := cgroupMem.Int64 != 0
 		w.CgroupMemory = &v
+	}
+	if hostTools.Valid {
+		v := hostTools.Int64 != 0
+		w.HostTools = &v
 	}
 	var err error
 	if err = unmarshalJSON(labelsJSON, &w.Labels, "labels"); err != nil {
@@ -3414,14 +3470,27 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 // (when the checkout starts, or when its final worker update finds no row).
 // Selection considers runtime capability, worker group, and dataset affinity:
 //   - Runtime: if runtime is "none", only tasks without docker_image are eligible.
+//   - Host tools: a worker that registered host_tools false (and is not in
+//     service mode) gets only tasks that run in a container
+//     (model.Task.RunsInContainer: a tool with a DockerRequirement, a legacy
+//     task with a _docker_image input); host_tools NULL (older worker) is
+//     not checked.
 //   - Group: if workerGroup is non-empty, only tasks with matching or empty WorkerGroup.
 //   - Services: a service task (is_service) only to a service-mode worker,
 //     and a service-mode worker only service tasks, and only while the
 //     task's submission row exists and is not terminal (in SQL; checkEligible
 //     cannot repeat it: it sees only the task row).
 //   - Prestage datasets: task is skipped if worker lacks a required prestage dataset.
-//   - Cache datasets: among eligible tasks, prefer the one with the highest cache score
-//     (number of matching cache datasets). Ties are broken by creation order (oldest first).
+//   - Queue order (#419, batch workers): eligible tasks are considered by the
+//     priority of their top-level submission (higher first), their own
+//     priority (higher first), the creation time of their top-level
+//     submission (older first), then their own creation time (older first);
+//     sub-workflow tasks take the place of their top-level submission
+//     (queueAhead). A service-mode worker keeps task priority, then task age.
+//   - Selection among the first eligible tasks in queue order: a GPU worker
+//     prefers GPU tasks; then queue order, except that among tasks of the
+//     same queue rank (sameQueueRank) the highest cache score (number of
+//     matching cache datasets) wins; ties go to the first in queue order.
 //   - Capacity: per dimension (cores, RAM) the request must fit the effective
 //     capacity (min of the worker's max and its host's capacity), and the
 //     task's charge (request, else the worker's default share, else 0) must
@@ -3478,12 +3547,13 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerHostCPUs, workerHostMem, workerDefaultCores, workerDefaultMem sql.NullInt64
 	var workerGPUsJSON sql.NullString
 	var workerServiceMode, workerGPUShare bool
+	var workerHostTools sql.NullBool
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
-		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share
+		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share, host_tools
 		 FROM workers WHERE id = ?`, workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
-			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare); err != nil {
+			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare, &workerHostTools); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
@@ -3650,10 +3720,23 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		{`COALESCE(` + numHint("ram_mb") + `, 0)`, charge("ram_mb"), []any{nullableInt(defaultMem)}, capMem, freeMem, ownFreeMem},
 		{gpuRequest, gpuRequest, nil, capGPUs, freeGPUs, ownFreeGPUs},
 	}
+	// A worker that declared it runs no tools on its host (host_tools = 0;
+	// NULL is an older worker: allowed) takes only tasks that run in a
+	// container (model.Task.RunsInContainer). Not applied to a service-mode worker: it takes
+	// services only, which always run in a container.
+	noHostTools := workerHostTools.Valid && !workerHostTools.Bool && !workerServiceMode
 	// is_service value of the tasks this worker may take (see candidateQuery).
 	serviceModeArg := 0
 	if workerServiceMode {
 		serviceModeArg = 1
+	}
+	// Queue order (#419): the priority of the task's top-level submission,
+	// then the task's own priority, then the age of its top-level submission,
+	// then the task's age (queueAhead). A service-mode worker keeps the order
+	// by task priority and age: services are not affected.
+	queueOrder := `submission_priority DESC, priority DESC, root_created_at, created_at`
+	if workerServiceMode {
+		queueOrder = `priority DESC, created_at`
 	}
 	// candidateQuery builds a query for the QUEUED worker tasks this worker
 	// can take, in queue order: the aged predicate when aged (first: cheap
@@ -3708,6 +3791,12 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			query += `
 		   AND ` + group + ` IN ('', 'default')`
 		}
+		// Container: model.Task.RunsInContainer in SQL, as the Go check
+		// below.
+		if noHostTools {
+			query += `
+		   AND ` + runsInContainerSQL(d)
+		}
 		// GPU: a CPU-only worker skips tasks that require a GPU.
 		if !workerGPUEnabled {
 			query += `
@@ -3729,7 +3818,7 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		                 AND sub.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED'))`
 		}
 		query += extra + fmt.Sprintf(`
-		 ORDER BY priority DESC, created_at LIMIT %d`, limit)
+		 ORDER BY %s LIMIT %d`, queueOrder, limit)
 		return query, append(args, extraArgs...)
 	}
 
@@ -3767,10 +3856,16 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		if task.RuntimeHints != nil && task.RuntimeHints.DockerImage != "" {
 			taskNeedsContainer = true
 		}
-		if img, ok := task.Inputs["_docker_image"].(string); ok && img != "" {
+		imageInput := task.Inputs["_docker_image"]
+		if img, ok := imageInput.(string); ok && img != "" {
 			taskNeedsContainer = true
 		}
 		if taskNeedsContainer && !canRunContainers {
+			return 0, false
+		}
+		// Same rule as the candidate query and the worker's refusal of host
+		// tools (model.Task.RunsInContainer).
+		if noHostTools && !task.RunsInContainer() {
 			return 0, false
 		}
 
@@ -4017,11 +4112,17 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	if holder != nil {
 		// Re-run the candidate query without the held tasks, so they cannot
 		// fill the LIMIT window and hide the tasks behind them (the bind order
-		// follows the predicate: priority, priority, created_at, then one
-		// default share per cores / RAM charge expression; the GPU charge
-		// binds nothing).
+		// follows the predicate: the holder's queue keys (queueBehindSQL),
+		// then one default share per cores / RAM charge expression; the GPU
+		// charge binds nothing). Never a service-mode worker: queue order is
+		// the batch one.
 		var short, charged []string
-		extraArgs := []any{holder.Priority, holder.Priority, formatTime(holder.CreatedAt)}
+		var rootCreatedAt, createdAt string
+		if err := tx.QueryRowContext(ctx, `SELECT root_created_at, created_at FROM tasks WHERE id = ?`, holder.ID).
+			Scan(&rootCreatedAt, &createdAt); err != nil {
+			return nil, fmt.Errorf("read checkout holder queue keys: %w", err)
+		}
+		extraArgs := queueBehindArgs(holder, rootCreatedAt, createdAt)
 		if shortCores {
 			short = append(short, "cores")
 			charged = append(charged, charge("cores")+` != 0`)
@@ -4037,15 +4138,14 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			charged = append(charged, gpuRequest+` != 0`)
 		}
 		extra := `
-		   AND NOT ((priority < ? OR (priority = ? AND created_at >= ?)) AND (` + strings.Join(charged, ` OR `) + `))`
+		   AND NOT (` + queueBehindSQL + ` AND (` + strings.Join(charged, ` OR `) + `))`
 		if eligible, _, err = loadEligible(extra, extraArgs); err != nil {
 			return nil, err
 		}
 		// Defence in depth: the query already left the held tasks out.
 		kept := eligible[:0]
 		for _, e := range eligible {
-			behind := e.task.Priority < holder.Priority ||
-				(e.task.Priority == holder.Priority && !e.task.CreatedAt.Before(holder.CreatedAt))
+			behind := !queueAhead(e.task, holder)
 			c, m, g := chargeOf(e.task)
 			if behind && ((shortCores && c != 0) || (shortMem && m != 0) || (shortGPUs && g != 0)) {
 				continue
@@ -4085,22 +4185,30 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	}
 
 	var selected *model.Task
-	// Select best task: GPU workers prefer GPU tasks, then best cache score,
-	// then first.
+	// Select the best task, eligible being in queue order: a GPU worker
+	// prefers GPU tasks (whatever their place in the window); then the queue
+	// order decides, except that among tasks of the same queue rank (equal
+	// on every key but the task's own age: sameQueueRank) the best cache
+	// score wins; then the first. A service-mode worker keeps the earlier
+	// rule (best cache score anywhere in the window).
 	{
-		bestScore := -1
-		for _, e := range eligible {
-			score := e.cacheScore
-			if workerGPUEnabled && e.gpuMatch {
-				score += 100 // Strongly prefer GPU tasks on GPU workers
+		best := -1
+		for i, e := range eligible {
+			if best < 0 {
+				best = i
+				continue
 			}
-			if score > bestScore {
-				bestScore = score
-				selected = e.task
+			b := eligible[best]
+			gpuE, gpuB := workerGPUEnabled && e.gpuMatch, workerGPUEnabled && b.gpuMatch
+			switch {
+			case gpuE && !gpuB:
+				best = i
+			case gpuE == gpuB && e.cacheScore > b.cacheScore && (workerServiceMode || sameQueueRank(e.task, b.task)):
+				best = i
 			}
 		}
-		if selected == nil && len(eligible) > 0 {
-			selected = eligible[0].task
+		if best >= 0 {
+			selected = eligible[best].task
 		}
 	}
 
@@ -4176,6 +4284,44 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	return selected, nil
 }
 
+// queueAhead reports whether task a is ahead of task b in the batch worker
+// queue order (#419): higher submission priority (that of the top-level
+// submission), then higher task priority, then the older top-level
+// submission, then the older task. Equal keys are not ahead.
+func queueAhead(a, b *model.Task) bool {
+	if a.SubmissionPriority != b.SubmissionPriority {
+		return a.SubmissionPriority > b.SubmissionPriority
+	}
+	if a.Priority != b.Priority {
+		return a.Priority > b.Priority
+	}
+	if !a.RootCreatedAt.Equal(b.RootCreatedAt) {
+		return a.RootCreatedAt.Before(b.RootCreatedAt)
+	}
+	return a.CreatedAt.Before(b.CreatedAt)
+}
+
+// sameQueueRank reports whether a and b are equal on every queue key but the
+// task's own age: the same priorities and the same top-level submission age.
+func sameQueueRank(a, b *model.Task) bool {
+	return a.SubmissionPriority == b.SubmissionPriority && a.Priority == b.Priority &&
+		a.RootCreatedAt.Equal(b.RootCreatedAt)
+}
+
+// queueBehindSQL is true for a task that is not ahead of the task whose keys
+// queueBehindArgs binds (!queueAhead in SQL; the holder itself included).
+const queueBehindSQL = `(submission_priority < ? OR (submission_priority = ? AND
+	   (priority < ? OR (priority = ? AND
+	   (root_created_at > ? OR (root_created_at = ? AND created_at >= ?))))))`
+
+// queueBehindArgs binds queueBehindSQL for task h. rootCreatedAt and
+// createdAt are h's root_created_at and created_at column text as stored
+// (rows written before the fixed layout hold RFC3339Nano text, which a
+// re-formatted time would not compare equal to).
+func queueBehindArgs(h *model.Task, rootCreatedAt, createdAt string) []any {
+	return []any{h.SubmissionPriority, h.SubmissionPriority, h.Priority, h.Priority, rootCreatedAt, rootCreatedAt, createdAt}
+}
+
 // checkoutHoldScan bounds the hold rule's search (CheckoutTask, findHolder):
 // at most this many short, aged tasks are examined per checkout.
 const checkoutHoldScan = 50
@@ -4193,6 +4339,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 	var stateStr, executorType, createdAt string
 	var startedAt, completedAt, dispatchedAt, serviceLostAt, serviceMissingAt, serviceStopAt, serviceStatus, gpuAssignment *string
 	var isService int64
+	var rootCreatedAt string
 
 	if err := rows.Scan(
 		&task.ID, &task.SubmissionID, &task.StepID, &task.StepInstanceID, &stateStr,
@@ -4205,6 +4352,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 		&task.ScatterIndex, &dispatchedAt, &task.StageInMs, &task.StageOutMs,
 		&task.ChargedCores, &task.ChargedRamMB, &task.ChargedGPUs,
 		&isService, &serviceLostAt, &serviceMissingAt, &serviceStopAt, &serviceStatus, &gpuAssignment,
+		&task.SubmissionPriority, &rootCreatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -4212,6 +4360,7 @@ func (s *SQLStore) scanCheckoutRow(rows *sql.Rows) (*model.Task, error) {
 	task.State = model.TaskState(stateStr)
 	task.ExecutorType = model.ExecutorType(executorType)
 	task.IsService = isService != 0
+	task.RootCreatedAt = queueTime(rootCreatedAt)
 	if t, err := scanTimePtr(serviceLostAt); err != nil {
 		slog.Error("skipping corrupt task row in checkout", "id", task.ID, "error", err)
 		return nil, nil
@@ -5097,4 +5246,15 @@ func validatedOrderBy(sortBy, sortDir string, allowed map[string]string, default
 		dir = "ASC"
 	}
 	return col + " " + dir + ", id"
+}
+
+// runsInContainerSQL is model.Task.RunsInContainer for a tasks row: a tool
+// with a DockerRequirement key in its requirements or hints, or a task
+// without a tool whose _docker_image input is set. A tool or inputs value
+// that is not a JSON object counts as no container (never an error).
+func runsInContainerSQL(d dialect) string {
+	return `(COALESCE(CASE WHEN ` + d.jsonValid("tool") + ` THEN (` + d.jsonHasKey("tool", "requirements.DockerRequirement") +
+		` OR ` + d.jsonHasKey("tool", "hints.DockerRequirement") + `) END, FALSE)
+		        OR (COALESCE(tool, '') IN ('', 'null', '{}')
+		            AND COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> ''))`
 }

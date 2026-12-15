@@ -26,7 +26,7 @@ import (
 // server admin is the front end's input (ui.GroupActor.IsAdmin); both derive
 // it per request by the same rule: the REST API in apiAuthMiddleware, the UI
 // in its LiveRoleMiddleware and AdminMiddleware (configured admin or stored
-// role admin; the UI does not consult the auth denylist).
+// role admin; both refuse a user or token on the auth denylist).
 
 var _ ui.GroupAdmin = (*Server)(nil)
 
@@ -209,6 +209,35 @@ func (s *Server) ListActiveTasks(ctx context.Context, actor ui.GroupActor, q ui.
 		return nil, s.internalErrFor(actor, "", err)
 	}
 	return out, nil
+}
+
+// SetSubmissionPriority implements ui.GroupAdmin: server admins only (401
+// for no user, 403 for anyone else), a priority in range (400), an existing
+// (404) top-level (400 naming its top-level submission) submission. Logged
+// with the actor, the old and the new priority.
+func (s *Server) SetSubmissionPriority(ctx context.Context, actor ui.GroupActor, id string, priority int) (*ui.SubmissionPriorityChange, error) {
+	if e := errUnauthenticated(actor); e != nil {
+		return nil, e
+	}
+	if e := requireAdminActor(actor); e != nil {
+		return nil, e
+	}
+	if err := model.ValidateSubmissionPriority(priority); err != nil {
+		return nil, groupErr(ui.GroupErrInvalid, err.Error())
+	}
+	old, err := s.store.SetSubmissionPriority(ctx, id, priority)
+	var notTop *store.NotTopLevelError
+	switch {
+	case errors.Is(err, store.ErrSubmissionNotFound):
+		return nil, groupErr(ui.GroupErrNotFound, model.NewNotFoundError("submission", id).Message)
+	case errors.As(err, &notTop):
+		return nil, groupErr(ui.GroupErrInvalid, fmt.Sprintf(
+			"submission %s is a sub-workflow submission: set the priority of its top-level submission %s", id, notTop.RootID))
+	case err != nil:
+		return nil, s.internalErrFor(actor, "", err)
+	}
+	s.logger.Info("submission priority changed", "submission_id", id, "by", actor.Username, "old", old, "new", priority)
+	return &ui.SubmissionPriorityChange{SubmissionID: id, OldPriority: old, Priority: priority}, nil
 }
 
 // errRuleNotFound is the 404 of a group without a rule.

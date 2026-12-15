@@ -30,6 +30,11 @@ type StageOptions struct {
 	// the task's directories or, for entries that are not updated in place,
 	// inside an input of the job.
 	TrustSources bool
+	// CheckSource, when set (a worker with --input-root), is called with the
+	// absolute host path of every entry source before it is copied, linked
+	// or mounted, and with the real path of every file outside a copied
+	// directory that a symlink in it leads to; an error refuses the entry.
+	CheckSource func(path string) error
 }
 
 // StageResult contains staging results.
@@ -86,11 +91,13 @@ func Stage(tool *cwl.CommandLineTool, inputs map[string]any, workDir string, opt
 		return nil, err
 	}
 
+	// Items of a listing written as an array are the tool document's own.
+	_, toolDoc := listingRaw.([]any)
 	for _, item := range listing {
 		if item == nil {
 			continue
 		}
-		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname, policy)
+		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname, policy, toolDoc)
 		if err != nil {
 			return nil, err
 		}

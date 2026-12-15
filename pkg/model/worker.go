@@ -74,12 +74,54 @@ type Worker struct {
 	ServiceMode bool `json:"service_mode,omitempty"`
 	// GPUShare: the server assigns this service-mode worker's GPU devices to services by declared memory (gowe:Execution.gpu_memory).
 	GPUShare bool `json:"gpu_share,omitempty"`
+	// HostTools is declared at registration: whether the worker runs tools
+	// without a container directly on its host (--allow-host-tools). nil
+	// means not reported (a worker older than the field), treated as true.
+	// CheckoutTask offers a worker with false only tasks that name a
+	// container image.
+	HostTools *bool `json:"host_tools,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,
 	// every /workers/{id}/* request must carry it in the X-Worker-Incarnation
 	// header. Never serialized: only the registration answer returns it.
 	Incarnation string `json:"-"`
+}
+
+// FleetView returns a new Worker holding only the fields of the fleet roster
+// that every signed-in user may see (GET /api/v1/fleet, and the UI workers
+// page for non-admins): id, name, state, group, runtime, version, GPU
+// enabled, last seen, current task and the degraded-mode labels. Hostname,
+// GPU device, datasets, host and capacity details, key id and peer address
+// are left out. w is not modified.
+func (w *Worker) FleetView() *Worker {
+	return &Worker{
+		ID:          w.ID,
+		Name:        w.Name,
+		State:       w.State,
+		Group:       w.Group,
+		Runtime:     w.Runtime,
+		Version:     w.Version,
+		GPUEnabled:  w.GPUEnabled,
+		LastSeen:    w.LastSeen,
+		CurrentTask: w.CurrentTask,
+		Labels:      fleetDegradedLabels(w.Labels),
+	}
+}
+
+// fleetDegradedLabels filters a worker's labels down to the degraded-mode
+// flags exposed in the fleet roster.
+func fleetDegradedLabels(labels map[string]string) map[string]string {
+	var out map[string]string
+	for _, k := range []string{"inherit_host_env", "apptainer_containall", "host_tools"} {
+		if v, ok := labels[k]; ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // WorkerRemovalSilence is how long a worker must have sent no heartbeat

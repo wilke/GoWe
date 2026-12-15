@@ -88,6 +88,13 @@ type HTTPStagerConfig struct {
 	// over https (not with InsecureSkipVerify) or http to a loopback IP
 	// address. Empty: the token is never sent over http(s).
 	StagingTokenHosts []string
+
+	// DenyPrivate (--stage-in-deny-private) also refuses http(s) staging
+	// connections to loopback, private (RFC 1918, fc00::/7) and unspecified
+	// addresses; link-local and cloud metadata addresses are always refused.
+	// Hosts in StagingTokenHosts, Credentials, the UploadPath host and the
+	// Shock hosts are exempt.
+	DenyPrivate bool
 }
 
 // S3StagerConfig contains S3/S3-compatible stager settings.

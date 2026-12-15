@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/me/gowe/pkg/staging"
 )
 
 // NormalizeOutputFiles walks a collected CWL output object (as produced by
@@ -209,13 +211,23 @@ func normalizeBatch(nodes []*fsNode, rootDir string) error {
 		if filepath.Base(path) == basename {
 			continue // already consistent.
 		}
-		if !withinRoot(path, rootDir) {
+		parent := rawParent(path)
+		if !withinRoot(path, parent, rootDir) {
 			// outputEval may legally return an input File object whose path
 			// points outside this tool's own output tree (e.g. staged input
 			// data). Never rename data GoWe doesn't own.
 			continue
 		}
-		ops = append(ops, &renameOp{n: n, oldPath: path, newPath: filepath.Join(filepath.Dir(path), basename)})
+		// The new name stays in the same directory: a basename is a plain
+		// file name, never a path.
+		if err := staging.CheckPlainFileName(basename); err != nil {
+			return fmt.Errorf("cwloutput: output %q: cannot rename to basename %q: %w", path, basename, err)
+		}
+		newPath := parent + string(filepath.Separator) + basename
+		if strings.HasSuffix(parent, string(filepath.Separator)) {
+			newPath = parent + basename
+		}
+		ops = append(ops, &renameOp{n: n, oldPath: path, newPath: newPath})
 	}
 	if len(ops) == 0 {
 		return nil
@@ -224,9 +236,15 @@ func normalizeBatch(nodes []*fsNode, rootDir string) error {
 	var errs []string
 
 	// Ambiguous: two or more sources want the same final name.
+	// Targets are compared by real directory, so two spellings of one
+	// directory do not hide a collision.
 	byTarget := make(map[string][]*renameOp)
 	for _, op := range ops {
-		byTarget[op.newPath] = append(byTarget[op.newPath], op)
+		key := op.newPath
+		if real, err := filepath.EvalSymlinks(rawParent(op.newPath)); err == nil {
+			key = filepath.Join(real, filepath.Base(op.newPath))
+		}
+		byTarget[key] = append(byTarget[key], op)
 	}
 	for target, group := range byTarget {
 		if len(group) > 1 {
@@ -303,9 +321,12 @@ func nodePath(node map[string]any) string {
 	return ""
 }
 
-// withinRoot reports whether path is rootDir itself or is nested under it.
-// An empty rootDir disables the check (always true).
-func withinRoot(path, rootDir string) bool {
+// withinRoot reports whether path is rootDir itself or is nested under it,
+// both as written and by the real path of parent, the directory a rename of
+// path takes place in (symbolic links followed as the kernel does, so a
+// link before ".." counts). An empty rootDir disables the check (always
+// true).
+func withinRoot(path, parent, rootDir string) bool {
 	if rootDir == "" {
 		return true
 	}
@@ -314,10 +335,38 @@ func withinRoot(path, rootDir string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	if absPath == absRoot {
-		return true
+	if absPath != absRoot && !strings.HasPrefix(absPath, absRoot+string(filepath.Separator)) {
+		return false
 	}
-	return strings.HasPrefix(absPath, absRoot+string(filepath.Separator))
+	if !filepath.IsAbs(parent) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return false
+		}
+		parent = wd + string(filepath.Separator) + parent
+	}
+	realParent, err1 := filepath.EvalSymlinks(parent)
+	realRoot, err2 := filepath.EvalSymlinks(absRoot)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realParent)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// rawParent returns the directory part of path without lexical cleaning
+// (filepath.Dir would collapse "link/.."): everything before the last
+// separator, "/" for a top-level path, "." for a bare name.
+func rawParent(path string) string {
+	path = strings.TrimRight(path, string(filepath.Separator))
+	i := strings.LastIndex(path, string(filepath.Separator))
+	switch {
+	case i < 0:
+		return "."
+	case i == 0:
+		return string(filepath.Separator)
+	}
+	return path[:i]
 }
 
 // updateNodePaths updates a File/Directory node's path, location, and (for

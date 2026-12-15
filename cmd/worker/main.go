@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/logging"
 	"github.com/me/gowe/internal/worker"
 	"github.com/me/gowe/pkg/model"
@@ -39,11 +40,12 @@ func main() {
 	flag.StringVar(&cfg.HostID, "host-id", "", "Host identity reported at registration, used verbatim (1-64 chars of [A-Za-z0-9._-]; default: hash of /etc/machine-id, boot id or hostname)")
 	var workerKeyArgv, workerKeyFile string
 	flag.StringVar(&workerKeyArgv, "worker-key", "", "REFUSED (any use, even empty): the key would be visible in /proc/<pid>/cmdline; use --worker-key-file")
-	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on every worker")
+	flag.StringVar(&workerKeyFile, "worker-key-file", "", "File holding the worker authentication key sent as X-Worker-Key (regular file, mode 0600 or stricter, and not under --workdir/--image-dir/--pre-stage-dir/--extra-bind/--dataset/--input-root paths, which tools can read). Key file only: --worker-key (argv) and "+workerKeyEnv+" (environment) are refused because both are readable by same-uid host processes (/proc/<pid>/cmdline, /proc/<pid>/environ), and tools without DockerRequirement run on the host on a worker with --allow-host-tools")
 	flag.StringVar(&cfg.Runtime, "runtime", "none", "Container runtime(s), comma-separated (docker, apptainer, none)")
 	flag.StringVar(&cfg.WorkDir, "workdir", "", "Local working directory (default: $TMPDIR/gowe-worker)")
 	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket; shock:// is refused: Shock uploads follow a submission's output_destination)")
 	flag.DurationVar(&cfg.Poll, "poll", 5*time.Second, "Poll interval")
+	expressionTimeout := flag.Duration("expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 	flag.BoolVar(&cfg.KeepTaskDirs, "keep-task-dirs", false, "Retain task working directories after successful completion (failed tasks are always kept)")
 	flag.DurationVar(&cfg.KeptTaskDirTTL, "kept-task-dir-ttl", 0, "Remove kept task directories (failed, cancelled, debug, --keep-task-dirs, earlier attempts) whose <dir>.kept marker is older than this, checked at start-up and hourly (0 = never; otherwise at least 1h, e.g. 720h)")
 
@@ -66,6 +68,7 @@ func main() {
 	// Degraded-mode flags (reduced tool isolation).
 	flag.BoolVar(&cfg.InheritHostEnv, "inherit-host-env", false, "DEGRADED: let tools run directly on the host (--runtime none) inherit the worker's full environment instead of an allow-list")
 	flag.BoolVar(&cfg.ApptainerNoContainall, "apptainer-no-containall", false, "DEGRADED: run Apptainer without --containall (--cleanenv is kept), for hosts without namespace support")
+	flag.BoolVar(&cfg.AllowHostTools, "allow-host-tools", false, "DEGRADED: run tools without a container (no DockerRequirement) directly on this host as the worker's user, which can read the worker key file, --secret values and other tasks' files (trusted single-tenant groups only); without it such tasks fail, and the server routes them to a worker that has it. Required with --runtime none")
 
 	// GPU flags.
 	flag.BoolVar(&cfg.GPU.Enabled, "gpu", false, "Enable GPU support (passes --nv to Apptainer, --gpus to Docker)")
@@ -99,6 +102,7 @@ func main() {
 	flag.StringVar(&preStageDir, "pre-stage-dir", "", "Directory with pre-staged datasets (auto-scanned, bind-mounted into containers)")
 	flag.Var(&hostres.StringSliceFlag{Values: &extraBindPaths}, "extra-bind", "Extra bind mount path (repeatable, also comma-separated)")
 	flag.Var(&hostres.StringMapFlag{Values: &datasetAliases}, "dataset", "Dataset alias 'id=path' (repeatable, also comma-separated)")
+	flag.Var(&hostres.StringSliceFlag{Values: &cfg.InputRoots}, "input-root", "Directory local job inputs may come from (repeatable, also comma-separated). With at least one, local File/Directory inputs must lie (symlinks resolved) below an --input-root, --workdir, a file:// --stage-out, --shared-stage-out-dir, --pre-stage-dir, a --dataset or an --extra-bind path; without any, local inputs are not confined (WARN)")
 
 	// Secret environment variables for containers.
 	var secretVars map[string]string
@@ -133,6 +137,8 @@ func main() {
 	flag.StringVar(&httpUploadMethod, "http-upload-method", "PUT", "HTTP method for uploads (PUT or POST)")
 	var stagingTokenHostArgs []string
 	flag.Var(&rawListFlag{values: &stagingTokenHostArgs}, "staging-token-http-hosts", "Hosts ('host' or 'host:port', ASCII names only, exact and case-insensitive match against the URL's host, the scheme's default port implied when absent, no wildcards) that may receive the submitter's staging token over https (never with --insecure), or http to a loopback IP address (127.0.0.0/8, [::1]; not 'localhost') (repeatable, also comma-separated; default none: the token is never sent over http(s))")
+	var stageInDenyPrivate bool
+	flag.BoolVar(&stageInDenyPrivate, "stage-in-deny-private", false, "Also refuse http(s) staging connections to loopback, private (RFC 1918, fc00::/7) and unspecified addresses (link-local and cloud metadata addresses are always refused); hosts named in --staging-token-http-hosts, --http-credentials, --http-upload-url and --shock-host are exempt")
 
 	// S3 stager flags.
 	var s3Endpoint string
@@ -189,6 +195,10 @@ func main() {
 	}
 
 	logger := logging.NewLogger(logging.ParseLevel(*logLevel), *logFormat)
+	cwlexpr.SetTimeLimit(*expressionTimeout)
+	if *expressionTimeout <= 0 {
+		logger.Warn("CWL expression time limit disabled (--expression-timeout)")
+	}
 
 	// Resolve the worker key (file or env only; argv is refused).
 	workerKeyOnArgv, shockTokenOnArgv := false, false
@@ -217,6 +227,9 @@ func main() {
 	}
 	if cfg.ApptainerNoContainall {
 		logger.Warn("--apptainer-no-containall is set: Apptainer containers share the host PID namespace and /tmp; only --cleanenv remains")
+	}
+	if cfg.AllowHostTools {
+		logger.Warn("--allow-host-tools is set: tools without a container run directly on this host as the worker's user and can read its key file, secrets and other tasks' files")
 	}
 
 	// Validate --concurrency (the capacity and GPU inventory checks follow in
@@ -265,6 +278,12 @@ func main() {
 	}
 	cfg.ServicePortLo, cfg.ServicePortHi = portLo, portHi
 
+	// Without a container runtime every tool runs on the host.
+	if err := checkHostToolsFlag(declaredRuntime, cfg.Runtime, cfg.AllowHostTools); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+
 	// Parse Docker host path map from flag or environment variable.
 	if dockerHostPathMapStr == "" {
 		dockerHostPathMapStr = os.Getenv("DOCKER_HOST_PATH_MAP")
@@ -302,6 +321,7 @@ func main() {
 		}
 		bound := []string{cfg.PreStageDir, cfg.ImageDir, workDir}
 		bound = append(bound, cfg.ExtraBinds...)
+		bound = append(bound, cfg.InputRoots...)
 		for _, p := range cfg.Datasets {
 			bound = append(bound, p)
 		}
@@ -411,6 +431,8 @@ func main() {
 	}
 	cfg.Stager.HTTP.StagingTokenHosts = stagingTokenHosts
 	logger.Info("staging token http hosts", "hosts", stagingTokenHosts)
+	cfg.Stager.HTTP.DenyPrivate = stageInDenyPrivate
+	logger.Info("http(s) staging network rule", "deny_link_local_and_metadata", true, "deny_private", stageInDenyPrivate)
 
 	// Load credentials from file if specified.
 	if httpCredentials != "" {
@@ -515,6 +537,7 @@ func main() {
 		"service_mode", cfg.ServiceMode,
 		"keep_services", cfg.KeepServices,
 		"gpu_share", cfg.GPUShare,
+		"allow_host_tools", cfg.AllowHostTools,
 	)
 
 	// Non-zero also when a newer process of this worker took up its row
@@ -549,6 +572,20 @@ func parsePathMap(s string) map[string]string {
 		}
 	}
 	return result
+}
+
+// checkHostToolsFlag refuses a worker without a container runtime (after
+// validateInstalledRuntimes: --runtime none, or no declared runtime
+// installed) unless --allow-host-tools is set: it could run every tool only
+// directly on the host. A "none" next to a container runtime changes
+// nothing: tools with a DockerRequirement run in that runtime and tools
+// without one need --allow-host-tools in any case.
+func checkHostToolsFlag(declared, installed string, allow bool) error {
+	if allow || model.HasContainerRuntime(model.ContainerRuntime(installed)) {
+		return nil
+	}
+	return fmt.Errorf("--runtime %s leaves no container runtime (installed: %s): every tool would run directly on this host as the worker's user; "+
+		"use --runtime apptainer or docker, or start with --allow-host-tools (trusted single-tenant groups only)", declared, installed)
 }
 
 // validateInstalledRuntimes checks that each declared runtime binary actually

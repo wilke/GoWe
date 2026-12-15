@@ -234,12 +234,15 @@ func verifyImageForToken(runtime, imageRef, imageDir string, allowed []string, c
 			return "", fmt.Errorf("token injection refused: image %q digest %s is not blessed; expected one of [%s]", imageRef, strings.ToLower(m[1]), expected)
 		}
 		if runtime == "apptainer" {
-			return toolexec.ResolveApptainerImage(imageRef, imageDir), nil
+			return toolexec.ResolveApptainerImage(imageRef, imageDir)
 		}
 		return "", nil
 	}
 
-	resolved := toolexec.ResolveApptainerImage(imageRef, imageDir)
+	resolved, err := toolexec.ResolveApptainerImage(imageRef, imageDir)
+	if err != nil {
+		return "", fmt.Errorf("token injection refused: %w", err)
+	}
 	real, err := filepath.EvalSymlinks(resolved)
 	if err != nil {
 		return "", fmt.Errorf("token injection refused: resolve image %q: %w", resolved, err)

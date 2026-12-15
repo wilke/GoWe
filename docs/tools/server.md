@@ -30,6 +30,7 @@ gowe-server [flags]
 | `--image-dir` | `""` | Base directory for resolving relative `.sif` image paths in `DockerRequirement` |
 | `--config` | `""` | Path to the server config file (JSON): `admins` and the PostgreSQL `database` block (see [Database](#database)); any other top-level key is a start-up error. The worker group access policy is stored in the database, not here (see [Worker Group Access](#worker-group-access)) |
 | `--scheduler-poll` | `2s` | Scheduler poll interval |
+| `--expression-timeout` | `30s` | Wall-clock time limit for one CWL JavaScript expression evaluation (`expressionLib` included); an evaluation over it fails the step (the scheduler evaluates `when`, `valueFrom`, scatter and ExpressionTool expressions in its tick, so an endless one would hold every submission), like any expression error. `0` = no limit. See [CWL-Specs §3.9.7](../CWL-Specs.md#397-evaluation-limits) |
 | `--checkout-hold-after` | `10m` | After a queued task has waited this long for capacity on a worker that runs several tasks, that worker stops taking later tasks that need the same capacity (`0` disables; see [Capacity accounting at checkout](#capacity-accounting-at-checkout)) |
 | `--workspace-staging` | `""` | Workspace staging mode: `server` (pre/post-stage `ws://` on server) or empty (passthrough to workers). A `shock://` output destination is never post-staged (`output_state` `skipped`): the workers upload it |
 | `--shock-intermediate-expiration` | `30D` | Expiration of the Shock nodes workers create for intermediate outputs under a `shock://` output destination, in Shock's form (`^\d+(M\|H\|D)$`); empty = never. A task's outputs are intermediate only if its step feeds no workflow output, every consumer is a CommandLineTool certain to run on the worker executor whatever workers are online (forced/default executor `worker`, or the step's `gowe:Execution` says `executor: worker`; an auto-promoted DockerRequirement step or a `worker_group` alone does not count) and the submission is not a child; everything else (also any doubt) is final and never expires. The number must be at least 1. Invalid value: start-up error |
@@ -73,7 +74,7 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-backend` | `""` | Enable file upload proxy: `shock`, `s3`, `local` |
 | `--upload-max-size` | `1073741824` (1 GB) | Maximum upload size in bytes, for the file proxy and for web UI workspace uploads (oversized bodies get 413) |
-| `--upload-local-dir` | `""` | Local directory for file uploads |
+| `--upload-local-dir` | `""` | Local directory for file uploads (created if missing). Must be, symbolic links resolved, a directory owned by the server account, checked at start-up (the server refuses to start otherwise); the server restricts it to that account (0700) and gives each upload its own 0700 folder naming the uploader, so only the server account (and processes of the same uid, such as workers run as that user) can read uploads. Workers that read uploads (`file://` locations) from a shared file system must run under the server's Unix account (same uid); a worker under another account cannot read them |
 | `--upload-download-dirs` | `""` | Comma-separated directories allowed for file download |
 
 **S3 backend flags:**
@@ -85,7 +86,8 @@ Environment variables:
 | `--upload-s3-bucket` | `""` | S3 bucket |
 | `--upload-s3-prefix` | `uploads/` | S3 key prefix |
 | `--upload-s3-access-key` | `""` | S3 access key (env: `AWS_ACCESS_KEY_ID`) |
-| `--upload-s3-secret-key` | `""` | S3 secret key (env: `AWS_SECRET_ACCESS_KEY`) |
+| `--upload-s3-secret-key-file` | `""` | File holding the S3 secret key (regular file, mode 0600 or stricter); wins over `AWS_SECRET_ACCESS_KEY` |
+| `--upload-s3-secret-key` | `""` | **Deprecated**, refused from the next release: the S3 secret key on the command line (start-up WARN). Use `--upload-s3-secret-key-file` (env: `AWS_SECRET_ACCESS_KEY`) |
 | `--upload-s3-path-style` | `false` | Use path-style S3 addressing (for MinIO) |
 | `--upload-s3-disable-ssl` | `false` | Disable SSL for S3 |
 
@@ -95,7 +97,17 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-shock-host` | `""` | Shock server host (e.g., `localhost:7445`) |
 | `--upload-shock-http` | `false` | Use HTTP instead of HTTPS |
-| `--upload-shock-token` | `""` | Shock authentication token (needed: an upload without a token is refused) |
+| `--upload-shock-token-file` | `""` | File holding the Shock authentication token (regular file, mode 0600 or stricter; needed: an upload without a token is refused) |
+| `--upload-shock-token` | `""` | **Deprecated**, refused from the next release: the Shock token on the command line (start-up WARN). Use `--upload-shock-token-file` |
+
+Secrets on the command line are readable by every local process in
+`/proc/<pid>/cmdline`. `--upload-shock-token` and `--upload-s3-secret-key`
+still work in this release with a start-up WARN and will be refused in the
+next one; giving a flag together with its `-file` form is a start-up error.
+A file flag needs a regular file (a symbolic link to one is followed) that
+group and others cannot access (mode 0600 or stricter, as the worker key
+file), not empty; surrounding white space is trimmed. Both files are on the
+list of server files a `--reference-dirs` entry must not contain.
 
 The upload proxy enables workers to upload output files through the server. Workers POST files to `/api/v1/upload`, and the server forwards them to the configured backend.
 
@@ -481,13 +493,15 @@ What a manager can do, and what removing one does not undo:
 
 The web UI has two pages for the policy. They run the same server code as the REST routes (the same checks,
 limits, `409`s, log lines and lock-reload-recheck). Whether the signed-in user is a server admin is decided on every
-request to these pages and to every `/admin` page, by the rule the REST API applies: a configured admin
+request to every signed-in page of the UI (these pages, every `/admin` page, the submission, task and workflow
+pages), by the rule the REST API applies: a configured admin
 (`--admins`, `GOWE_ADMINS`, config file) or a user whose stored role is `admin`
 (`PUT /api/v1/admin/users/{username}/role`); the role recorded in the session at login is not used. An admin who is
 demoted (stored role `user` and not configured) gets `403` on the next request and is no longer an admin for the
 group operations; a user who is promoted gains access without logging in again. As on the REST API, removing a user
-from the configured admins alone does not demote them while their stored role is `admin`. Unlike the REST API, the UI
-does not consult `--auth-denylist`. The pages:
+from the configured admins alone does not demote them while their stored role is `admin`. Like the REST API, the UI
+applies `--auth-denylist` (username and the token's id): a denylisted user or token cannot log in, and an existing
+session of one is deleted on its next request (the browser is sent to the login page). The pages:
 
 - **`/admin/worker-groups`** (server admins only; *Worker groups* tab of the admin pages): every rule with its
   users (expandable), managers, *admins allowed*, the number of worker keys valid for exactly the group, the
@@ -526,7 +540,23 @@ from another subdomain of the same site; this check refuses those.) Behind a rev
 must pass the browser's host on as `Host`, or as `X-Forwarded-Host` with `--behind-proxy`; otherwise same-origin
 forms are refused too. The limit: the check tells sites apart by origin only, so another application served from the
 **same origin** (same scheme, host and port, e.g. under another path of the same proxy) is not covered; serve GoWe
-from an origin of its own. The login form is outside this check.
+from an origin of its own. The login form (`POST /login`) is checked the same way.
+
+**Content-Security-Policy.** Every web UI response carries a `Content-Security-Policy` header
+(`contentSecurityPolicy` in `internal/ui/middleware.go`): scripts only from the server itself and the exact
+third-party URLs the page layout loads (htmx, the Tailwind CDN, Vue), no inline scripts and no inline event handler
+attributes (page behaviour lives in `ui/assets/js/app.js`, wired to `data-*` attributes of the templates), connections,
+form targets and `<base>` limited to the server's own origin, no plugins. `'unsafe-eval'` stays allowed for Vue's
+template compiler (the workflow graph) and inline styles for Tailwind, htmx and the templates' `style` attributes. A
+reverse proxy that adds its own `Content-Security-Policy` must not loosen or replace this one. The third-party scripts
+are still loaded from their CDNs (Vue as `vue@3`, a floating version) without subresource integrity.
+
+**What each signed-in user sees.** The dashboard lists and counts only the user's own submissions (server admins:
+everyone's), like the submissions list. The `/workers` page shows server admins every field; everyone else sees the
+fields of `GET /api/v1/fleet` (name, state, group, runtime, version, GPU enabled, last seen, current task id), without
+hostname, GPU device, registration time or the current task's submission, and its search matches only those fields.
+The submissions CSV export (`/submissions/export`) is written with a CSV encoder, and a text cell starting with `=`,
+`+`, `-`, `@`, a tab or a carriage return gets a leading `'` so that a spreadsheet does not read it as a formula.
 
 The policy is applied when a task is created or re-queued:
 
@@ -565,6 +595,27 @@ A tick-based scheduler loop that:
 - Checks token expiry before dispatch
 - Dispatches tasks to appropriate executors (with user credentials)
 - Handles state transitions and retries
+
+#### Worker queue order
+
+Workers pull their tasks (`CheckoutTask`). Among the queued tasks a batch worker may take, it
+gets them in this order (#419):
+
+1. priority of the task's **top-level** submission (`priority`, -100..100, default 0), higher first;
+2. the task's own priority (`PUT /api/v1/admin/tasks/{tid}/priority`), higher first;
+3. creation time of the top-level submission, older first;
+4. creation time of the task, older first.
+
+A sub-workflow child submission takes the place and priority of its top-level ancestor, so an
+older submission's later stages are not queued behind the fan-outs of newer submissions. The
+eligibility rules (runtime, worker group, datasets, capacity, GPUs) are unchanged and apply
+first. Among the first eligible tasks in that order a GPU worker prefers GPU tasks; among tasks
+of the same rank (same priorities and same top-level submission) the best `cache` dataset match
+wins; otherwise the first is taken. The hold rule uses the same order. Service-mode workers keep
+the order by task priority, then task age. The keys are copied onto each task when it is created
+(`tasks.submission_priority`, `tasks.root_created_at`) and filled in for existing rows at start-up.
+Only server admins change a submission's priority (`PUT /api/v1/admin/submissions/{id}/priority`,
+`gowe admin set-priority`, the control on the UI submission page); see [Admin](#admin).
 
 ## API Reference
 
@@ -614,7 +665,7 @@ Worker endpoints use `X-Worker-Key` header (once worker authentication is on: st
 | `ErrForbidden` | 403 | Authenticated but insufficient permissions |
 | `ErrNotFound` | 404 | Resource not found |
 | `ErrConflict` | 409 | Invalid state transition or resource conflict |
-| `ErrInternal` | 500 | Server error |
+| `ErrInternal` | 500 | Server error. The detail is answered to server admins only; any other caller gets `internal error; ask a server admin (request <id>)`, and the server logs the detail with that request id |
 
 ---
 
@@ -622,10 +673,16 @@ Worker endpoints use `X-Worker-Key` header (once worker authentication is on: st
 
 #### `GET /api/v1/health`
 
-Server health and version. No auth required.
+Server health and version. No auth required: without credentials (and as the
+anonymous user of `--allow-anonymous`) the answer holds only `status` and
+`version`. An authenticated caller also gets the Go version, uptime, scheduler
+state, executors, the worker summary (with group names) and `token_blessing`.
+A request with credentials is authenticated as on every other API route, so
+invalid credentials answer 401.
 
 ```bash
-curl http://localhost:8080/api/v1/health
+curl http://localhost:8080/api/v1/health                          # status, version
+curl -H "Authorization: $TOKEN" http://localhost:8080/api/v1/health  # full answer
 ```
 
 ```json
@@ -1349,7 +1406,8 @@ Response (`data`):
 
 #### `GET /api/v1/tasks/active`
 
-Lists the tasks that are waiting (`PENDING`, `SCHEDULED`, `QUEUED`) or `RUNNING`, highest priority then oldest first,
+Lists the tasks that are waiting (`PENDING`, `SCHEDULED`, `QUEUED`) or `RUNNING`, in the worker queue order
+([Worker queue order](#worker-queue-order); `submission_priority` is the priority of the task's top-level submission),
 at most 500. Sub-workflow proxy tasks (`executor_type` `subworkflow`) are left out. Who sees which tasks is decided in
 one place (`ListActiveTasks` in `internal/server/group_admin.go`, also behind the web UI page `/tasks`), by the
 services list's rule: a server admin sees all; any other signed-in caller, a service identity included, sees the tasks
@@ -1371,7 +1429,7 @@ Response (`data`):
   "tasks": [
     {
       "task_id": "task_1a2b", "submission_id": "sub_3c4d", "step_id": "fold", "scatter_index": -1,
-      "state": "RUNNING", "executor_type": "worker", "worker_group": "gpu", "priority": 0,
+      "state": "RUNNING", "executor_type": "worker", "worker_group": "gpu", "submission_priority": 0, "priority": 0,
       "created_at": "2026-12-12T09:00:00Z", "started_at": "2026-12-12T09:02:00Z",
       "owner": "alice@bvbrc", "workflow_name": "protein-fold", "worker_name": "gpu01",
       "charged_cores": 8, "charged_ram_mb": 32768, "charged_gpus": 1
@@ -1566,15 +1624,26 @@ The returned `location` URI can be used directly in submission inputs.
 
 #### `GET /api/v1/files/download`
 
-Download a file or list a directory. Only paths under `--upload-download-dirs` are allowed.
+Download a file or list a directory below `--upload-download-dirs`. Query parameters: `location` (a `file://` URI or absolute path) and, for the output of a submission, `submission_id`.
+
+What a caller may read:
+
+- A server admin: any file below a download directory, and a listing of any directory there.
+- Anyone else (the anonymous user and service identities included, each as its own user):
+  - their own local uploads (`--upload-backend local`): the folder of each upload records the uploader, and that folder may be listed. Uploads made before this rule (folders without an uploader) are readable by admins only.
+  - with `submission_id` naming a submission they may read (their own): a location that is one of its outputs (submission outputs, or outputs of its tasks) or lies below an output `Directory`, and whose outermost ancestor named like a task directory (`<task id>`, or its `_output`, `_staging`, `_tmp` siblings: worker and server executor task directories, stage-out directories) is the directory, not a symbolic link, of a task of the submission or of one of its child submissions, or of a task of another submission they may read (an output passed through from their earlier submission); another user's task directory there refuses the request, and so does a path with more than 8 components named like task ids that are not tasks of the submission. Only a directory at or below an output `Directory` may be listed.
+
+All anonymous callers share one identity (`anonymous`): anonymous uploads and the outputs of anonymous submissions are readable by every anonymous caller. Outputs that exist only in the server's private expression-output or literal directories (ExpressionTool results and literal file contents the server writes itself) are not served by this route to non-admins. These rules cover this route only: a worker stages the local paths a submission names, whoever owns them (restrict those with the worker's `--input-root` allow-list).
+
+Anything else is `403 DOWNLOAD_FORBIDDEN`. The path is opened through `os.Root` at the granted directory (the upload folder, the task directory, or for admins the download directory), so a symbolic link never leads out of it; only regular files are served, and FIFOs or devices are refused. `gowe run` sends `submission_id` when it downloads outputs; an older `gowe` does not, so its output download is refused for non-admins and it falls back to the local path.
 
 ```bash
-# Download a file
-curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/uploads/input.fasta' \
-  -H "Authorization: $TOKEN" -o input.fasta
+# Download an output of a submission
+curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/stage/task_123/out.txt&submission_id=sub_456' \
+  -H "Authorization: $TOKEN" -o out.txt
 
-# List a directory
-curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/uploads/' \
+# List an output directory
+curl 'http://localhost:8080/api/v1/files/download?location=file:///workdir/stage/task_123/results&submission_id=sub_456' \
   -H "Authorization: $TOKEN"
 ```
 
@@ -1582,8 +1651,8 @@ Directory listing response:
 
 ```json
 [
-  {"basename": "input.fasta", "location": "file:///workdir/uploads/input.fasta", "is_dir": false, "size": 12345},
-  {"basename": "results/", "location": "file:///workdir/uploads/results", "is_dir": true, "size": 0}
+  {"basename": "counts.tsv", "location": "file:///workdir/stage/task_123/results/counts.tsv", "is_dir": false, "size": 12345},
+  {"basename": "plots", "location": "file:///workdir/stage/task_123/results/plots", "is_dir": true, "size": 4096}
 ]
 ```
 
@@ -1702,6 +1771,24 @@ curl -X PUT http://localhost:8080/api/v1/admin/users/user@bvbrc/role \
   -H "Authorization: $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"role": "admin"}'
+```
+
+#### `PUT /api/v1/admin/submissions/{id}/priority`
+
+Set the queue priority of a top-level submission (-100..100; `400` outside, or without an integer `priority`). It is
+copied to the submission's sub-workflow submissions and to all their tasks: tasks not yet handed out (and those a
+retry or requeue puts back) are ordered by it, running tasks are not interrupted. A sub-workflow submission is `400`
+naming its top-level submission; an unknown id `404`; a caller who is not a server admin `403`. The change is logged
+(`submission priority changed`, with `by`, `old` and `new`). Submission JSON carries `priority` (a child: its top-level
+submission's).
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/admin/submissions/sub_3c4d/priority \
+  -H "Authorization: $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"priority": 10}'
+```
+
+```json
+{"submission_id": "sub_3c4d", "old_priority": 0, "priority": 10}
 ```
 
 #### `POST /api/v1/admin/worker-keys`

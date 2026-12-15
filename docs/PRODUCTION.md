@@ -175,7 +175,10 @@ Sends SIGTERM to workers first (lets them finish current tasks), waits 2 seconds
 curl -s http://localhost:8091/api/v1/health | python3 -m json.tool
 ```
 
-Returns executor availability, worker summary (online/offline counts, runtimes, groups), and uptime.
+Without credentials it returns only `status` and `version`. With a token
+(`-H "Authorization: $TOKEN"`) it also returns executor availability, worker
+summary (online/offline counts, runtimes, groups), uptime and the
+token-blessing mode.
 
 ## Metrics
 
@@ -320,7 +323,8 @@ tokenid:11111111-1111-1111-1111-111111111111
 ```
 
 The denylist is checked after identity is established and applies whether or not the
-token's signature was verified.
+token's signature was verified. The web UI applies it too: at login, and on every request of
+an existing session, which is deleted when its user or token is denylisted.
 
 **MG-RAST gating.** The `X-MG-RAST-Token` header establishes identity with no signature
 check (MG-RAST does not currently offer a verifiable token format). When provider token
@@ -415,7 +419,8 @@ Behavior:
   startup. Decrypted values live only in memory on the delegated-execution path and are never
   logged.
 - **No key** → the server **fails closed**: submissions that carry a delegated provider token
-  are rejected at persistence time. Pass `--allow-plaintext-tokens` only for local/dev or a
+  are rejected at persistence time, and so are web UI logins (the session holds the user's
+  token). Pass `--allow-plaintext-tokens` only for local/dev or a
   staged migration; it stores tokens unencrypted (a startup warning is logged).
 
 Rotating the key requires decrypting with the old key and re-encrypting with the new one;
@@ -651,7 +656,10 @@ The server then:
 - redirects a bare `<prefix>` to `<prefix>/`; a lookalike such as `<prefix>foo/...` is not treated as the prefix.
 
 Static assets are resolved relative to the **working directory** (`ui/assets`), so start the server from the
-repository/deploy root (see #255). Empty/unset `--base-path` is exactly the previous behavior.
+repository/deploy root (see #255). Update `ui/assets` together with the `gowe-server` binary on every upgrade: the
+pages' behaviour lives in `ui/assets/js/app.js` (the Content-Security-Policy allows no inline scripts), so an old
+copy leaves forms and pages of the new templates without it. Static assets are served with `Cache-Control: no-cache`,
+so browsers revalidate them after an upgrade. Empty/unset `--base-path` is exactly the previous behavior.
 
 ### Worker API authentication
 
@@ -683,7 +691,7 @@ process through `/proc/<pid>/cmdline`, including tool containers and `--runtime 
 
 | Flag | Meaning |
 |---|---|
-| `--token-blessing enforce\|dev` | Default `enforce`: a tool gets the user's token in its environment only if it requests it AND an administrator blessed its exact content (`gowe admin bless`). `dev` also grants unblessed requesting tools; loud (WARN per grant, `token_blessing:"dev"` in `/api/v1/health`, UI banner, warning on submissions). Never use in production. |
+| `--token-blessing enforce\|dev` | Default `enforce`: a tool gets the user's token in its environment only if it requests it AND an administrator blessed its exact content (`gowe admin bless`). `dev` also grants unblessed requesting tools; loud (WARN per grant, `token_blessing:"dev"` in `/api/v1/health` for authenticated callers, UI banner, warning on submissions). Never use in production. |
 | `--dev-image-dir DIR` | Dev mode only: resolves relative `.sif` image refs to compute the image digest the worker verifies; without it an unblessed grant is denied. |
 | `--token-inject-groups` | Deprecated, staging-only (WARN at start): no longer injects; worker tasks get a staging credential by need. Remove it. |
 
