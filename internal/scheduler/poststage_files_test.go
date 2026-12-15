@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,14 @@ import (
 // the output state names it.
 func TestPoststage_UploadsOnlyServerFiles(t *testing.T) {
 	root, inside, outside := lcFiles(t)
+	// A link below a root that leads outside it, and a Directory whose
+	// listing names a file outside the roots.
+	link := filepath.Join(root, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	dirOut := map[string]any{"class": "Directory", "basename": "d", "location": "file://" + root,
+		"listing": []any{lcFile(inside), map[string]any{"class": "File", "location": "file://" + outside}}}
 	tests := []struct {
 		name      string
 		user      string
@@ -32,6 +42,12 @@ func TestPoststage_UploadsOnlyServerFiles(t *testing.T) {
 			"upload_failed", "file://" + outside + " (" + serverfs.ErrNotPermitted.Error() + ")"},
 		{"below a root: delivered", "mallory",
 			map[string]any{"good": lcFile(inside)}, "delivered", ""},
+		{"link below a root leading outside: refused", "mallory",
+			map[string]any{"bad": lcFile(link)},
+			"upload_failed", "file://" + link + " (" + serverfs.ErrNotPermitted.Error() + ")"},
+		{"directory listing entry outside a root: refused", "mallory",
+			map[string]any{"dir": dirOut},
+			"upload_failed", "file://" + outside + " (" + serverfs.ErrNotPermitted.Error() + ")"},
 		{"admin: any file, as before", "root",
 			map[string]any{"bad": lcFile(outside)}, "delivered", ""},
 	}

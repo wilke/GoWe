@@ -119,7 +119,7 @@ func (l *Loop) prestageWorkspaceInputs(ctx context.Context, affected map[string]
 		stageDir := serverfs.WSStageDir(sub.ID)
 		dirErr := serverfs.EnsurePrivateDir(serverfs.WSStageParent())
 		if dirErr == nil {
-			dirErr = os.MkdirAll(stageDir, 0o700)
+			dirErr = serverfs.EnsurePrivateDir(stageDir)
 		}
 		if dirErr != nil {
 			l.logger.Error("create ws stage dir", "submission_id", sub.ID, "error", dirErr)
