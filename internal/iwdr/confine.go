@@ -192,16 +192,65 @@ func (p *sourcePolicy) mountSource(src string, allowInputs bool) (string, error)
 	return "", fmt.Errorf("source %q is not in the task directory", src)
 }
 
-// checkSource runs StageOptions.CheckSource, if any, on src made absolute.
+// checkSource runs StageOptions.CheckSource, if any, on src made absolute
+// without lexical cleaning (absRaw), the form the entry is then copied or
+// linked from.
 func (p *sourcePolicy) checkSource(src string) error {
 	if p == nil || p.check == nil {
 		return nil
 	}
-	abs, err := filepath.Abs(src)
+	abs, err := absRaw(src)
 	if err != nil {
 		return fmt.Errorf("source %q: %w", src, err)
 	}
 	return p.check(abs)
+}
+
+// linkTarget returns the target of the symlink that stages src: with trust
+// (the standalone runner) src made absolute as before, otherwise src made
+// absolute without lexical cleaning (absRaw), so that the link leads to the
+// file checkSource and the policy judged, also when a symlink precedes a
+// ".." in src.
+func (p *sourcePolicy) linkTarget(src string) string {
+	if p.trusted() {
+		if abs, err := filepath.Abs(src); err == nil {
+			return abs
+		}
+		return src
+	}
+	if abs, err := absRaw(src); err == nil {
+		return abs
+	}
+	return src
+}
+
+// trusted reports whether every source is accepted (StageOptions.TrustSources).
+func (p *sourcePolicy) trusted() bool { return p == nil || p.trust }
+
+// absRaw returns p made absolute without lexical cleaning: a relative p is
+// appended to the current directory, as the kernel takes it.
+func absRaw(p string) (string, error) {
+	if filepath.IsAbs(p) {
+		return p, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + p, nil
+}
+
+// rawDir returns the directory part of the absolute path p without lexical
+// cleaning (everything before its last separator), so that a symlink before
+// a ".." in p is resolved as when p itself is opened.
+func rawDir(p string) string {
+	sep := string(filepath.Separator)
+	trimmed := strings.TrimRight(p, sep)
+	i := strings.LastIndex(trimmed, sep)
+	if i <= 0 {
+		return sep
+	}
+	return trimmed[:i]
 }
 
 // copyCheck is the check copyTree applies to files a symlink leads to
@@ -217,12 +266,9 @@ func (p *sourcePolicy) copyCheck() func(string) error {
 // current directory, and nothing is cleaned lexically before symbolic links
 // are followed, so a link before ".." is resolved first.
 func realPath(p string) (string, error) {
-	if !filepath.IsAbs(p) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		p = wd + string(filepath.Separator) + p
+	p, err := absRaw(p)
+	if err != nil {
+		return "", err
 	}
 	return filepath.EvalSymlinks(p)
 }

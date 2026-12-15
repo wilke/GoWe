@@ -33,7 +33,22 @@ func TestCheckInputPath(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "in.txt"), filepath.Join(outside, "back.txt")); err != nil {
 		t.Fatal(err)
 	}
+	// A link to a directory below outside, and one to a directory below
+	// root: ".." after them leads to their target's parent.
+	if err := os.MkdirAll(filepath.Join(outside, "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "deep"), filepath.Join(root, "deeplink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "sub"), filepath.Join(root, "sublink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "absent"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatal(err)
+	}
 	roots := NewInputRoots(root)
+	sep := string(filepath.Separator)
 
 	tests := []struct {
 		name string
@@ -51,6 +66,15 @@ func TestCheckInputPath(t *testing.T) {
 		{"symlink below root leaving it", filepath.Join(root, "link.txt"), false},
 		{"through a linked directory", filepath.Join(root, "linkdir", "secret.txt"), false},
 		{"symlink outside into root", filepath.Join(outside, "back.txt"), true},
+		// Not cleaned lexically: the link is followed before "..".
+		{"link then dot-dot, existing leaf", root + sep + "deeplink" + sep + ".." + sep + "secret.txt", false},
+		{"link then dot-dot, missing leaf", root + sep + "deeplink" + sep + ".." + sep + "missing.txt", false},
+		{"link then dot-dot, missing leaf below a missing dir", root + sep + "deeplink" + sep + ".." + sep + "new" + sep + "x.txt", false},
+		{"link then dot-dot staying in root", root + sep + "sublink" + sep + ".." + sep + "in.txt", true},
+		{"link then dot-dot staying in root, missing leaf", root + sep + "sublink" + sep + ".." + sep + "missing.txt", true},
+		{"dot-dot after a missing element", root + sep + "missing" + sep + ".." + sep + "in.txt", false},
+		{"dangling link below root", filepath.Join(root, "dangling"), false},
+		{"below a dangling link", filepath.Join(root, "dangling", "x.txt"), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,6 +123,57 @@ func TestContainerLaunch_InputOutsideRootsRefused(t *testing.T) {
 	})
 	if !strings.Contains(strings.Join(args, " "), "destination="+inside) {
 		t.Errorf("input below the roots not mounted: %q", args)
+	}
+}
+
+// A path that cannot be resolved for another reason than a missing entry
+// is reported with that reason, not as outside the roots.
+func TestCheckInputPath_PermissionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	err := CheckInputPath(filepath.Join(locked, "x.txt"), NewInputRoots(root))
+	if err == nil || errors.Is(err, ErrInputOutsideRoots) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("err = %v, want a permission error that is not the outside-roots refusal", err)
+	}
+}
+
+// A job path with a symlink before ".." is judged where it leads, for an
+// existing and a missing leaf (CheckJobInputs, the worker's job check).
+func TestCheckJobInputs_LinkThenDotDot(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "x.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "deep"), filepath.Join(root, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	roots := NewInputRoots(root)
+	for _, leaf := range []string{"x.txt", "missing.txt"} {
+		p := root + "/lnk/../" + leaf
+		for name, v := range map[string]any{
+			"path":     map[string]any{"class": "File", "path": p},
+			"location": map[string]any{"class": "File", "location": "file://" + p},
+		} {
+			t.Run(leaf+" "+name, func(t *testing.T) {
+				if err := CheckJobInputs("f", v, roots); !errors.Is(err, ErrInputOutsideRoots) {
+					t.Fatalf("err = %v, want the input-root refusal", err)
+				}
+			})
+		}
 	}
 }
 

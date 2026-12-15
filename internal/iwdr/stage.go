@@ -394,11 +394,8 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 		}
 		return nil, nil
 	}
-	// Non-writable or inplaceUpdate: symlink.
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		absSrc = srcPath
-	}
+	// Non-writable or inplaceUpdate: symlink, to the path that was checked.
+	absSrc := policy.linkTarget(srcPath)
 	if err := os.Symlink(absSrc, destPath); err != nil {
 		return nil, err
 	}
@@ -409,12 +406,16 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	// When inplaceUpdate + container: the symlink target must be bind-mounted
 	// so the container can follow the symlink and write to the original file.
 	if inplaceUpdate && copyForContainer {
-		if _, err := policy.mountSource(filepath.Dir(absSrc), false); err != nil {
+		srcDir := filepath.Dir(absSrc)
+		if !policy.trusted() {
+			srcDir = rawDir(absSrc) // judged and mounted as one string
+		}
+		if _, err := policy.mountSource(srcDir, false); err != nil {
 			return nil, fmt.Errorf("InplaceUpdateRequirement: %w", err)
 		}
 		return []ContainerMount{{
-			HostPath:      filepath.Dir(absSrc),
-			ContainerPath: filepath.Dir(absSrc),
+			HostPath:      srcDir,
+			ContainerPath: srcDir,
 		}}, nil
 	}
 	return nil, nil
@@ -456,8 +457,7 @@ func stageIWDSecondaryFiles(fileObj map[string]any, workDir, destName string, wr
 		if shouldCopy {
 			_ = copyFile(sfPath, sfDest)
 		} else {
-			absSf, _ := filepath.Abs(sfPath)
-			_ = os.Symlink(absSf, sfDest)
+			_ = os.Symlink(policy.linkTarget(sfPath), sfDest)
 		}
 	}
 	return nil
@@ -539,11 +539,8 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 		return nil, nil
 	}
 
-	// Non-writable or inplaceUpdate: symlink.
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		absSrc = srcPath
-	}
+	// Non-writable or inplaceUpdate: symlink, to the path that was checked.
+	absSrc := policy.linkTarget(srcPath)
 	if err := os.Symlink(absSrc, destPath); err != nil {
 		return nil, err
 	}

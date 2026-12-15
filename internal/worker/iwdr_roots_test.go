@@ -151,3 +151,56 @@ func TestIWDRDirectoryCopy_LinkTargets_InputRoots_Worker(t *testing.T) {
 		})
 	}
 }
+
+// With input roots set, an InitialWorkDirRequirement source whose path has a
+// symlink before ".." is judged where the copy or link leads, for an
+// existing and a missing leaf, with the worker's own configuration.
+func TestIWDREntries_InputRoots_LinkThenDotDot_Worker(t *testing.T) {
+	data := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "x.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "deep"), filepath.Join(data, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	for _, leaf := range []string{"x.txt", "missing.txt"} {
+		for _, writable := range []bool{false, true} {
+			t.Run(leaf, func(t *testing.T) {
+				src := data + "/lnk/../" + leaf
+				tool := map[string]any{
+					"cwlVersion": "v1.2", "class": "CommandLineTool", "baseCommand": "true",
+					"inputs":  map[string]any{"p": map[string]any{"type": "string"}},
+					"outputs": map[string]any{},
+					"requirements": map[string]any{
+						"InlineJavascriptRequirement": map[string]any{},
+						"InitialWorkDirRequirement": map[string]any{"listing": []any{
+							map[string]any{"entryname": "got.txt", "writable": writable,
+								"entry": "${ return {class: 'File', path: inputs.p}; }"},
+						}},
+					},
+				}
+				w := quietWorker(t)
+				w.parser = parser.New(slog.Default())
+				w.inputRoots = toolexec.NewInputRoots(w.workDir, data)
+				taskDir := filepath.Join(w.workDir, "task_1")
+				task := &model.Task{ID: "task_1", StepInstanceID: "si_1", Tool: tool, Job: map[string]any{"p": src}}
+				cj, err := w.prepareCWLJob(context.Background(), task, taskDir, GPUConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cj.cfg.NoContainer = true
+				_, err = cwltool.ExecuteTool(context.Background(), cj.cfg, cj.tool, cj.job, taskDir)
+				if !errors.Is(err, toolexec.ErrInputOutsideRoots) {
+					t.Fatalf("writable=%v: err = %v, want the input-root refusal", writable, err)
+				}
+				if _, err := os.Lstat(filepath.Join(taskDir, "got.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("writable=%v: got.txt exists (%v): the entry was staged", writable, err)
+				}
+			})
+		}
+	}
+}
