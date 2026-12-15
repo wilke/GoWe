@@ -3471,8 +3471,10 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 // Selection considers runtime capability, worker group, and dataset affinity:
 //   - Runtime: if runtime is "none", only tasks without docker_image are eligible.
 //   - Host tools: a worker that registered host_tools false (and is not in
-//     service mode) gets only tasks with a docker_image (or a legacy
-//     _docker_image input); host_tools NULL (older worker) is not checked.
+//     service mode) gets only tasks that run in a container
+//     (model.Task.RunsInContainer: a tool with a DockerRequirement, a legacy
+//     task with a _docker_image input); host_tools NULL (older worker) is
+//     not checked.
 //   - Group: if workerGroup is non-empty, only tasks with matching or empty WorkerGroup.
 //   - Services: a service task (is_service) only to a service-mode worker,
 //     and a service-mode worker only service tasks, and only while the
@@ -3719,8 +3721,8 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		{gpuRequest, gpuRequest, nil, capGPUs, freeGPUs, ownFreeGPUs},
 	}
 	// A worker that declared it runs no tools on its host (host_tools = 0;
-	// NULL is an older worker: allowed) takes only tasks that name a
-	// container image. Not applied to a service-mode worker: it takes
+	// NULL is an older worker: allowed) takes only tasks that run in a
+	// container (model.Task.RunsInContainer). Not applied to a service-mode worker: it takes
 	// services only, which always run in a container.
 	noHostTools := workerHostTools.Valid && !workerHostTools.Bool && !workerServiceMode
 	// is_service value of the tasks this worker may take (see candidateQuery).
@@ -3789,12 +3791,15 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			query += `
 		   AND ` + group + ` IN ('', 'default')`
 		}
-		// Container image: same rule as the Go check below (a docker_image
-		// hint or a legacy task's _docker_image input).
+		// Container: model.Task.RunsInContainer in SQL, as the Go check
+		// below (a tool with a DockerRequirement in its requirements or
+		// hints; a task without a tool whose _docker_image input is set).
 		if noHostTools {
 			query += `
-		   AND (COALESCE(` + textHint("docker_image") + `, '') <> ''
-		        OR COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> '')`
+		   AND (COALESCE(CASE WHEN ` + d.jsonValid("tool") + ` THEN (` + d.jsonHasKey("tool", "requirements.DockerRequirement") +
+				` OR ` + d.jsonHasKey("tool", "hints.DockerRequirement") + `) END, FALSE)
+		        OR (COALESCE(tool, '') IN ('', 'null', '{}')
+		            AND COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> ''))`
 		}
 		// GPU: a CPU-only worker skips tasks that require a GPU.
 		if !workerGPUEnabled {
@@ -3862,10 +3867,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		if taskNeedsContainer && !canRunContainers {
 			return 0, false
 		}
-		// Same rule as the candidate query: any _docker_image value other
-		// than null or "" counts as an image (the worker refuses the task
-		// when its tool has no container).
-		if !taskNeedsContainer && noHostTools && (imageInput == nil || imageInput == "") {
+		// Same rule as the candidate query and the worker's refusal of host
+		// tools (model.Task.RunsInContainer).
+		if noHostTools && !task.RunsInContainer() {
 			return 0, false
 		}
 

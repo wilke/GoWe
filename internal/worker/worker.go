@@ -1267,25 +1267,26 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 }
 
 // hostToolRefusal returns why a task is not run, or nil: without
-// --allow-host-tools, a task that would run directly on the worker host (a
-// tool without DockerRequirement, or with one but no container runtime; a
-// legacy task on the bare runtime). A gowe:Execution.docker_image hint alone
-// does not put a tool in a container on a worker, so it does not count.
-// Services always run in a container (executeService checks the image).
+// --allow-host-tools, a task that would run directly on the worker host,
+// that is one that does not run in a container by the rule the server's
+// checkout applies (model.Task.RunsInContainer: a tool with a
+// DockerRequirement, a legacy task with a _docker_image input) or that the
+// worker has no container runtime for. A gowe:Execution.docker_image hint
+// alone does not put a tool in a container on a worker, so it does not
+// count. Services always run in a container (executeService checks the
+// image).
 func (w *Worker) hostToolRefusal(task *model.Task) error {
 	if w.allowHostTools || w.serviceMode {
 		return nil
 	}
-	if task.HasTool() {
-		tool, err := w.parser.ParseToolFromMap(task.Tool)
-		if err != nil {
-			return fmt.Errorf("parse tool: %w", err)
-		}
-		if cwltool.HasDockerRequirement(tool) && (w.containerRuntime == "docker" || w.containerRuntime == "apptainer") {
+	if task.RunsInContainer() {
+		if task.HasTool() {
+			if w.containerRuntime == "docker" || w.containerRuntime == "apptainer" {
+				return nil
+			}
+		} else if _, bare := w.runtime.(*BareRuntime); !bare {
 			return nil
 		}
-	} else if _, bare := w.runtime.(*BareRuntime); !bare {
-		return nil
 	}
 	return errors.New("this worker runs tools only in a container: the tool declares no DockerRequirement " +
 		"(or the worker has no container runtime), so it would run directly on the worker host; " +

@@ -19,6 +19,12 @@ func hostTool() map[string]any {
 	}
 }
 
+func withDockerRequirement(dr map[string]any) map[string]any {
+	t := hostTool()
+	t["requirements"] = map[string]any{"DockerRequirement": dr}
+	return t
+}
+
 func TestHostToolRefusal(t *testing.T) {
 	hinted := hostTool()
 	hinted["hints"] = map[string]any{"DockerRequirement": map[string]any{"dockerPull": "alpine:3"}}
@@ -39,6 +45,11 @@ func TestHostToolRefusal(t *testing.T) {
 		{"DockerRequirement without a container runtime", &model.Task{Tool: dockerTool("img.sif")}, false, "", NewBareRuntime(), true},
 		{"legacy task in a container", &model.Task{Inputs: map[string]any{"_docker_image": "alpine:3"}}, false, "apptainer", NewApptainerRuntime(), false},
 		{"legacy task on the host", &model.Task{Inputs: map[string]any{"_base_command": []any{"true"}}}, false, "", NewBareRuntime(), true},
+		// The server's checkout rule (model.Task.RunsInContainer).
+		{"DockerRequirement with dockerImageId only", &model.Task{Tool: withDockerRequirement(map[string]any{"dockerImageId": "x"})}, false, "apptainer", NewApptainerRuntime(), false},
+		{"_docker_image input on a tool: still on the host", &model.Task{Tool: hostTool(),
+			Inputs: map[string]any{"_docker_image": "alpine:3"}}, false, "apptainer", NewApptainerRuntime(), true},
+		{"legacy task without an image on a container runtime", &model.Task{Inputs: map[string]any{"_base_command": []any{"true"}}}, false, "apptainer", NewApptainerRuntime(), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

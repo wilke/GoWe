@@ -9,10 +9,15 @@ import (
 	"github.com/me/gowe/pkg/model"
 )
 
-// hostToolsTask is a plain QUEUED worker task; image "" runs without a
-// container.
+// hostToolsTask is a plain QUEUED worker task with a tool; image "" runs
+// without a container, else the tool declares a DockerRequirement pulling
+// image (and the hint carries it, as the scheduler sets it).
 func hostToolsTask(id, image string, age time.Duration) *model.Task {
 	tk := capTask(id, 0, 0, age)
+	tk.Tool = map[string]any{"class": "CommandLineTool", "baseCommand": "true"}
+	if image != "" {
+		tk.Tool["requirements"] = map[string]any{"DockerRequirement": map[string]any{"dockerPull": image}}
+	}
 	tk.RuntimeHints.DockerImage = image
 	return tk
 }
@@ -57,6 +62,51 @@ func TestCheckoutTask_HostTools(t *testing.T) {
 	}
 }
 
+// The rule is model.Task.RunsInContainer, as the worker applies it: a
+// gowe:Execution.docker_image hint alone does not put a tool in a container,
+// a DockerRequirement does whatever image fields it has (requirements or
+// hints).
+func TestCheckoutTask_HostToolsContainerRule(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(tk *model.Task)
+		want bool
+	}{
+		{"docker_image hint only", func(tk *model.Task) { tk.RuntimeHints.DockerImage = "alpine:3" }, false},
+		{"_docker_image input on a tool", func(tk *model.Task) { tk.Inputs = map[string]any{"_docker_image": "alpine:3"} }, false},
+		{"DockerRequirement with dockerImageId only", func(tk *model.Task) {
+			tk.Tool["requirements"] = map[string]any{"DockerRequirement": map[string]any{"dockerImageId": "x"}}
+		}, true},
+		{"DockerRequirement hint with dockerLoad only", func(tk *model.Task) {
+			tk.Tool["hints"] = map[string]any{"DockerRequirement": map[string]any{"dockerLoad": "x.tar"}}
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			if err := st.CreateWorker(ctx, hostToolsWorker(boolP(false))); err != nil {
+				t.Fatal(err)
+			}
+			tk := hostToolsTask("t1", "", time.Minute)
+			tt.edit(tk)
+			if tk.RunsInContainer() != tt.want {
+				t.Fatalf("model.Task.RunsInContainer = %v, want %v", !tt.want, tt.want)
+			}
+			if err := st.CreateTask(ctx, tk); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (got != nil) != tt.want {
+				t.Errorf("checked out = %v, want %v", got != nil, tt.want)
+			}
+		})
+	}
+}
+
 // A legacy task's image in its inputs counts as a container.
 func TestCheckoutTask_HostToolsLegacyImage(t *testing.T) {
 	st := testStore(t)
@@ -65,6 +115,7 @@ func TestCheckoutTask_HostToolsLegacyImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	tk := hostToolsTask("t1", "", time.Minute)
+	tk.Tool = nil
 	tk.Inputs = map[string]any{"_docker_image": "alpine:3"}
 	if err := st.CreateTask(ctx, tk); err != nil {
 		t.Fatal(err)
@@ -140,6 +191,7 @@ func TestCheckoutTask_HostToolsNonStringImageInput(t *testing.T) {
 			}
 			for i := 0; i < 12; i++ {
 				tk := hostToolsTask(fmt.Sprintf("odd_%02d", i), "", time.Hour+time.Duration(12-i)*time.Minute)
+				tk.Tool = nil // legacy
 				tk.Inputs = map[string]any{"_docker_image": v}
 				if err := st.CreateTask(ctx, tk); err != nil {
 					t.Fatal(err)
