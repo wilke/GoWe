@@ -301,7 +301,7 @@ func TestHealth(t *testing.T) {
 func TestHealthExecutorStatus(t *testing.T) {
 	t.Run("no registry", func(t *testing.T) {
 		srv := testServer()
-		env := doGet(t, srv, "/api/v1/health")
+		env := doGetHealthAuthed(t, srv)
 
 		var data struct {
 			Executors map[string]string `json:"executors"`
@@ -321,7 +321,7 @@ func TestHealthExecutorStatus(t *testing.T) {
 		reg.Register(executor.NewLocalExecutor("", logger))
 
 		srv := testServer(WithExecutorRegistry(reg))
-		env := doGet(t, srv, "/api/v1/health")
+		env := doGetHealthAuthed(t, srv)
 
 		var data struct {
 			Executors map[string]string `json:"executors"`
@@ -342,7 +342,7 @@ func TestHealthExecutorStatus(t *testing.T) {
 func TestHealthWorkerSummary(t *testing.T) {
 	t.Run("no workers", func(t *testing.T) {
 		srv := testServer()
-		env := doGet(t, srv, "/api/v1/health")
+		env := doGetHealthAuthed(t, srv)
 
 		var data struct {
 			Workers *struct {
@@ -378,7 +378,7 @@ func TestHealthWorkerSummary(t *testing.T) {
 		w2 := `{"name":"w2","hostname":"h2","runtime":"apptainer","group":"default"}`
 		doPost(t, srv, "/api/v1/workers/", w2)
 
-		env := doGet(t, srv, "/api/v1/health")
+		env := doGetHealthAuthed(t, srv)
 
 		var data struct {
 			Workers *struct {
