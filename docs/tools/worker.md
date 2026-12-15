@@ -144,6 +144,12 @@ Without any `--input-root` local inputs are not confined (as before this flag ex
 gowe-worker --input-root /shared/gowe/uploads --input-root /shared/gowe/workers
 ```
 
+The worker's own work directory (`--workdir`) is always one of its input roots, so the kept task directories of other
+tasks on the same worker (failed and cancelled tasks, `--keep-task-dirs`, `gowe submit --debug`, `<task id>.attempt-N`)
+lie inside the allow-list: a later job on that worker may name files in them as inputs, and a task may then emit them as
+outputs. Set `--kept-task-dir-ttl` so they do not stay indefinitely, and give each trust group dedicated workers (their
+own group and work directory) rather than sharing a worker between submitters who must not read each other's files.
+
 #### Secret Environment Variables
 
 | Flag | Default | Description |
