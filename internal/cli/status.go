@@ -99,6 +99,9 @@ func newStatusCmd() *cobra.Command {
 			fmt.Printf("Submission: %s\n", id)
 			fmt.Printf("  Workflow: %s\n", wfName)
 			fmt.Printf("  State:    %s\n", state)
+			if p, ok := data["priority"].(float64); ok && p != 0 {
+				fmt.Printf("  Priority: %d\n", int(p))
+			}
 
 			if ts, ok := data["task_summary"].(map[string]any); ok {
 				fmt.Printf("  Tasks:    ")

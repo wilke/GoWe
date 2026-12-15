@@ -281,6 +281,9 @@ func TestCheckoutTask_HoldProtectedTaskWins(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := holdStore(t, tt.hold, tt.worker)
+			// One submission for every task: the cache preference applies
+			// among tasks of the same queue rank (#419).
+			ensureLiveSubmission(t, st, "sub_1")
 			mustCreateTask(t, st, capTask("big", 8, 0, 30*time.Minute))
 			if tt.held {
 				// A running task leaves 2 cores free: with the hold on, the

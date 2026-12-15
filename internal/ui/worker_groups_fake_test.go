@@ -115,6 +115,15 @@ func (fakeGroupAdmin) MayChangeWorkflow(context.Context, GroupActor, *model.Work
 	return nil
 }
 
+// SetSubmissionPriority accepts any admin's change (the rule is tested in
+// internal/server).
+func (fakeGroupAdmin) SetSubmissionPriority(_ context.Context, actor GroupActor, id string, priority int) (*SubmissionPriorityChange, error) {
+	if !actor.IsAdmin {
+		return nil, &GroupError{Kind: GroupErrForbidden, Message: "admin access required"}
+	}
+	return &SubmissionPriorityChange{SubmissionID: id, Priority: priority}, nil
+}
+
 func (fakeGroupAdmin) RemoveGroupWorker(_ context.Context, _ GroupActor, _ string, id string) error {
 	return &GroupError{Kind: GroupErrConflict, Message: "worker " + id + " is online: stop it first"}
 }

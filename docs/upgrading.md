@@ -21,6 +21,18 @@ below cover the exceptions.
   A workflow registration or update (`POST`/`PUT /api/v1/workflows`) whose document fails conversion now answers `400`
   `CWL parse error: …` to every caller (some of these were `500` before), and a server-side failure while checking
   labels in `PATCH /api/v1/workflows/{id}/labels` answers `500` (was `422`).
+- **Behaviour change**: workers get queued tasks by the priority of their top-level submission, then task priority,
+  then the age of the top-level submission, then task age (see [Worker queue order](tools/server.md#worker-queue-order)).
+  Before, only task priority and task age counted, so several large submissions advanced stage by stage together.
+  Service-mode workers keep the old order.
+- New columns `submissions.priority`, `submissions.root_submission_id`, `tasks.submission_priority` and
+  `tasks.root_created_at` (and two indexes) are added and filled in for existing rows at start-up, on SQLite and
+  PostgreSQL; no manual steps. `gowe-db-copy` copies them.
+- New admin route `PUT /api/v1/admin/submissions/{id}/priority`, CLI `gowe admin set-priority`, and an admin control on
+  the UI submission page.
+- Workers need no upgrade: the checkout answer only gains the optional task field `submission_priority`. After rolling
+  back to an older server, submissions and tasks it creates lack the new values; the next start of a new server fills
+  them in (children get their top-level submission's priority back).
 
 ## 0.32.x → next
 

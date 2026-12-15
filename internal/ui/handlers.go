@@ -893,8 +893,35 @@ func (ui *UI) HandleSubmissionDetail(w http.ResponseWriter, r *http.Request) {
 		"TimingBars":                 buildTimingBars(timingReport),
 		"Warning":                    warning,
 		"Now":                        time.Now().UTC(), // service status lines are judged stale against it
+		// The priority control: server admins now, top-level submissions.
+		"CanSetPriority": ui.groups != nil && requestGroupActor(r).IsAdmin && sub.ParentTaskID == "",
 	}
 	ui.render(w, "submissions/detail", data)
+}
+
+// HandleSubmissionPriority sets the queue priority of a top-level
+// submission (GroupAdmin.SetSubmissionPriority decides: server admins only)
+// and redirects (303) to its page.
+// POST /submissions/{id}/priority
+func (ui *UI) HandleSubmissionPriority(w http.ResponseWriter, r *http.Request) {
+	if !ui.requireGroupAdmin(w, r) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	id := ui.pathParam(r, "id")
+	priority, err := strconv.Atoi(strings.TrimSpace(r.FormValue("priority")))
+	if err != nil {
+		ui.renderGroupError(w, r, &GroupError{Kind: GroupErrInvalid, Message: "priority must be an integer"})
+		return
+	}
+	if _, err := ui.groups.SetSubmissionPriority(r.Context(), requestGroupActor(r), id, priority); err != nil {
+		ui.renderGroupError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, ui.href("/submissions/"+url.PathEscape(id)), http.StatusSeeOther)
 }
 
 // HandleSubmissionCreate renders the submission creation form.

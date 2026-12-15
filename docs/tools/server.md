@@ -595,6 +595,27 @@ A tick-based scheduler loop that:
 - Dispatches tasks to appropriate executors (with user credentials)
 - Handles state transitions and retries
 
+#### Worker queue order
+
+Workers pull their tasks (`CheckoutTask`). Among the queued tasks a batch worker may take, it
+gets them in this order (#419):
+
+1. priority of the task's **top-level** submission (`priority`, -100..100, default 0), higher first;
+2. the task's own priority (`PUT /api/v1/admin/tasks/{tid}/priority`), higher first;
+3. creation time of the top-level submission, older first;
+4. creation time of the task, older first.
+
+A sub-workflow child submission takes the place and priority of its top-level ancestor, so an
+older submission's later stages are not queued behind the fan-outs of newer submissions. The
+eligibility rules (runtime, worker group, datasets, capacity, GPUs) are unchanged and apply
+first. Among the first eligible tasks in that order a GPU worker prefers GPU tasks; among tasks
+of the same rank (same priorities and same top-level submission) the best `cache` dataset match
+wins; otherwise the first is taken. The hold rule uses the same order. Service-mode workers keep
+the order by task priority, then task age. The keys are copied onto each task when it is created
+(`tasks.submission_priority`, `tasks.root_created_at`) and filled in for existing rows at start-up.
+Only server admins change a submission's priority (`PUT /api/v1/admin/submissions/{id}/priority`,
+`gowe admin set-priority`, the control on the UI submission page); see [Admin](#admin).
+
 ## API Reference
 
 All endpoints are prefixed with `/api/v1`. All responses use a standard JSON envelope:
@@ -1384,7 +1405,8 @@ Response (`data`):
 
 #### `GET /api/v1/tasks/active`
 
-Lists the tasks that are waiting (`PENDING`, `SCHEDULED`, `QUEUED`) or `RUNNING`, highest priority then oldest first,
+Lists the tasks that are waiting (`PENDING`, `SCHEDULED`, `QUEUED`) or `RUNNING`, in the worker queue order
+([Worker queue order](#worker-queue-order); `submission_priority` is the priority of the task's top-level submission),
 at most 500. Sub-workflow proxy tasks (`executor_type` `subworkflow`) are left out. Who sees which tasks is decided in
 one place (`ListActiveTasks` in `internal/server/group_admin.go`, also behind the web UI page `/tasks`), by the
 services list's rule: a server admin sees all; any other signed-in caller, a service identity included, sees the tasks
@@ -1406,7 +1428,7 @@ Response (`data`):
   "tasks": [
     {
       "task_id": "task_1a2b", "submission_id": "sub_3c4d", "step_id": "fold", "scatter_index": -1,
-      "state": "RUNNING", "executor_type": "worker", "worker_group": "gpu", "priority": 0,
+      "state": "RUNNING", "executor_type": "worker", "worker_group": "gpu", "submission_priority": 0, "priority": 0,
       "created_at": "2026-12-12T09:00:00Z", "started_at": "2026-12-12T09:02:00Z",
       "owner": "alice@bvbrc", "workflow_name": "protein-fold", "worker_name": "gpu01",
       "charged_cores": 8, "charged_ram_mb": 32768, "charged_gpus": 1
@@ -1737,6 +1759,24 @@ curl -X PUT http://localhost:8080/api/v1/admin/users/user@bvbrc/role \
   -H "Authorization: $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"role": "admin"}'
+```
+
+#### `PUT /api/v1/admin/submissions/{id}/priority`
+
+Set the queue priority of a top-level submission (-100..100; `400` outside, or without an integer `priority`). It is
+copied to the submission's sub-workflow submissions and to all their tasks: tasks not yet handed out (and those a
+retry or requeue puts back) are ordered by it, running tasks are not interrupted. A sub-workflow submission is `400`
+naming its top-level submission; an unknown id `404`; a caller who is not a server admin `403`. The change is logged
+(`submission priority changed`, with `by`, `old` and `new`). Submission JSON carries `priority` (a child: its top-level
+submission's).
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/admin/submissions/sub_3c4d/priority \
+  -H "Authorization: $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"priority": 10}'
+```
+
+```json
+{"submission_id": "sub_3c4d", "old_priority": 0, "priority": 10}
 ```
 
 #### `POST /api/v1/admin/worker-keys`

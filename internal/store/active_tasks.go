@@ -12,8 +12,9 @@ import (
 // QUEUED, RUNNING) other than sub-workflow proxies, filtered in SQL by
 // opts.Owner (the submission's submitter) OR opts.Groups (the worker group
 // of a worker task: runtime_hints.worker_group, "default" when empty or not
-// valid JSON, the services list's rule), highest priority then oldest
-// first, at most opts.Limit rows; Total and Counts are counted over the same
+// valid JSON, the services list's rule), in the worker queue order
+// (submission priority, task priority, top-level submission age, task
+// age: queueAhead), at most opts.Limit rows; Total and Counts are counted over the same
 // filter in the same read transaction as the page.
 //
 // Only the entry's columns are read: no task document, hints (beyond the
@@ -120,13 +121,13 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 	listArgs = append(listArgs, opts.Limit)
 	rows, err = tx.QueryContext(ctx,
 		`SELECT t.id, t.submission_id, t.step_id, t.scatter_index, t.state, t.executor_type, `+group+`,
-		        t.priority, t.created_at, t.started_at, t.charged_cores, t.charged_ram_mb, t.charged_gpus,
+		        t.submission_priority, t.priority, t.created_at, t.started_at, t.charged_cores, t.charged_ram_mb, t.charged_gpus,
 		        COALESCE(sub.submitted_by, ''), COALESCE(sub.workflow_name, ''), COALESCE(wf.name, ''),
 		        COALESCE(w.name, '')`+from+`
 		 LEFT JOIN workflows wf ON wf.id = sub.workflow_id
 		 LEFT JOIN workers w ON t.state = 'RUNNING' AND t.executor_type = 'worker' AND t.external_id != '' AND w.id = t.external_id
 		 WHERE `+cond+` AND `+strings.Join(where, " AND ")+`
-		 ORDER BY t.priority DESC, t.created_at, t.id
+		 ORDER BY t.submission_priority DESC, t.priority DESC, t.root_created_at, t.created_at, t.id
 		 LIMIT ?`, listArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("list active tasks: %w", err)
@@ -140,7 +141,7 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 			subWorkflowName, wfName string
 		)
 		if err := rows.Scan(&e.TaskID, &e.SubmissionID, &e.StepID, &e.ScatterIndex, &state, &exec, &e.WorkerGroup,
-			&e.Priority, &createdAt, &startedAt, &e.ChargedCores, &e.ChargedRamMB, &e.ChargedGPUs,
+			&e.SubmissionPriority, &e.Priority, &createdAt, &startedAt, &e.ChargedCores, &e.ChargedRamMB, &e.ChargedGPUs,
 			&e.Owner, &subWorkflowName, &wfName, &e.WorkerName); err != nil {
 			return nil, fmt.Errorf("list active tasks: scan: %w", err)
 		}

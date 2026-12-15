@@ -602,6 +602,7 @@ func (s *Server) routes() {
 				r.Get("/tasks/active", s.handleListActiveTasks)
 				r.Put("/tasks/{tid}/priority", s.handleSetTaskPriority)
 				r.Route("/submissions/{id}", func(r chi.Router) {
+					r.Put("/priority", s.handleSetSubmissionPriority)
 					r.Post("/verify-outputs", s.handleAdminVerifyOutputs)
 					r.Post("/redeliver", s.handleAdminRedeliverOutputs)
 				})
