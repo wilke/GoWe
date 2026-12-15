@@ -3787,13 +3787,17 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		if task.RuntimeHints != nil && task.RuntimeHints.DockerImage != "" {
 			taskNeedsContainer = true
 		}
-		if img, ok := task.Inputs["_docker_image"].(string); ok && img != "" {
+		imageInput := task.Inputs["_docker_image"]
+		if img, ok := imageInput.(string); ok && img != "" {
 			taskNeedsContainer = true
 		}
 		if taskNeedsContainer && !canRunContainers {
 			return 0, false
 		}
-		if !taskNeedsContainer && noHostTools {
+		// Same rule as the candidate query: any _docker_image value other
+		// than null or "" counts as an image (the worker refuses the task
+		// when its tool has no container).
+		if !taskNeedsContainer && noHostTools && (imageInput == nil || imageInput == "") {
 			return 0, false
 		}
 

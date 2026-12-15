@@ -120,3 +120,41 @@ func TestWorkerHostTools_RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// An _docker_image input that is not a string counts as an image, as in the
+// candidate query: such tasks at the head of the queue do not hide a
+// container task behind them, and are handed out (the worker refuses them).
+func TestCheckoutTask_HostToolsNonStringImageInput(t *testing.T) {
+	values := map[string]any{
+		"number": 5,
+		"bool":   true,
+		"object": map[string]any{"a": "b"},
+		"list":   []any{"x"},
+	}
+	for name, v := range values {
+		t.Run(name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			if err := st.CreateWorker(ctx, hostToolsWorker(boolP(false))); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 12; i++ {
+				tk := hostToolsTask(fmt.Sprintf("odd_%02d", i), "", time.Hour+time.Duration(12-i)*time.Minute)
+				tk.Inputs = map[string]any{"_docker_image": v}
+				if err := st.CreateTask(ctx, tk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.CreateTask(ctx, hostToolsTask("boxed", "alpine:3", time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil {
+				t.Fatal("nothing checked out")
+			}
+		})
+	}
+}
