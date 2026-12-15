@@ -182,8 +182,9 @@ func (postgresDialect) columnNames(ctx context.Context, q queryer, table string)
 
 // pgJSONPath renders a dot-separated key path as a quoted PostgreSQL text[]
 // path literal: "a.b" -> '{a,b}'. Paths are Go constants of the store; it
-// panics on anything but non-empty keys made of [a-z0-9_], so a path that
-// would need quoting can never reach the SQL text.
+// panics on anything but non-empty keys made of [A-Za-z0-9_] (CWL keys such
+// as DockerRequirement are mixed case), so a path that would need quoting
+// can never reach the SQL text.
 func pgJSONPath(path string) string {
 	keys := strings.Split(path, ".")
 	for _, k := range keys {
@@ -191,7 +192,7 @@ func pgJSONPath(path string) string {
 			panic(fmt.Sprintf("store: invalid JSON path %q", path))
 		}
 		for i := 0; i < len(k); i++ {
-			if c := k[i]; !(c == '_' || ('0' <= c && c <= '9') || ('a' <= c && c <= 'z')) {
+			if c := k[i]; !(c == '_' || ('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')) {
 				panic(fmt.Sprintf("store: invalid JSON path %q", path))
 			}
 		}

@@ -3792,14 +3792,10 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		   AND ` + group + ` IN ('', 'default')`
 		}
 		// Container: model.Task.RunsInContainer in SQL, as the Go check
-		// below (a tool with a DockerRequirement in its requirements or
-		// hints; a task without a tool whose _docker_image input is set).
+		// below.
 		if noHostTools {
 			query += `
-		   AND (COALESCE(CASE WHEN ` + d.jsonValid("tool") + ` THEN (` + d.jsonHasKey("tool", "requirements.DockerRequirement") +
-				` OR ` + d.jsonHasKey("tool", "hints.DockerRequirement") + `) END, FALSE)
-		        OR (COALESCE(tool, '') IN ('', 'null', '{}')
-		            AND COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> ''))`
+		   AND ` + runsInContainerSQL(d)
 		}
 		// GPU: a CPU-only worker skips tasks that require a GPU.
 		if !workerGPUEnabled {
@@ -5250,4 +5246,15 @@ func validatedOrderBy(sortBy, sortDir string, allowed map[string]string, default
 		dir = "ASC"
 	}
 	return col + " " + dir + ", id"
+}
+
+// runsInContainerSQL is model.Task.RunsInContainer for a tasks row: a tool
+// with a DockerRequirement key in its requirements or hints, or a task
+// without a tool whose _docker_image input is set. A tool or inputs value
+// that is not a JSON object counts as no container (never an error).
+func runsInContainerSQL(d dialect) string {
+	return `(COALESCE(CASE WHEN ` + d.jsonValid("tool") + ` THEN (` + d.jsonHasKey("tool", "requirements.DockerRequirement") +
+		` OR ` + d.jsonHasKey("tool", "hints.DockerRequirement") + `) END, FALSE)
+		        OR (COALESCE(tool, '') IN ('', 'null', '{}')
+		            AND COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> ''))`
 }
