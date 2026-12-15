@@ -102,6 +102,44 @@ type UI struct {
 	// hostExecutors decides who may use a server host executor (nil:
 	// everyone, as before).
 	hostExecutors HostExecutors
+	// secrets prepares the secrets of a new submission (nil: a workflow
+	// with declared secret inputs is refused).
+	secrets SubmissionSecrets
+	// denylist refuses denylisted users and tokens at login and on every
+	// authenticated request (nil: none).
+	denylist AuthDenylist
+	// authenticate exchanges a username and password for a provider token
+	// (authenticateBVBRC; tests replace it).
+	authenticate func(ctx context.Context, username, password string) (string, error)
+}
+
+// SubmissionSecrets prepares the secrets of a new submission as the REST
+// submission route does: the values of the workflow's declared secret inputs
+// (cwltool:Secrets) are moved out of the inputs into the encrypted secrets
+// store, a placeholder left in their place, and the server's default
+// retention applied. Implemented once by *server.Server, which the REST
+// route uses too.
+type SubmissionSecrets interface {
+	// PrepareSecrets validates supplied and retention (empty: the server
+	// default), moves every declared secret input present in inputs into
+	// the secrets (inputs is changed in place) and returns them. A refusal
+	// is a validation error.
+	PrepareSecrets(wf *model.Workflow, inputs map[string]any, supplied map[string]string, retention string) (*PreparedSecrets, *model.APIError)
+}
+
+// PreparedSecrets is the answer of SubmissionSecrets.PrepareSecrets: what a
+// new submission stores as Secrets, SecretNames and SecretsRetention.
+type PreparedSecrets struct {
+	Secrets   map[string]string
+	Names     []string
+	Retention string
+}
+
+// AuthDenylist is the server's local denylist of usernames and provider
+// token ids (--auth-denylist), which the REST API checks on every request.
+// Implemented by *server.AuthDenylist (a nil one denies nothing).
+type AuthDenylist interface {
+	Denied(username, tokenID string) bool
 }
 
 // HostExecutors is the server host executor policy (only admins, and the
@@ -186,6 +224,14 @@ type Config struct {
 	// on a server host executor the user may not use (the server passes
 	// itself). nil allows every executor.
 	HostExecutors HostExecutors
+	// SubmissionSecrets prepares the secrets of a submission made with the
+	// form, as the REST API does (the server passes itself). nil refuses a
+	// workflow that declares secret inputs.
+	SubmissionSecrets SubmissionSecrets
+	// AuthDenylist refuses a denylisted user or token at login and ends an
+	// existing session of one on its next request (the server passes its
+	// --auth-denylist). nil denies nothing.
+	AuthDenylist AuthDenylist
 }
 
 // DefaultUploadMaxSize is the workspace upload cap when none is configured.
@@ -209,7 +255,7 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 	if workerTimeout <= 0 {
 		workerTimeout = DefaultWorkerTimeout
 	}
-	return &UI{
+	u := &UI{
 		store:               st,
 		sessions:            NewSessionManager(st),
 		logger:              logger.With("component", "ui"),
@@ -228,7 +274,11 @@ func New(st store.Store, logger *slog.Logger, cfg Config) *UI {
 		workerTimeout:       workerTimeout,
 		credentials:         cfg.Credentials,
 		hostExecutors:       cfg.HostExecutors,
+		secrets:             cfg.SubmissionSecrets,
+		denylist:            cfg.AuthDenylist,
 	}
+	u.authenticate = u.authenticateBVBRC
+	return u
 }
 
 // href prepends the configured base path (empty when unset) to a
@@ -286,7 +336,7 @@ func (ui *UI) WithMetrics(m *metrics.Registry) {
 // HandleLogin renders the login page.
 func (ui *UI) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	// If already logged in, redirect to dashboard.
-	if sess, _ := ui.sessions.GetSessionFromRequest(r); sess != nil {
+	if sess, _ := ui.sessionFromRequest(r); sess != nil {
 		http.Redirect(w, r, ui.href("/"), http.StatusSeeOther)
 		return
 	}
@@ -322,7 +372,7 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate with BV-BRC.
-	token, err := ui.authenticateBVBRC(r.Context(), username, password)
+	token, err := ui.authenticate(r.Context(), username, password)
 	if err != nil {
 		ui.logger.Warn("login failed", "username", username, "error", err)
 		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
@@ -339,6 +389,12 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if model.IsServiceUsername(sessionUsername) {
 		ui.logger.Warn("login refused: token username in the reserved service realm", "username", sessionUsername)
+		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
+		return
+	}
+	// The auth denylist, as the REST API applies it.
+	if ui.denylist != nil && ui.denylist.Denied(sessionUsername, tokenInfo.TokenID) {
+		ui.logger.Warn("login refused: user or token on the auth denylist", "username", sessionUsername)
 		http.Redirect(w, r, ui.href("/login?error=Invalid+credentials"), http.StatusSeeOther)
 		return
 	}
@@ -360,7 +416,7 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 	// Set session cookie.
 	SetSessionCookie(w, sess, ui.secureCookie(r), ui.basePath)
 
-	ui.logger.Info("user logged in", "username", username, "session", sess.ID)
+	ui.logger.Info("user logged in", "username", username, "session", sessionLogID(sess.ID))
 	http.Redirect(w, r, ui.href("/"), http.StatusSeeOther)
 }
 
@@ -368,9 +424,9 @@ func (ui *UI) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 func (ui *UI) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if sess, _ := ui.sessions.GetSessionFromRequest(r); sess != nil {
 		if err := ui.sessions.DeleteSession(r.Context(), sess.ID); err != nil {
-			slog.Error("logout: failed to delete session", "session_id", sess.ID, "error", err)
+			slog.Error("logout: failed to delete session", "session_id", sessionLogID(sess.ID), "error", err)
 		}
-		ui.logger.Info("user logged out", "username", sess.Username, "session", sess.ID)
+		ui.logger.Info("user logged out", "username", sess.Username, "session", sessionLogID(sess.ID))
 	}
 	ClearSessionCookie(w, ui.basePath)
 	http.Redirect(w, r, ui.href("/login"), http.StatusSeeOther)
@@ -1006,6 +1062,20 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		ui.logger.Warn("DEV MODE: submission accepted with an unblessed token-requesting tool", "workflow", wf.Name, "detail", tw.Message)
 	}
 
+	// Declared secret inputs (cwltool:Secrets) go to the encrypted secrets
+	// store, a placeholder in their place, as the REST API does.
+	var prepared *PreparedSecrets
+	if ui.secrets != nil {
+		var apiErr *model.APIError
+		if prepared, apiErr = ui.secrets.PrepareSecrets(wf, inputs, nil, ""); apiErr != nil {
+			http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
+			return
+		}
+	} else if len(wf.SecretInputs) > 0 {
+		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(model.ErrValidation)+": this workflow declares secret inputs; submit it through the API")), http.StatusSeeOther)
+		return
+	}
+
 	now := time.Now().UTC()
 	sub := &model.Submission{
 		ID:           "sub_" + uuid.New().String(),
@@ -1016,6 +1086,11 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		Outputs:      map[string]any{},
 		Labels:       labels,
 		CreatedAt:    now,
+	}
+	if prepared != nil {
+		sub.Secrets = prepared.Secrets
+		sub.SecretNames = prepared.Names
+		sub.SecretsRetention = prepared.Retention
 	}
 	if sess != nil {
 		sub.SubmittedBy = sess.Username

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -447,90 +446,14 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := model.ValidateSecrets(req.Secrets); err != nil {
-		respondError(w, reqID, http.StatusBadRequest,
-			model.NewValidationError(err.Error()))
+	// Secrets: the supplied map, the retention policy and the values of the
+	// declared secret inputs (moved out of req.Inputs BEFORE Inputs /
+	// SubmittedInputs are captured below), prepared as for the web form.
+	prepared, apiErr := s.PrepareSecrets(wf, req.Inputs, req.Secrets, req.SecretsRetention)
+	if apiErr != nil {
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
 		return
 	}
-
-	// secrets_retention: empty means "use the server default"
-	// (--secrets-retention, see server.WithSecretsRetention); an explicit
-	// value (including "keep", used by dev/demo tenants for reproducible
-	// debugging) always wins. Persist the normalized String() form so later
-	// reads never have to re-parse a client-supplied spelling.
-	retentionStr := req.SecretsRetention
-	if retentionStr == "" {
-		retentionStr = s.secretsRetention.String()
-	}
-	retentionPolicy, err := model.ParseSecretsRetention(retentionStr)
-	if err != nil {
-		respondError(w, reqID, http.StatusBadRequest, &model.APIError{
-			Code:    model.ErrValidation,
-			Message: err.Error(),
-		})
-		return
-	}
-
-	// SecretNameForInput derives a name by collapsing every character
-	// outside [A-Z0-9] to '_', so distinct input ids (e.g. "pw-1" and
-	// "pw_1") — or an input id and a user-supplied secrets key — can
-	// collide on the same derived name. Detect that up front, before
-	// mutating req.Secrets/req.Inputs below, and refuse the submission
-	// rather than let one value silently overwrite another (#260 M12).
-	derivedFrom := make(map[string]string, len(wf.SecretInputs)) // derived name -> input id that claimed it
-	for _, id := range wf.SecretInputs {
-		if _, ok := req.Inputs[id]; !ok {
-			continue // optional input, not supplied: nothing to derive.
-		}
-		derived := model.SecretNameForInput(id)
-		if other, taken := derivedFrom[derived]; taken {
-			msg := fmt.Sprintf("declared secret inputs %q and %q both derive secret name %q",
-				other, id, derived)
-			respondError(w, reqID, http.StatusBadRequest,
-				model.NewValidationError(msg, model.FieldError{Field: id, Message: msg}))
-			return
-		}
-		derivedFrom[derived] = id
-		if _, exists := req.Secrets[derived]; exists {
-			msg := fmt.Sprintf("declared secret input %q derives secret name %q, which is also a key in the supplied secrets map",
-				id, derived)
-			respondError(w, reqID, http.StatusBadRequest,
-				model.NewValidationError(msg, model.FieldError{Field: id, Message: msg}))
-			return
-		}
-	}
-
-	// cwltool:Secrets stripping: move the value of every workflow input
-	// declared secret out of req.Inputs and into the submission's secrets
-	// store, replacing it with the shared placeholder, BEFORE Inputs /
-	// SubmittedInputs are captured below. A declared-but-absent input
-	// (optional input, not supplied) is left alone. See
-	// pkg/model.SecretNameForInput for the key the worker derives back.
-	secrets := req.Secrets
-	for _, id := range wf.SecretInputs {
-		v, ok := req.Inputs[id]
-		if !ok {
-			continue
-		}
-		strVal, isStr := v.(string)
-		if !isStr {
-			respondError(w, reqID, http.StatusBadRequest,
-				model.NewValidationError("declared secret input must be a string value",
-					model.FieldError{Field: id, Message: "input is declared secret via cwltool:Secrets and must be a string"}))
-			return
-		}
-		if secrets == nil {
-			secrets = map[string]string{}
-		}
-		secrets[model.SecretNameForInput(id)] = strVal
-		req.Inputs[id] = model.SecretInputPlaceholder
-	}
-
-	var secretNames []string
-	for name := range secrets {
-		secretNames = append(secretNames, name)
-	}
-	sort.Strings(secretNames)
 
 	now := time.Now().UTC()
 	sub := &model.Submission{
@@ -549,9 +472,9 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		StorageHost:       storageHost,
 		OutputDestination: req.OutputDestination,
 		CreatedAt:         now,
-		Secrets:           secrets,
-		SecretNames:       secretNames,
-		SecretsRetention:  retentionPolicy.String(),
+		Secrets:           prepared.Secrets,
+		SecretNames:       prepared.Names,
+		SecretsRetention:  prepared.Retention,
 	}
 	if sub.Inputs == nil {
 		sub.Inputs = map[string]any{}

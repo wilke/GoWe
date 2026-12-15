@@ -172,7 +172,7 @@ Nothing else is injected — a tool that is not blessed runs with **no ambient c
 - **Server ↔ DB**: encryption boundary at the store; in-memory values are plaintext, rows are AES-256-GCM.
 - **Worker ↔ container**: secrets and the token reach the tool as environment variables. Since #260 they are handed to the container runtime through the worker's *process environment* (Docker `-e NAME` with the value in `cmd.Env`; Apptainer `APPTAINERENV_NAME`), never on the runtime's argument vector — so they are not visible in `ps`/`/proc/*/cmdline` on the host. Every log line that prints a tool or runtime command is masked (`toolexec.MaskSecretValues`); `--env-file` values are still logged in clear at worker start (put credentials in `--secret-file`, which logs names only).
 - **Container ↔ host / other tasks**: out of scope here — see [`worker-isolation.md`](worker-isolation.md) (containers run as root, NetworkAccess is tool-declared, etc.).
-- **UI sessions**: cookie references a server-side session that holds the token; the token itself is never sent to the browser.
+- **UI sessions**: cookie references a server-side session that holds the token; the token itself is never sent to the browser. The `sessions` row is keyed by the SHA-256 of the session id (the database holds no usable cookie) and its token is stored like a submission's (`session.token:<row key>` AAD; refused without a key unless `--allow-plaintext-tokens`, so web logins fail on such a server). Logs name a session only by a short hash of its id. The upgrade to this form deletes the sessions stored before it: their users log in again. Login and every signed-in request apply `--auth-denylist` (a hit deletes the session), every signed-in page uses the user's current role, and the login form is refused when sent from another site.
 
 ## 8. Submission-time secrets (#260)
 
@@ -181,7 +181,7 @@ Separate from the submitter's BV-BRC/MG-RAST **provider token** (§§1–7): a s
 **What they are:**
 
 - `secrets: {NAME: value, …}` on `POST /api/v1/submissions` — submitter-supplied, name must match `^[A-Z][A-Z0-9_]*$`, value 1–64KiB, at most 64 entries per submission.
-- A top-level `cwltool:Secrets` hint (`hints: {"cwltool:Secrets": {secrets: [inputID, …]}}`, cwltool's own extension — never standardized, see the issue discussion) declares specific **workflow inputs** as secret. At submission the server moves each declared input's value out of `inputs`/`submitted_inputs` and into the secrets store, replacing it with the literal placeholder `<secret>`; the key it's stored under is derived deterministically as `INPUT_<INPUT_ID_UPPERCASED>` (`pkg/model.SecretNameForInput`) so the worker can re-inject it without any extra bookkeeping.
+- A top-level `cwltool:Secrets` hint (`hints: {"cwltool:Secrets": {secrets: [inputID, …]}}`, cwltool's own extension — never standardized, see the issue discussion) declares specific **workflow inputs** as secret. At submission the server moves each declared input's value out of `inputs`/`submitted_inputs` and into the secrets store, replacing it with the literal placeholder `<secret>`; the key it's stored under is derived deterministically as `INPUT_<INPUT_ID_UPPERCASED>` (`pkg/model.SecretNameForInput`) so the worker can re-inject it without any extra bookkeeping. The web UI submission form does the same through the same code (`Server.PrepareSecrets`, `internal/server/submission_secrets.go`), with the server's default retention.
 
 **Lifecycle (mirrors §3's token diagram):**
 

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -51,6 +53,17 @@ func submissionStorageTokenAAD(id string) string { return "submission.storage_to
 func taskStorageCredentialAAD(id string) string {
 	return "task.runtime_hints.storage_credential:" + id
 }
+
+// sessionKey is the primary key of the sessions row of session id id (the
+// session cookie): the hex SHA-256 of id, so the database never holds a
+// usable cookie. sessionTokenAAD binds a session's stored provider token to
+// that row.
+func sessionKey(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
+}
+
+func sessionTokenAAD(key string) string { return "session.token:" + key }
 
 // encryptToken prepares a token for persistence per the configured policy,
 // binding aad as the storage context so the ciphertext cannot be relocated to

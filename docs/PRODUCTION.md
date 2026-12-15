@@ -320,7 +320,8 @@ tokenid:11111111-1111-1111-1111-111111111111
 ```
 
 The denylist is checked after identity is established and applies whether or not the
-token's signature was verified.
+token's signature was verified. The web UI applies it too: at login, and on every request of
+an existing session, which is deleted when its user or token is denylisted.
 
 **MG-RAST gating.** The `X-MG-RAST-Token` header establishes identity with no signature
 check (MG-RAST does not currently offer a verifiable token format). When provider token
@@ -415,7 +416,8 @@ Behavior:
   startup. Decrypted values live only in memory on the delegated-execution path and are never
   logged.
 - **No key** → the server **fails closed**: submissions that carry a delegated provider token
-  are rejected at persistence time. Pass `--allow-plaintext-tokens` only for local/dev or a
+  are rejected at persistence time, and so are web UI logins (the session holds the user's
+  token). Pass `--allow-plaintext-tokens` only for local/dev or a
   staged migration; it stores tokens unencrypted (a startup warning is logged).
 
 Rotating the key requires decrypting with the old key and re-encrypting with the new one;

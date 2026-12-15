@@ -8,9 +8,10 @@ import (
 
 // RegisterRoutes registers all UI routes on the given router.
 func (ui *UI) RegisterRoutes(r chi.Router) {
-	// Public routes (no auth required).
+	// Public routes (no auth required). The login form, like every
+	// state-changing request, is refused when sent from another site.
 	r.Get("/login", ui.HandleLogin)
-	r.Post("/login", ui.HandleLoginPost)
+	r.With(ui.SameOriginMiddleware).Post("/login", ui.HandleLoginPost)
 
 	// Every authenticated route refuses a state-changing request sent from
 	// another site (SameOriginMiddleware) before anything else.
@@ -22,9 +23,11 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 		r.Post("/workers/purge-offline", ui.HandleWorkerPurgeOffline)
 	})
 
-	// Protected routes (auth required).
+	// Protected routes (auth required). LiveRoleMiddleware gives every
+	// handler the user's current role (an admin only while the user is
+	// one), never the role recorded at login.
 	r.Group(func(r chi.Router) {
-		r.Use(ui.SameOriginMiddleware, ui.AuthMiddleware)
+		r.Use(ui.SameOriginMiddleware, ui.AuthMiddleware, ui.LiveRoleMiddleware)
 
 		// Dashboard
 		r.Get("/", ui.HandleDashboard)
@@ -33,13 +36,12 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 		r.Get("/workers", ui.HandleWorkerList)
 		r.Get("/logout", ui.HandleLogout)
 
-		// Services the user may see (GroupAdmin.ListServices decides which;
-		// LiveRoleMiddleware gives it the user's current role).
-		r.With(ui.LiveRoleMiddleware).Get("/services", ui.HandleServices)
+		// Services the user may see (GroupAdmin.ListServices decides which).
+		r.Get("/services", ui.HandleServices)
 
 		// Active tasks the user may see (GroupAdmin.ListActiveTasks decides
 		// which, by the services list's rule).
-		r.With(ui.LiveRoleMiddleware).Get("/tasks", ui.HandleTasks)
+		r.Get("/tasks", ui.HandleTasks)
 		// The former admin-only page: a redirect for every signed-in user.
 		r.Get("/admin/tasks", ui.HandleAdminActiveTasks)
 
@@ -50,9 +52,9 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 			r.Route("/{id}", func(r chi.Router) {
 				r.Get("/", ui.HandleWorkflowDetail)
 				r.Get("/edit", ui.HandleWorkflowEdit)
-				// LiveRoleMiddleware: the service workflow rule needs the
-				// user's current role (GroupAdmin.MayChangeWorkflow).
-				r.With(ui.LiveRoleMiddleware).Delete("/", ui.HandleWorkflowDelete)
+				// The service workflow rule needs the user's current role
+				// (GroupAdmin.MayChangeWorkflow).
+				r.Delete("/", ui.HandleWorkflowDelete)
 			})
 		})
 
@@ -79,9 +81,8 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 
 		// Worker groups the user manages (server admins: all). Who may see
 		// or change a group is decided by the group operations (GroupAdmin),
-		// not here; LiveRoleMiddleware gives them the user's current role.
+		// not here.
 		r.Route("/worker-groups", func(r chi.Router) {
-			r.Use(ui.LiveRoleMiddleware)
 			r.Get("/", ui.HandleWorkerGroups)
 			r.Route("/{group}", func(r chi.Router) {
 				r.Get("/", ui.HandleWorkerGroup)

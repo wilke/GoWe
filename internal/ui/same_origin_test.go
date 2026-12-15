@@ -169,8 +169,8 @@ func TestSameOriginMiddleware_GetUnaffected(t *testing.T) {
 
 // What the browser sends for the existing htmx requests (same-origin XHR:
 // Sec-Fetch-Site same-origin, a matching Origin, HX-Request) passes; the
-// same DELETE sent cross-site is refused. The login form is outside the
-// authenticated routes and keeps working with its same-origin headers.
+// same DELETE sent cross-site is refused. The login form keeps working with
+// its same-origin headers.
 func TestSameOriginMiddleware_HTMXAndLogin(t *testing.T) {
 	f := newSameOriginFixture(t, false)
 	if rec := f.do(http.MethodPost, "/admin/worker-keys", url.Values{"label": {"n"}}, nil); rec.Code != http.StatusOK {
