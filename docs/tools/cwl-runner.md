@@ -5,6 +5,9 @@ Standalone CWL v1.2 runner (no server). Usage: `cwl-runner [flags] <cwl-file> [j
 This page documents the host-resource flags. For the rest (`--outdir`, `--runtime`, `--parallel`, `--jobs`,
 `--image-dir`, `--preserve-environment`, ...) run `cwl-runner --help`.
 
+`--expression-timeout` (default `30s`, `0` = no limit) bounds the wall-clock time of one JavaScript expression
+evaluation, as on the server and workers; see [CWL-Specs §3.9.7](../CWL-Specs.md#397-evaluation-limits).
+
 ## Host resources: bind mounts and environment
 
 Apptainer tools run with `--containall --cleanenv`: a container sees only its task directory, its inputs, the image

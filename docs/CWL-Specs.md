@@ -961,6 +961,34 @@ requirements:
       - $include: lib/utils.js
 ```
 
+#### 3.9.7 Evaluation limits
+
+GoWe (server, workers and `cwl-runner` alike) runs each evaluation in a fresh JavaScript VM and bounds it:
+
+- **Time**: one evaluation, `expressionLib` included, may take `--expression-timeout` (default `30s`, `0` = no
+  limit); over it, it fails with `expression exceeded the time limit of 30s`. The limit holds for the whole
+  evaluation: once it has passed, every later part of it fails too. It interrupts JavaScript code, not a call of a
+  built-in already running (a regular expression match, an array method over a huge `length`, a `BigInt`
+  power): the interrupt takes effect only when that call returns, which may be never. The limit is per
+  evaluation, not per step or scheduler tick.
+- **Call depth**: 6,144 JavaScript calls deep.
+- **Nesting walked by built-ins**: `JSON.parse` (with its reviver), `JSON.stringify`, `Array.prototype.flat` and the
+  conversion of arrays to text (`join`, `toString`, `toLocaleString`, so `String(x)`, `x + ""` and template
+  literals) go at most 1,000 levels deep, all of them together (a `toJSON` calling `JSON.stringify` has what the
+  outer call left); deeper data is refused with a `TypeError` (`... value is nested deeper than 1000 levels`).
+- **Input nesting**: `inputs` and `self` can be read down to 20,000 levels (a JSON job holds at most 10,000).
+  Not bounded: goja's own Go recursion over prototype or `Proxy` chains several million levels long, and over
+  very deeply nested source text; these can still exhaust the Go stack and end the process.
+- **Result**: at most 512 levels the script built, 4,000,000 values, no cycles, and 64 MiB of text (the bytes of
+  the strings and keys the script put into it, and of typed arrays and `ArrayBuffer`s in it; input data returned
+  unchanged does not count); a result turned into text (string interpolation, a code block followed by text) is
+  at most 64 MiB long.
+- **Error text**: the message of a failed evaluation is cut to 4 KiB (it then ends with
+  `... (error text truncated)`).
+
+Expressions that only read and combine values (no calls, functions or loops, e.g. `$(inputs.reads.nameroot +
+".bam")`) skip the built-in guards, which cost about as much as a small evaluation.
+
 ### 3.10 File Handling and Staging
 
 #### 3.10.1 InitialWorkDirRequirement

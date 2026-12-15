@@ -30,15 +30,15 @@ func NewEvaluator(expressionLib []string) *Evaluator {
 	}
 }
 
-// setupVM creates and initializes a new JavaScript VM with the expression library.
-func (e *Evaluator) setupVM(ctx *Context, g *unavailableGuard) (*goja.Runtime, error) {
-	vm := goja.New()
+// setupVM initializes a new JavaScript VM with the expression library.
+func (e *Evaluator) setupVM(s *script, ctx *Context, g *unavailableGuard) error {
+	vm := s.vm
 	vm.SetMaxCallStackSize(MaxCallStackSize)
 
 	// Load expression library
 	for i, lib := range e.expressionLib {
-		if _, err := vm.RunString(lib); err != nil {
-			return nil, fmt.Errorf("expressionLib[%d]: %w", i, err)
+		if _, err := s.run(lib); err != nil {
+			return fmt.Errorf("expressionLib[%d]: %w", i, err)
 		}
 	}
 
@@ -51,10 +51,10 @@ func (e *Evaluator) setupVM(ctx *Context, g *unavailableGuard) (*goja.Runtime, e
 		g.setInputs(inputs)
 	}
 	if err := vm.Set("inputs", inputs); err != nil {
-		return nil, fmt.Errorf("set inputs: %w", err)
+		return fmt.Errorf("set inputs: %w", err)
 	}
 	if err := vm.Set("self", b.value(ctx.Self)); err != nil {
-		return nil, fmt.Errorf("set self: %w", err)
+		return fmt.Errorf("set self: %w", err)
 	}
 
 	// Convert runtime struct to map for JavaScript access
@@ -71,10 +71,10 @@ func (e *Evaluator) setupVM(ctx *Context, g *unavailableGuard) (*goja.Runtime, e
 		runtimeMap["exitCode"] = ctx.Runtime.ExitCode
 	}
 	if err := vm.Set("runtime", b.value(runtimeMap)); err != nil {
-		return nil, fmt.Errorf("set runtime: %w", err)
+		return fmt.Errorf("set runtime: %w", err)
 	}
 
-	return vm, nil
+	return nil
 }
 
 // Evaluate evaluates a CWL expression string with the given context.
@@ -84,7 +84,9 @@ func (e *Evaluator) setupVM(ctx *Context, g *unavailableGuard) (*goja.Runtime, e
 //   - JavaScript code blocks: ${ return inputs.x + 1; }
 //
 // Returns the evaluated value. A result that is cyclic, nested deeper than
-// MaxResultDepth or larger than MaxResultNodes is refused with an error.
+// MaxResultDepth, larger than MaxResultNodes or holding more than
+// MaxResultStringBytes of text is refused with an error, and so is an
+// evaluation taking longer than TimeLimit.
 // With Context.Unavailable, a read of the contents of a File whose contents
 // the server did not load fails the evaluation (ContentsUnavailableError),
 // also when the expression caught the exception.
@@ -101,6 +103,7 @@ func (e *Evaluator) Evaluate(expr string, ctx *Context) (any, error) {
 }
 
 func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (result any, err error) {
+	limit := TimeLimit()
 	// goja reports a JavaScript exception raised outside RunString (a getter
 	// called while the result is exported) as a Go panic.
 	defer func() {
@@ -117,6 +120,14 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 		if errors.As(err, &so) {
 			err = fmt.Errorf("expression exceeded the JavaScript call depth limit of %d", MaxCallStackSize)
 		}
+		// Only the time limit interrupts the VM (InterruptedError unwraps to
+		// errTimeLimit).
+		if errors.Is(err, errTimeLimit) {
+			err = fmt.Errorf("expression exceeded the time limit of %s", limit)
+		}
+		if err != nil {
+			err = cutErrorText(err)
+		}
 	}()
 	if expr == "" {
 		return "", nil
@@ -128,8 +139,14 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 		return unescapeString(expr), nil
 	}
 
-	vm, err := e.setupVM(ctx, g)
-	if err != nil {
+	// A new VM for every evaluation: an interrupted one is never reused.
+	vm := goja.New()
+	s := &script{vm: vm}
+	if limit > 0 {
+		s.w = startWatch(vm, limit)
+		defer s.w.stop()
+	}
+	if err := e.setupVM(s, ctx, g); err != nil {
 		return nil, err
 	}
 
@@ -153,21 +170,21 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 			remainingTrimmed := strings.TrimSpace(remaining)
 			if remainingTrimmed == "" {
 				// Sole code block — return typed result.
-				result, err := e.evaluateCodeBlock(vm, trimmedLeft[:idx+1])
+				result, err := e.evaluateCodeBlock(s, trimmedLeft[:idx+1])
 				if err != nil {
 					return nil, err
 				}
 				// For string results, preserve trailing whitespace (from YAML | blocks).
 				// Non-string results (objects, arrays) should be returned as-is.
 				if str, ok := result.(string); ok && remaining != "" {
-					return str + remaining, nil
+					return checkText(str + remaining)
 				}
 				return result, nil
 			}
 			// Code block followed by literal text (e.g., ${...}suffix).
 			// Evaluate the code block, convert result to string, append rest.
 			codeBlock := trimmedLeft[:idx+1]
-			result, err := e.evaluateCodeBlock(vm, codeBlock)
+			result, err := e.evaluateCodeBlock(s, codeBlock)
 			if err != nil {
 				return nil, err
 			}
@@ -175,16 +192,16 @@ func (e *Evaluator) evaluate(expr string, ctx *Context, g *unavailableGuard) (re
 			if err != nil {
 				return nil, err
 			}
-			return text + remaining, nil
+			return checkText(text + remaining)
 		}
 	}
 
 	// Handle string with embedded expressions: "prefix_$(inputs.id)_suffix"
-	return e.evaluateInterpolated(vm, expr)
+	return e.evaluateInterpolated(s, expr)
 }
 
 // evaluateCodeBlock evaluates a JavaScript code block: ${ ... }
-func (e *Evaluator) evaluateCodeBlock(vm *goja.Runtime, expr string) (any, error) {
+func (e *Evaluator) evaluateCodeBlock(s *script, expr string) (any, error) {
 	// Extract the code between ${ and }
 	code := strings.TrimPrefix(expr, "${")
 	code = strings.TrimSuffix(code, "}")
@@ -192,7 +209,7 @@ func (e *Evaluator) evaluateCodeBlock(vm *goja.Runtime, expr string) (any, error
 
 	// Wrap in a function and execute
 	wrapped := fmt.Sprintf("(function() { %s })()", code)
-	val, err := vm.RunString(wrapped)
+	val, err := s.run(wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("JavaScript error: %w", err)
 	}
@@ -210,7 +227,7 @@ func (e *Evaluator) evaluateCodeBlock(vm *goja.Runtime, expr string) (any, error
 //   - Output floor(N/2) backslashes (each \\ collapses to \)
 //   - If N is odd: last \ escapes the expression, output literal $(...)
 //   - If N is even: evaluate the expression
-func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, error) {
+func (e *Evaluator) evaluateInterpolated(s *script, expr string) (any, error) {
 	var result strings.Builder
 	i := 0
 
@@ -287,11 +304,11 @@ func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, er
 					}
 
 					// CWL validation: Check .length access.
-					if err := validateLengthAccess(vm, exprCode); err != nil {
+					if err := validateLengthAccess(s, exprCode); err != nil {
 						return nil, err
 					}
 
-					val, err := vm.RunString(exprCode)
+					val, err := s.run(exprCode)
 					if err != nil {
 						return nil, fmt.Errorf("expression error in $(%s): %w", expr[start+2:j-1], err)
 					}
@@ -315,6 +332,9 @@ func (e *Evaluator) evaluateInterpolated(vm *goja.Runtime, expr string) (any, er
 					text, err := textOf(exported)
 					if err != nil {
 						return nil, err
+					}
+					if result.Len()+len(text) > MaxResultStringBytes {
+						return nil, errTextTooLarge()
 					}
 					result.WriteString(text)
 					i = j
@@ -424,7 +444,7 @@ var plainReference = regexp.MustCompile(`^\s*[A-Za-z_$][\w$]*(\s*(\.\s*[A-Za-z_$
 // validateLengthAccess validates that .length is only accessed on arrays, strings,
 // or objects with a 'length' property. CWL spec requires accessing .length on
 // other types to be an error, unlike JavaScript which silently returns undefined.
-func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
+func validateLengthAccess(s *script, exprCode string) error {
 	// Check if expression ends with .length
 	if !strings.HasSuffix(exprCode, ".length") {
 		return nil
@@ -444,7 +464,10 @@ func validateLengthAccess(vm *goja.Runtime, exprCode string) error {
 	}
 
 	// Evaluate the base expression to check its type
-	baseVal, err := vm.RunString(baseExpr)
+	baseVal, err := s.run(baseExpr)
+	if errors.Is(err, errTimeLimit) {
+		return err
+	}
 	if err != nil {
 		// If base expression fails, let the full expression fail naturally
 		return nil
@@ -636,7 +659,23 @@ func textOf(v any) (string, error) {
 	if loadcontents.HasUnavailable(v) {
 		return "", &ContentsUnavailableError{}
 	}
-	return toString(v), nil
+	s := toString(v)
+	if len(s) > MaxResultStringBytes {
+		return "", errTextTooLarge()
+	}
+	return s, nil
+}
+
+// checkText refuses a result text longer than MaxResultStringBytes.
+func checkText(s string) (any, error) {
+	if len(s) > MaxResultStringBytes {
+		return nil, errTextTooLarge()
+	}
+	return s, nil
+}
+
+func errTextTooLarge() error {
+	return fmt.Errorf("expression result text is longer than %d bytes", MaxResultStringBytes)
 }
 
 // toString converts any value to a string representation.
