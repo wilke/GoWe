@@ -40,18 +40,6 @@ type wsStagerInterface interface {
 	WithToken(token string) *staging.WorkspaceStager
 }
 
-// wsStageParent holds one directory per submission for its pre-staged
-// ws:// inputs; it is created private to the server (ensurePrivateDir).
-func wsStageParent() string {
-	return filepath.Join(os.TempDir(), "gowe-ws-stage")
-}
-
-// wsStageDir is the directory prestageWorkspaceInputs stages a submission's
-// ws:// inputs into.
-func wsStageDir(subID string) string {
-	return filepath.Join(wsStageParent(), subID)
-}
-
 // SetWorkspaceStager configures server-side workspace staging.
 func (l *Loop) SetWorkspaceStager(ws wsStagerInterface) {
 	l.wsStager = ws
@@ -128,8 +116,8 @@ func (l *Loop) prestageWorkspaceInputs(ctx context.Context, affected map[string]
 		// Its parent must be a directory private to the server account
 		// (checkPrivateDir); otherwise the pre-stage fails like a failed
 		// download, bounded by prestageFailThreshold.
-		stageDir := wsStageDir(sub.ID)
-		dirErr := ensurePrivateDir(wsStageParent())
+		stageDir := serverfs.WSStageDir(sub.ID)
+		dirErr := serverfs.EnsurePrivateDir(serverfs.WSStageParent())
 		if dirErr == nil {
 			dirErr = os.MkdirAll(stageDir, 0o700)
 		}

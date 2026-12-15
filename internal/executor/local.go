@@ -11,6 +11,7 @@ import (
 
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/model"
 )
@@ -89,6 +90,9 @@ func (e *LocalExecutor) submitWithCWLTool(ctx context.Context, task *model.Task,
 		ResolveSecondary: task.StepInstanceID == "",
 		ImageDir:         e.imageDir,
 	}
+	if cfg.LiteralDir, err = taskLiteralDir(task); err != nil {
+		return "", err
+	}
 	if task.RuntimeHints != nil {
 		cfg.ExpressionLib = task.RuntimeHints.ExpressionLib
 		cfg.Namespaces = task.RuntimeHints.Namespaces
@@ -127,6 +131,18 @@ func (e *LocalExecutor) submitWithCWLTool(ctx context.Context, task *model.Task,
 	)
 
 	return taskDir, nil
+}
+
+// taskLiteralDir is where the file literals of task (tool defaults,
+// InitialWorkDirRequirement entries) are written: a directory of the task
+// inside its submission's literal directory, private to the server account
+// (serverfs.LiteralDir) and removed with the submission.
+func taskLiteralDir(task *model.Task) (string, error) {
+	dir, err := serverfs.LiteralDir(task.SubmissionID)
+	if err != nil {
+		return "", fmt.Errorf("task %s: literal directory: %w", task.ID, err)
+	}
+	return filepath.Join(dir, "task-"+task.ID), nil
 }
 
 // submitLegacy executes a task using the legacy _base_command approach.

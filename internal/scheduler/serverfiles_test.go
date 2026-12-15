@@ -392,11 +392,11 @@ func TestLoadContentsPolicy_WorkspaceStageRoots(t *testing.T) {
 	child := &model.Submission{ID: "sub_lc_child", SubmittedBy: "mallory", ParentTaskID: proxy.ID}
 
 	t.Setenv("TMPDIR", t.TempDir())
-	if err := ensurePrivateDir(wsStageParent()); err != nil {
+	if err := serverfs.EnsurePrivateDir(serverfs.WSStageParent()); err != nil {
 		t.Fatal(err)
 	}
 	write := func(subID string) string {
-		dir := wsStageDir(subID)
+		dir := serverfs.WSStageDir(subID)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -433,7 +433,7 @@ func TestCheckPrivateDir(t *testing.T) {
 	if err := os.Mkdir(open, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkPrivateDir(open); err != nil {
+	if err := serverfs.CheckPrivateDir(open); err != nil {
 		t.Fatalf("own directory: %v", err)
 	}
 	if info, _ := os.Stat(open); info.Mode().Perm() != 0o700 {
@@ -448,18 +448,18 @@ func TestCheckPrivateDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{link, file, filepath.Join(base, "missing")} {
-		if err := checkPrivateDir(p); err == nil {
-			t.Errorf("checkPrivateDir(%s) = nil, want refusal", p)
+		if err := serverfs.CheckPrivateDir(p); err == nil {
+			t.Errorf("serverfs.CheckPrivateDir(%s) = nil, want refusal", p)
 		}
 	}
-	if err := ensurePrivateDir(link); err == nil {
-		t.Error("ensurePrivateDir(symlink) = nil, want refusal")
+	if err := serverfs.EnsurePrivateDir(link); err == nil {
+		t.Error("serverfs.EnsurePrivateDir(symlink) = nil, want refusal")
 	}
 	if os.Geteuid() != 0 {
 		// A directory of another account (only root can create one here):
 		// "/" stands in for it.
-		if err := checkPrivateDir("/"); err == nil {
-			t.Error("checkPrivateDir(/) = nil, want refusal (not owned by this account)")
+		if err := serverfs.CheckPrivateDir("/"); err == nil {
+			t.Error("serverfs.CheckPrivateDir(/) = nil, want refusal (not owned by this account)")
 		}
 	}
 }
@@ -502,7 +502,7 @@ func TestPrestage_RefusesForeignStageParent(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.ReadLimited(filepath.Join(wsStageDir(subID), "x"), 10); err != serverfs.ErrNotPermitted {
+	if _, err := p.ReadLimited(filepath.Join(serverfs.WSStageDir(subID), "x"), 10); err != serverfs.ErrNotPermitted {
 		t.Errorf("read through a foreign stage parent = %v, want ErrNotPermitted", err)
 	}
 }
@@ -976,7 +976,7 @@ func TestExpressionToolOutput_WrittenBelowRoot(t *testing.T) {
 	if si.State != model.StepStateCompleted || p == "" {
 		t.Fatalf("step = %s %q, outputs %v", si.State, si.Error, si.Outputs)
 	}
-	if want := exprOutputRoot(subID) + string(filepath.Separator); !strings.HasPrefix(p, want) || !strings.Contains(p, string(filepath.Separator)+"out-") {
+	if want := serverfs.ExprOutputRoot(subID) + string(filepath.Separator); !strings.HasPrefix(p, want) || !strings.Contains(p, string(filepath.Separator)+"out-") {
 		t.Errorf("output path = %s, want an out-* directory below %s", p, want)
 	}
 	ctx := context.Background()

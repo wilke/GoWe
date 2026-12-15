@@ -28,6 +28,7 @@ import (
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/internal/server"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/tokencrypt"
 	"github.com/me/gowe/internal/validate"
@@ -626,7 +627,7 @@ func main() {
 
 	if len(referenceDirFlags) > 0 {
 		writable := append([]string{*uploadLocalDir}, downloadDirs...)
-		writable = append(writable, scheduler.StagingParents()...)
+		writable = append(writable, serverfs.StagingParents()...)
 		// Server files a reference dir must not contain.
 		home, _ := os.UserHomeDir()
 		sensitive, private, err := referenceDirSecrets(home, dbPath,
