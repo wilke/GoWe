@@ -20,9 +20,15 @@ import (
 // directories or, for read-only and copied entries, inside an input of the job.
 type sourcePolicy struct {
 	trust      bool
+	workDir    string             // the task's working directory (a copied tree must not contain it)
 	taskRoots  []string           // real paths of the task's own directories
 	inputRoots []string           // real paths of the job's File/Directory inputs
 	check      func(string) error // StageOptions.CheckSource; nil = none
+	// literalBudget bounds the copies of entries written in the tool
+	// document on a confined run (one per Stage call); budget is set on the
+	// policy those copies use (forToolLiteral), nil otherwise.
+	literalBudget *copyBudget
+	budget        *copyBudget
 }
 
 // newSourcePolicy builds the policy for one Stage call. The task's own
@@ -30,10 +36,11 @@ type sourcePolicy struct {
 // plus literalDir when set. Inputs are collected before any expression is
 // evaluated.
 func newSourcePolicy(opts StageOptions, workDir string, inputs map[string]any) *sourcePolicy {
-	p := &sourcePolicy{trust: opts.TrustSources, check: opts.CheckSource}
+	p := &sourcePolicy{trust: opts.TrustSources, check: opts.CheckSource, workDir: workDir}
 	if p.trust {
 		return p
 	}
+	p.literalBudget = newCopyBudget()
 	roots := []string{workDir, workDir + "_tmp", workDir + "_output", workDir + "_staging"}
 	if opts.LiteralDir != "" {
 		roots = append(roots, opts.LiteralDir)
@@ -253,13 +260,42 @@ func rawDir(p string) string {
 	return trimmed[:i]
 }
 
-// copyCheck is the check copyTree applies to files a symlink leads to
-// outside the copied directory (nil = none).
-func (p *sourcePolicy) copyCheck() func(string) error {
+// treeOptions returns the options of a copyTree under p: its source check,
+// the task's working directory to keep out of the copied tree, and the
+// budget of tool-document copies (forToolLiteral).
+func (p *sourcePolicy) treeOptions() treeOptions {
 	if p == nil {
+		return treeOptions{}
+	}
+	o := treeOptions{check: p.check, budget: p.budget}
+	if p.workDir != "" {
+		o.avoid = []string{p.workDir}
+	}
+	return o
+}
+
+// forToolLiteral returns the policy for an entry written in the tool
+// document: p with the Stage call's literal budget applied to its copies
+// (none when trusted).
+func (p *sourcePolicy) forToolLiteral() *sourcePolicy {
+	if p == nil || p.literalBudget == nil {
+		return p
+	}
+	q := *p
+	q.budget = p.literalBudget
+	return &q
+}
+
+// chargeFile charges a file copied under p to its budget, if any.
+func (p *sourcePolicy) chargeFile(src string) error {
+	if p == nil || p.budget == nil {
 		return nil
 	}
-	return p.check
+	var size int64
+	if fi, err := os.Stat(src); err == nil {
+		size = fi.Size()
+	}
+	return p.budget.take(size)
 }
 
 // realPath resolves p as the kernel does: a relative p is taken in the

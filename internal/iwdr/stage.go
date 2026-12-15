@@ -68,13 +68,17 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 		// inside the task's directories.
 		if class, ok := v["class"].(string); ok {
 			copyLiteral := toolDoc && !policy.trusted()
+			lp := policy
+			if copyLiteral {
+				lp = policy.forToolLiteral() // bounded copies
+			}
 			switch class {
 			case "File":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDFile(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDFile(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, lp)
 			case "Directory":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDDirectory(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDDirectory(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, lp)
 			}
 		}
 		// Otherwise treat as Dirent.
@@ -393,6 +397,9 @@ func stageIWDFile(fileObj map[string]any, entryname string, writable bool, workD
 	// regardless of container execution. The container must bind-mount the original location.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
+		if err := policy.chargeFile(srcPath); err != nil {
+			return nil, fmt.Errorf("stage %q: %w", destName, err)
+		}
 		if err := copyFile(srcPath, destPath); err != nil {
 			return nil, fmt.Errorf("stage %q: %w", destName, err)
 		}
@@ -540,7 +547,7 @@ func stageIWDDirectory(dirObj map[string]any, entryname string, writable bool, w
 	// With InplaceUpdateRequirement: dirs MUST be symlinked so mutations affect the original.
 	shouldCopy := !inplaceUpdate && (writable || copyForContainer)
 	if shouldCopy {
-		if err := copyTree(srcPath, destPath, policy.copyCheck()); err != nil {
+		if err := copyTree(srcPath, destPath, policy.treeOptions()); err != nil {
 			return nil, fmt.Errorf("stage %q: %w", destName, err)
 		}
 		return nil, nil
@@ -616,7 +623,7 @@ func absoluteEntryMount(srcPath, entryname string, isDir, writable bool, workDir
 		return nil, err
 	}
 	if isDir {
-		err = copyTree(src, dest, policy.copyCheck())
+		err = copyTree(src, dest, policy.treeOptions())
 	} else {
 		err = copyFile(src, dest)
 	}

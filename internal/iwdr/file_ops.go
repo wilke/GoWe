@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/me/gowe/internal/fileliteral"
 )
 
 // writeIWDFile writes content to a file in the work directory.
@@ -92,9 +94,76 @@ func copyFile(src, dst string) error {
 	return pathless(out.Close())
 }
 
-// copyDir is copyTree.
+// copyDir is copyTree without options.
 func copyDir(src, dst string) error {
-	return copyTree(src, dst, nil)
+	return copyTree(src, dst, treeOptions{})
+}
+
+// treeOptions are the options of one copyTree.
+type treeOptions struct {
+	// check, when not nil (a worker with --input-root), is called with the
+	// real path of every file outside the tree that a symlink leads to.
+	check func(string) error
+	// avoid are directories (the task's working directory) the copied tree
+	// must not contain.
+	avoid []string
+	// budget, when not nil, bounds the entries and bytes copied.
+	budget *copyBudget
+}
+
+// Bounds of the tool-document entries copied for InitialWorkDirRequirement
+// on a confined run (copyBudget), per Stage call: the server's entry limit
+// for expression results and its limit of bytes hashed per call.
+// Variables only so that tests can lower them.
+var (
+	maxLiteralCopyEntries int64 = fileliteral.ServerMaxEntries
+	maxLiteralCopyBytes   int64 = fileliteral.ServerMaxHashTotalBytes
+)
+
+// copyBudget is what is left to copy: entries (files, directories, links)
+// and bytes of file content.
+type copyBudget struct {
+	entries, bytes int64
+}
+
+func newCopyBudget() *copyBudget {
+	return &copyBudget{entries: maxLiteralCopyEntries, bytes: maxLiteralCopyBytes}
+}
+
+// take charges one entry of size bytes; nil budget: no limit.
+func (b *copyBudget) take(size int64) error {
+	if b == nil {
+		return nil
+	}
+	b.entries--
+	b.bytes -= size
+	if b.entries < 0 {
+		return fmt.Errorf("more than %d entries to copy (the limit for files written in the tool document)", maxLiteralCopyEntries)
+	}
+	if b.bytes < 0 {
+		return fmt.Errorf("more than %d bytes to copy (the limit for files written in the tool document)", maxLiteralCopyBytes)
+	}
+	return nil
+}
+
+// realDest returns the real path dst will have: the real path of its
+// deepest existing ancestor joined with the rest (dst is cleaned first: it
+// is always a path GoWe built).
+func realDest(dst string) (string, error) {
+	p := filepath.Clean(dst)
+	var rest []string
+	for {
+		real, err := realPath(p)
+		if err == nil {
+			return filepath.Join(append([]string{real}, rest...)...), nil
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", err
+		}
+		rest = append([]string{filepath.Base(p)}, rest...)
+		p = parent
+	}
 }
 
 // copyTree recursively copies the directory src, a job input or an entry
@@ -106,14 +175,28 @@ func copyDir(src, dst string) error {
 // tree is followed and the file copied (a job may name any readable path as
 // an input anyway). Any other entry fails the copy with an error naming it
 // relative to src: a dangling symlink, a FIFO, socket or device, and a
-// symlink to a directory or special file outside the tree. check, when not
-// nil (a worker with --input-root), is called with the real path of every
+// symlink to a directory or special file outside the tree. opts.check, when
+// not nil (a worker with --input-root), is called with the real path of every
 // file outside the tree that a symlink leads to before it is copied; an
-// error fails the copy (without naming the target).
-func copyTree(src, dst string, check func(string) error) error {
+// error fails the copy (without naming the target). A tree that contains
+// the destination or one of opts.avoid is refused before anything is
+// written, and opts.budget, when set, bounds what is copied.
+func copyTree(src, dst string, opts treeOptions) error {
 	root, err := filepath.EvalSymlinks(src)
 	if err != nil {
 		return fmt.Errorf("copy directory: %w", pathless(err))
+	}
+	realDst, err := realDest(dst)
+	if err != nil {
+		return fmt.Errorf("copy directory: destination: %w", pathless(err))
+	}
+	if realDst == root || withinAny([]string{root}, realDst) {
+		return fmt.Errorf("copy directory: the source directory contains the destination")
+	}
+	for _, a := range opts.avoid {
+		if ra, err := realPath(a); err == nil && (ra == root || withinAny([]string{root}, ra)) {
+			return fmt.Errorf("copy directory: the source directory contains the task's working directory")
+		}
 	}
 	srcInfo, err := os.Stat(root)
 	if err != nil {
@@ -128,7 +211,7 @@ func copyTree(src, dst string, check func(string) error) error {
 	if err := os.MkdirAll(dst, srcInfo.Mode()|0755); err != nil {
 		return fmt.Errorf("copy directory: %w", pathless(err))
 	}
-	c := &treeCopy{root: root, followFiles: true, check: check}
+	c := &treeCopy{root: root, followFiles: true, check: opts.check, budget: opts.budget}
 	return c.entries(root, dst, "")
 }
 
@@ -149,6 +232,11 @@ func CopyDirContents(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("copy output directory: %w", pathless(err))
 	}
+	if realDst, err := realDest(dst); err != nil {
+		return fmt.Errorf("copy output directory: destination: %w", pathless(err))
+	} else if realDst == root || withinAny([]string{root}, realDst) {
+		return fmt.Errorf("copy output directory: the source directory contains the destination")
+	}
 	c := &treeCopy{root: root}
 	return c.entries(root, dst, "")
 }
@@ -158,6 +246,7 @@ type treeCopy struct {
 	root        string             // real path of the copied tree
 	followFiles bool               // follow links to regular files outside root (input copies)
 	check       func(string) error // checks a followed file outside root; nil = none
+	budget      *copyBudget        // bounds entries and bytes; nil = none
 }
 
 // entries copies the entries of the real directory dir into dst; rel is
@@ -171,6 +260,15 @@ func (c *treeCopy) entries(dir, dst, rel string) error {
 		srcPath := filepath.Join(dir, entry.Name())
 		dstPath := filepath.Join(dst, entry.Name())
 		entryRel := filepath.Join(rel, entry.Name())
+		var size int64
+		if entry.Type().IsRegular() && c.budget != nil {
+			if fi, err := entry.Info(); err == nil {
+				size = fi.Size()
+			}
+		}
+		if err := c.budget.take(size); err != nil {
+			return fmt.Errorf("copy directory: %w", err)
+		}
 		switch t := entry.Type(); {
 		case t.IsDir():
 			if err := c.dir(srcPath, dstPath, entryRel); err != nil {
@@ -242,6 +340,9 @@ func (c *treeCopy) link(link, dst, rel string) error {
 			if c.check(target) != nil {
 				return fmt.Errorf("copy directory: symlink %q leads to a file outside the worker's input roots (the worker operator can allow its directory with --input-root)", rel)
 			}
+		}
+		if err := c.budget.take(fi.Size()); err != nil {
+			return fmt.Errorf("copy directory: %w", err)
 		}
 		if err := copyFile(target, dst); err != nil {
 			return fmt.Errorf("copy directory: symlink %q: %w", rel, err)
