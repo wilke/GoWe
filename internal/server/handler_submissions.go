@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"github.com/me/gowe/internal/groupacl"
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/scheduler"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/tokencheck"
 	"github.com/me/gowe/internal/validate"
@@ -850,6 +852,33 @@ func (s *Server) hasActiveChildSubmissions(ctx context.Context, submissionID str
 	return false, nil
 }
 
+// submissionTreeForCleanup returns the ids whose server staging directories
+// (serverfs.RemoveSubmissionDirs) go with sub when it is deleted: sub and
+// its descendants for a top-level submission, none for a child one (its
+// files may be outputs of its ancestors). Read before the delete, which
+// removes the proxy tasks that lead to the children.
+func (s *Server) submissionTreeForCleanup(ctx context.Context, sub *model.Submission) []string {
+	if sub.ParentTaskID != "" {
+		return nil
+	}
+	ids, err := store.SubmissionTreeIDs(ctx, s.store, sub.ID)
+	if err != nil {
+		s.logger.Warn("delete submission: list child submissions", "submission_id", sub.ID, "error", err)
+		return []string{sub.ID}
+	}
+	return ids
+}
+
+// removeSubmissionDirs removes the server staging directories of ids.
+func removeSubmissionDirs(logger *slog.Logger, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if err := serverfs.RemoveSubmissionDirs(ids...); err != nil {
+		logger.Warn("delete submission: remove staging directories", "submission_id", ids[0], "error", err)
+	}
+}
+
 func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	id := chi.URLParam(r, "id")
@@ -918,6 +947,8 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	treeIDs := s.submissionTreeForCleanup(r.Context(), sub)
+
 	// Cancel any in-flight work before deleting rows so workers see the
 	// cancellation on their next poll rather than reporting to a missing task.
 	now := time.Now().UTC()
@@ -959,6 +990,8 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
+
+	removeSubmissionDirs(s.logger, treeIDs)
 
 	respondOK(w, reqID, map[string]any{
 		"id":              id,
