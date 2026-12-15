@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/groupacl"
-	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 )
@@ -89,16 +87,11 @@ func sameGPUHints(a, b *model.Workflow) bool {
 	return true
 }
 
-// toModelErrorResponse maps a ToModel failure to an HTTP error: a
-// gowe:Execution under requirements, an invalid gowe:Execution value or an invalid gowe:Service hint is the
-// author's mistake (400), anything else stays an internal error.
-func (s *Server) toModelErrorResponse(w http.ResponseWriter, r *http.Request, reqID string, err error) {
-	if errors.Is(err, parser.ErrExecutionUnderRequirements) || errors.Is(err, parser.ErrInvalidServiceHint) || errors.Is(err, parser.ErrInvalidExecutionHint) {
-		respondError(w, reqID, http.StatusBadRequest, model.NewValidationError("CWL parse error: "+err.Error()))
-		return
-	}
-	s.respondInternal(w, r, reqID,
-		&model.APIError{Code: model.ErrInternal, Message: err.Error()})
+// toModelErrorResponse answers a ToModel failure. ToModel does no I/O, so
+// every error it returns is about the submitted document: the author's
+// mistake (400) with the parser's message.
+func toModelErrorResponse(w http.ResponseWriter, reqID string, err error) {
+	respondError(w, reqID, http.StatusBadRequest, model.NewValidationError("CWL parse error: "+err.Error()))
 }
 
 // checkServiceWorkflow applies the registration rule for a service workflow
@@ -211,7 +204,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	mw, err := s.parser.ToModel(graph, name)
 	if err != nil {
-		s.toModelErrorResponse(w, r, reqID, err)
+		toModelErrorResponse(w, reqID, err)
 		return
 	}
 
@@ -508,7 +501,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := s.parser.ToModel(graph, name)
 		if err != nil {
-			s.toModelErrorResponse(w, r, reqID, err)
+			toModelErrorResponse(w, reqID, err)
 			return
 		}
 		if !s.checkServiceWorkflow(w, r, reqID, updated) {
@@ -626,6 +619,10 @@ func (s *Server) handlePatchWorkflowLabels(w http.ResponseWriter, r *http.Reques
 	}
 
 	if apiErr := s.validateLabelsAgainstCV(r.Context(), req.Labels); apiErr != nil {
+		if apiErr.Code == model.ErrInternal {
+			s.respondInternal(w, r, reqID, apiErr)
+			return
+		}
 		respondError(w, reqID, http.StatusUnprocessableEntity, apiErr)
 		return
 	}

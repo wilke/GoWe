@@ -18,6 +18,9 @@ below cover the exceptions.
   credentials on it answer `401`. Probes and start scripts that only test for an answer are unaffected.
 - **Behaviour change**: a `500` answer carries the error detail only for server admins. Any other caller (workers
   included) gets `internal error; ask a server admin (request <id>)`; the server logs the detail with that request id.
+  A workflow registration or update (`POST`/`PUT /api/v1/workflows`) whose document fails conversion now answers `400`
+  `CWL parse error: …` to every caller (some of these were `500` before), and a server-side failure while checking
+  labels in `PATCH /api/v1/workflows/{id}/labels` answers `500` (was `422`).
 
 ## 0.32.x → next
 
