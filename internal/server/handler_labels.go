@@ -25,7 +25,7 @@ func (s *Server) handleListLabelVocabulary(w http.ResponseWriter, r *http.Reques
 
 	entries, err := s.store.ListLabelVocabulary(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
@@ -76,7 +76,7 @@ func (s *Server) handleCreateLabelVocabulary(w http.ResponseWriter, r *http.Requ
 			})
 			return
 		}
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}

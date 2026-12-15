@@ -92,12 +92,12 @@ func sameGPUHints(a, b *model.Workflow) bool {
 // toModelErrorResponse maps a ToModel failure to an HTTP error: a
 // gowe:Execution under requirements, an invalid gowe:Execution value or an invalid gowe:Service hint is the
 // author's mistake (400), anything else stays an internal error.
-func toModelErrorResponse(w http.ResponseWriter, reqID string, err error) {
+func (s *Server) toModelErrorResponse(w http.ResponseWriter, r *http.Request, reqID string, err error) {
 	if errors.Is(err, parser.ErrExecutionUnderRequirements) || errors.Is(err, parser.ErrInvalidServiceHint) || errors.Is(err, parser.ErrInvalidExecutionHint) {
 		respondError(w, reqID, http.StatusBadRequest, model.NewValidationError("CWL parse error: "+err.Error()))
 		return
 	}
-	respondError(w, reqID, http.StatusInternalServerError,
+	s.respondInternal(w, r, reqID,
 		&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 }
 
@@ -172,11 +172,11 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 
 	// Validate labels against controlled vocabulary.
 	if apiErr := s.validateLabelsAgainstCV(r.Context(), req.Labels); apiErr != nil {
-		status := http.StatusBadRequest
 		if apiErr.Code == model.ErrInternal {
-			status = http.StatusInternalServerError
+			s.respondInternal(w, r, reqID, apiErr)
+			return
 		}
-		respondError(w, reqID, status, apiErr)
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
 		return
 	}
 
@@ -211,7 +211,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	mw, err := s.parser.ToModel(graph, name)
 	if err != nil {
-		toModelErrorResponse(w, reqID, err)
+		s.toModelErrorResponse(w, r, reqID, err)
 		return
 	}
 
@@ -250,7 +250,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !req.Force {
 		existing, err := s.store.GetWorkflowByHash(r.Context(), mw.ContentHash)
 		if err != nil {
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 			return
 		}
@@ -292,7 +292,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	mw.ID = "wf_" + uuid.New().String()
 
 	if err := s.store.CreateWorkflow(r.Context(), mw); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -311,7 +311,7 @@ func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
 	opts := parseListOptions(r)
 	workflows, total, err := s.store.ListWorkflows(r.Context(), opts)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -362,7 +362,7 @@ func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
 	// Try by ID first, then fall back to name lookup.
 	wf, err := s.resolveWorkflow(r.Context(), idOrName)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -379,7 +379,7 @@ func (s *Server) handleGetWorkflowInputs(w http.ResponseWriter, r *http.Request)
 
 	wf, err := s.resolveWorkflow(r.Context(), idOrName)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -396,7 +396,7 @@ func (s *Server) handleGetWorkflowOutputs(w http.ResponseWriter, r *http.Request
 
 	wf, err := s.resolveWorkflow(r.Context(), idOrName)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -413,7 +413,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 
 	existing, err := s.store.GetWorkflow(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -451,11 +451,11 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 
 	// Validate labels against controlled vocabulary.
 	if apiErr := s.validateLabelsAgainstCV(r.Context(), req.Labels); apiErr != nil {
-		status := http.StatusBadRequest
 		if apiErr.Code == model.ErrInternal {
-			status = http.StatusInternalServerError
+			s.respondInternal(w, r, reqID, apiErr)
+			return
 		}
-		respondError(w, reqID, status, apiErr)
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
 		return
 	}
 
@@ -508,7 +508,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := s.parser.ToModel(graph, name)
 		if err != nil {
-			toModelErrorResponse(w, reqID, err)
+			s.toModelErrorResponse(w, r, reqID, err)
 			return
 		}
 		if !s.checkServiceWorkflow(w, r, reqID, updated) {
@@ -542,7 +542,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := s.store.CreateWorkflow(r.Context(), updated); err != nil {
-			respondError(w, reqID, http.StatusInternalServerError,
+			s.respondInternal(w, r, reqID,
 				&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 			return
 		}
@@ -567,7 +567,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	existing.UpdatedAt = time.Now().UTC()
 
 	if err := s.store.UpdateWorkflow(r.Context(), existing); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -579,7 +579,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getOwnedWorkflow(w http.ResponseWriter, r *http.Request, reqID, id string) *model.Workflow {
 	existing, err := s.store.GetWorkflow(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return nil
 	}
@@ -640,7 +640,7 @@ func (s *Server) handlePatchWorkflowLabels(w http.ResponseWriter, r *http.Reques
 	existing.UpdatedAt = time.Now().UTC()
 
 	if err := s.store.UpdateWorkflow(r.Context(), existing); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -674,7 +674,7 @@ func (s *Server) handleValidateWorkflow(w http.ResponseWriter, r *http.Request) 
 
 	wf, err := s.store.GetWorkflow(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
