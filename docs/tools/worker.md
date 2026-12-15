@@ -150,6 +150,17 @@ lie inside the allow-list: a later job on that worker may name files in them as 
 outputs. Set `--kept-task-dir-ttl` so they do not stay indefinitely, and give each trust group dedicated workers (their
 own group and work directory) rather than sharing a worker between submitters who must not read each other's files.
 
+#### Output confinement
+
+On a worker every collected output (glob match, `cwl.output.json` entry, `outputEval` result, `secondaryFiles`,
+`Directory` listing entries at any depth) and the tool's `stdin` must resolve inside the task's own directories or to an
+input of the job; an output that resolves elsewhere, does not resolve (a dangling link), or is a FIFO, socket or device
+fails the task. The checks run after the tool has exited. A process the tool left running could still change a link
+in the task directory after its check (residual risk). Containers end with the tool: Docker and Apptainer with
+`--containall` (its own PID namespace) take every process of the tool with them. A tool run on the host
+(`--allow-host-tools`) or under `--apptainer-no-containall` may leave processes behind; run such workers only for
+trusted single-tenant groups.
+
 #### Secret Environment Variables
 
 | Flag | Default | Description |
