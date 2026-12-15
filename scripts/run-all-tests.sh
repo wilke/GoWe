@@ -664,6 +664,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "docker"
+      - "-allow-host-tools"
       - "-name"
       - "worker-1"
       - "-workdir"
@@ -685,6 +686,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "docker"
+      - "-allow-host-tools"
       - "-name"
       - "worker-2"
       - "-workdir"
@@ -715,6 +717,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "$runtime"
+      - "-allow-host-tools"
       - "-name"
       - "worker-1"
       - "-workdir"
@@ -730,6 +733,7 @@ services:
       - "http://gowe-server:8080"
       - "-runtime"
       - "$runtime"
+      - "-allow-host-tools"
       - "-name"
       - "worker-2"
       - "-workdir"
@@ -958,6 +962,7 @@ run_distributed_apptainer() {
         ./bin/worker \
             -server "http://localhost:${dist_port}" \
             -runtime apptainer \
+            -allow-host-tools \
             -name "worker-${i}" \
             -workdir "$workdir_base/worker-${i}" \
             -stage-out "file://$data_dir" \

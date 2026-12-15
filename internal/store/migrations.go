@@ -695,6 +695,13 @@ var alterStatements = []struct {
 		column:   "gpu_share",
 		alterSQL: "ALTER TABLE workers ADD COLUMN gpu_share INTEGER NOT NULL DEFAULT 0",
 	},
+	// host_tools: whether the worker runs tools without a container on its
+	// host (1/0); NULL = not reported (an older worker), treated as 1.
+	{
+		table:    "workers",
+		column:   "host_tools",
+		alterSQL: "ALTER TABLE workers ADD COLUMN host_tools INTEGER",
+	},
 }
 
 // migrate executes all schema DDL statements, alter migrations, and post-migration indexes.

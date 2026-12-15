@@ -13,6 +13,7 @@ func TestFleetDegradedLabels(t *testing.T) {
 		{"degraded kept, others dropped",
 			map[string]string{"inherit_host_env": "true", "apptainer_containall": "false", "rack": "7"},
 			map[string]string{"inherit_host_env": "true", "apptainer_containall": "false"}},
+		{"host tools kept", map[string]string{"host_tools": "true"}, map[string]string{"host_tools": "true"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

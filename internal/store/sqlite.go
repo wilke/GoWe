@@ -2924,7 +2924,7 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -2934,14 +2934,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
-		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare,
+		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare, nullableBool(w.HostTools),
 	)
 	return err
 }
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -2964,14 +2964,14 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var state, runtime, labelsJSON, datasetsJSON, lastSeen, registeredAt string
 	var gpuEnabled, serviceMode, gpuShare int
 	var maxCPUs, maxMem sql.NullInt64
-	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem sql.NullInt64
+	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem, hostTools sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
 	var gpusJSON, usageJSON, usageAt, incarnation *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
-		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare); err != nil {
+		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare, &hostTools); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -3017,6 +3017,10 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	if cgroupMem.Valid {
 		v := cgroupMem.Int64 != 0
 		w.CgroupMemory = &v
+	}
+	if hostTools.Valid {
+		v := hostTools.Int64 != 0
+		w.HostTools = &v
 	}
 	var err error
 	if err = unmarshalJSON(labelsJSON, &w.Labels, "labels"); err != nil {
@@ -3414,6 +3418,9 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 // (when the checkout starts, or when its final worker update finds no row).
 // Selection considers runtime capability, worker group, and dataset affinity:
 //   - Runtime: if runtime is "none", only tasks without docker_image are eligible.
+//   - Host tools: a worker that registered host_tools false (and is not in
+//     service mode) gets only tasks with a docker_image (or a legacy
+//     _docker_image input); host_tools NULL (older worker) is not checked.
 //   - Group: if workerGroup is non-empty, only tasks with matching or empty WorkerGroup.
 //   - Services: a service task (is_service) only to a service-mode worker,
 //     and a service-mode worker only service tasks, and only while the
@@ -3478,12 +3485,13 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerHostCPUs, workerHostMem, workerDefaultCores, workerDefaultMem sql.NullInt64
 	var workerGPUsJSON sql.NullString
 	var workerServiceMode, workerGPUShare bool
+	var workerHostTools sql.NullBool
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
-		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share
+		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share, host_tools
 		 FROM workers WHERE id = ?`, workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
-			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare); err != nil {
+			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare, &workerHostTools); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
@@ -3650,6 +3658,11 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		{`COALESCE(` + numHint("ram_mb") + `, 0)`, charge("ram_mb"), []any{nullableInt(defaultMem)}, capMem, freeMem, ownFreeMem},
 		{gpuRequest, gpuRequest, nil, capGPUs, freeGPUs, ownFreeGPUs},
 	}
+	// A worker that declared it runs no tools on its host (host_tools = 0;
+	// NULL is an older worker: allowed) takes only tasks that name a
+	// container image. Not applied to a service-mode worker: it takes
+	// services only, which always run in a container.
+	noHostTools := workerHostTools.Valid && !workerHostTools.Bool && !workerServiceMode
 	// is_service value of the tasks this worker may take (see candidateQuery).
 	serviceModeArg := 0
 	if workerServiceMode {
@@ -3707,6 +3720,13 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		} else {
 			query += `
 		   AND ` + group + ` IN ('', 'default')`
+		}
+		// Container image: same rule as the Go check below (a docker_image
+		// hint or a legacy task's _docker_image input).
+		if noHostTools {
+			query += `
+		   AND (COALESCE(` + textHint("docker_image") + `, '') <> ''
+		        OR COALESCE(CASE WHEN ` + d.jsonValid("inputs") + ` THEN ` + d.jsonText("inputs", "_docker_image") + ` END, '') <> '')`
 		}
 		// GPU: a CPU-only worker skips tasks that require a GPU.
 		if !workerGPUEnabled {
@@ -3771,6 +3791,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			taskNeedsContainer = true
 		}
 		if taskNeedsContainer && !canRunContainers {
+			return 0, false
+		}
+		if !taskNeedsContainer && noHostTools {
 			return 0, false
 		}
 

@@ -74,6 +74,12 @@ type Worker struct {
 	ServiceMode bool `json:"service_mode,omitempty"`
 	// GPUShare: the server assigns this service-mode worker's GPU devices to services by declared memory (gowe:Execution.gpu_memory).
 	GPUShare bool `json:"gpu_share,omitempty"`
+	// HostTools is declared at registration: whether the worker runs tools
+	// without a container directly on its host (--allow-host-tools). nil
+	// means not reported (a worker older than the field), treated as true.
+	// CheckoutTask offers a worker with false only tasks that name a
+	// container image.
+	HostTools *bool `json:"host_tools,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,

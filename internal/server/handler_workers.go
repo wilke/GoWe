@@ -77,6 +77,10 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// only when gpuShareRefusal finds nothing wrong, else dropped with a
 		// WARN (never a registration error).
 		GPUShare bool `json:"gpu_share"`
+		// Whether the worker runs tools without a container on its host
+		// (--allow-host-tools); optional, absent (an older worker) is
+		// stored as not reported, which CheckoutTask treats as true.
+		HostTools *bool `json:"host_tools"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -181,6 +185,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		RegisteredAt: now,
 		PeerAddr:     peerAddr(r),
 		ServiceMode:  req.ServiceMode,
+		HostTools:    req.HostTools,
 	}
 	// Self-reported capacity; non-positive or above the sane range means "not
 	// reported" (legacy), so per-host claimed sums cannot overflow.

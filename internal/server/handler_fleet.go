@@ -24,7 +24,7 @@ type FleetMember struct {
 	LastSeen    time.Time         `json:"last_seen"`
 	CurrentTask string            `json:"current_task,omitempty"`
 	// Labels carries only the degraded-mode registration labels
-	// (inherit_host_env, apptainer_containall) so the fleet view can flag
+	// (inherit_host_env, apptainer_containall, host_tools) so the fleet view can flag
 	// workers running with reduced tool isolation.
 	Labels map[string]string `json:"labels,omitempty"`
 }
@@ -33,7 +33,7 @@ type FleetMember struct {
 // flags exposed in the fleet roster.
 func fleetDegradedLabels(labels map[string]string) map[string]string {
 	var out map[string]string
-	for _, k := range []string{"inherit_host_env", "apptainer_containall"} {
+	for _, k := range []string{"inherit_host_env", "apptainer_containall", "host_tools"} {
 		if v, ok := labels[k]; ok {
 			if out == nil {
 				out = map[string]string{}
