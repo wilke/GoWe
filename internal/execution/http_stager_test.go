@@ -630,8 +630,8 @@ func TestHTTPStager_TaskCredential_Redirect(t *testing.T) {
 		if err == nil {
 			t.Fatal("redirect to another host followed for a request carrying the task credential")
 		}
-		if !errors.Is(err, errTaskCredentialRedirect) {
-			t.Errorf("err = %v, want errTaskCredentialRedirect", err)
+		if !errors.Is(err, errCredentialRedirect) {
+			t.Errorf("err = %v, want errCredentialRedirect", err)
 		}
 		if targetHits != 0 || targetAuth != "" {
 			t.Errorf("target hits = %d, Authorization = %q; want no request", targetHits, targetAuth)
@@ -690,8 +690,8 @@ func TestHTTPStager_TaskCredential_TimeoutOverrideRedirect(t *testing.T) {
 
 	destPath := filepath.Join(t.TempDir(), "file.txt")
 	err := stager.StageIn(context.Background(), origin.URL+"/elsewhere", destPath, staging.StageOptions{})
-	if !errors.Is(err, errTaskCredentialRedirect) {
-		t.Fatalf("err = %v, want errTaskCredentialRedirect", err)
+	if !errors.Is(err, errCredentialRedirect) {
+		t.Fatalf("err = %v, want errCredentialRedirect", err)
 	}
 	if targetHits != 0 {
 		t.Errorf("target hits = %d, want 0", targetHits)
@@ -779,8 +779,8 @@ func TestHTTPStager_TaskCredential_StageOut(t *testing.T) {
 	t.Run("303 to another origin: refused", func(t *testing.T) {
 		targetHits = 0
 		_, err := newStager([]string{originHost, targetHost}, origin.URL+"/r303/{taskID}/{filename}").StageOut(context.Background(), srcPath, "t1", staging.StageOptions{})
-		if !errors.Is(err, errTaskCredentialRedirect) {
-			t.Fatalf("err = %v, want errTaskCredentialRedirect", err)
+		if !errors.Is(err, errCredentialRedirect) {
+			t.Fatalf("err = %v, want errCredentialRedirect", err)
 		}
 		if targetHits != 0 {
 			t.Errorf("target hits = %d, want 0", targetHits)
@@ -870,8 +870,8 @@ func TestHTTPStager_TaskCredential_RedirectCases(t *testing.T) {
 
 			destPath := filepath.Join(t.TempDir(), "file.txt")
 			err := stager.StageIn(context.Background(), tc.start, destPath, staging.StageOptions{})
-			if !errors.Is(err, errTaskCredentialRedirect) {
-				t.Fatalf("err = %v, want errTaskCredentialRedirect", err)
+			if !errors.Is(err, errCredentialRedirect) {
+				t.Fatalf("err = %v, want errCredentialRedirect", err)
 			}
 			if !reflect.DeepEqual(urls, tc.wantURLs) {
 				t.Errorf("requests = %q, want %q", urls, tc.wantURLs)
@@ -918,8 +918,8 @@ func TestHTTPStager_TaskCredential_RefusedRedirectNotRetried(t *testing.T) {
 			} else {
 				_, err = stager.StageOut(context.Background(), srcPath, "t1", staging.StageOptions{})
 			}
-			if !errors.Is(err, errTaskCredentialRedirect) {
-				t.Fatalf("err = %v, want errTaskCredentialRedirect", err)
+			if !errors.Is(err, errCredentialRedirect) {
+				t.Fatalf("err = %v, want errCredentialRedirect", err)
 			}
 			if len(urls) != 1 {
 				t.Errorf("requests = %q, want exactly 1 (no retry)", urls)
