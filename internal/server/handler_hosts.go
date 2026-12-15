@@ -32,20 +32,20 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 
 	workers, err := s.store.ListWorkers(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
 	running, err := s.store.CountRunningTasksByWorker(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}
 
 	charged, err := s.store.SumChargedByWorker(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}

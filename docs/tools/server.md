@@ -85,7 +85,8 @@ Environment variables:
 | `--upload-s3-bucket` | `""` | S3 bucket |
 | `--upload-s3-prefix` | `uploads/` | S3 key prefix |
 | `--upload-s3-access-key` | `""` | S3 access key (env: `AWS_ACCESS_KEY_ID`) |
-| `--upload-s3-secret-key` | `""` | S3 secret key (env: `AWS_SECRET_ACCESS_KEY`) |
+| `--upload-s3-secret-key-file` | `""` | File holding the S3 secret key (regular file, mode 0600 or stricter); wins over `AWS_SECRET_ACCESS_KEY` |
+| `--upload-s3-secret-key` | `""` | **Deprecated**, refused from the next release: the S3 secret key on the command line (start-up WARN). Use `--upload-s3-secret-key-file` (env: `AWS_SECRET_ACCESS_KEY`) |
 | `--upload-s3-path-style` | `false` | Use path-style S3 addressing (for MinIO) |
 | `--upload-s3-disable-ssl` | `false` | Disable SSL for S3 |
 
@@ -95,7 +96,17 @@ Environment variables:
 |------|---------|-------------|
 | `--upload-shock-host` | `""` | Shock server host (e.g., `localhost:7445`) |
 | `--upload-shock-http` | `false` | Use HTTP instead of HTTPS |
-| `--upload-shock-token` | `""` | Shock authentication token (needed: an upload without a token is refused) |
+| `--upload-shock-token-file` | `""` | File holding the Shock authentication token (regular file, mode 0600 or stricter; needed: an upload without a token is refused) |
+| `--upload-shock-token` | `""` | **Deprecated**, refused from the next release: the Shock token on the command line (start-up WARN). Use `--upload-shock-token-file` |
+
+Secrets on the command line are readable by every local process in
+`/proc/<pid>/cmdline`. `--upload-shock-token` and `--upload-s3-secret-key`
+still work in this release with a start-up WARN and will be refused in the
+next one; giving a flag together with its `-file` form is a start-up error.
+A file flag needs a regular file (a symbolic link to one is followed) that
+group and others cannot access (mode 0600 or stricter, as the worker key
+file), not empty; surrounding white space is trimmed. Both files are on the
+list of server files a `--reference-dirs` entry must not contain.
 
 The upload proxy enables workers to upload output files through the server. Workers POST files to `/api/v1/upload`, and the server forwards them to the configured backend.
 
@@ -632,7 +643,7 @@ Worker endpoints use `X-Worker-Key` header (once worker authentication is on: st
 | `ErrForbidden` | 403 | Authenticated but insufficient permissions |
 | `ErrNotFound` | 404 | Resource not found |
 | `ErrConflict` | 409 | Invalid state transition or resource conflict |
-| `ErrInternal` | 500 | Server error |
+| `ErrInternal` | 500 | Server error. The detail is answered to server admins only; any other caller gets `internal error; ask a server admin (request <id>)`, and the server logs the detail with that request id |
 
 ---
 
@@ -640,10 +651,16 @@ Worker endpoints use `X-Worker-Key` header (once worker authentication is on: st
 
 #### `GET /api/v1/health`
 
-Server health and version. No auth required.
+Server health and version. No auth required: without credentials (and as the
+anonymous user of `--allow-anonymous`) the answer holds only `status` and
+`version`. An authenticated caller also gets the Go version, uptime, scheduler
+state, executors, the worker summary (with group names) and `token_blessing`.
+A request with credentials is authenticated as on every other API route, so
+invalid credentials answer 401.
 
 ```bash
-curl http://localhost:8080/api/v1/health
+curl http://localhost:8080/api/v1/health                          # status, version
+curl -H "Authorization: $TOKEN" http://localhost:8080/api/v1/health  # full answer
 ```
 
 ```json

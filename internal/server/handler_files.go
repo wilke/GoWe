@@ -138,7 +138,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	tmpFile, err := os.CreateTemp(tempDir, "upload-*")
 	if err != nil {
 		s.logger.Error("create temp file", "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: "failed to create temp file",
 		})
@@ -159,7 +159,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		tmpFile.Close()
 		s.logger.Error("write temp file", "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("failed to write temp file: %v", err),
 		})
@@ -168,7 +168,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if err := tmpFile.Sync(); err != nil {
 		tmpFile.Close()
 		s.logger.Error("sync temp file", "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("failed to sync temp file: %v", err),
 		})
@@ -176,7 +176,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := tmpFile.Close(); err != nil {
 		s.logger.Error("close temp file", "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("failed to close temp file: %v", err),
 		})
@@ -185,7 +185,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if info, statErr := os.Stat(tmpPath); statErr == nil {
 		if info.Size() != written {
 			s.logger.Error("upload short write", "filename", header.Filename, "copied", written, "on_disk", info.Size())
-			respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+			s.respondInternal(w, r, reqID, &model.APIError{
 				Code:    model.ErrInternal,
 				Message: fmt.Sprintf("upload truncated for %s: copied %d bytes but %d bytes on disk", header.Filename, written, info.Size()),
 			})
@@ -194,7 +194,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if header.Size > 0 && written != header.Size {
 		s.logger.Error("upload size mismatch", "filename", header.Filename, "expected", header.Size, "got", written)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("upload truncated for %s: expected %d bytes, got %d bytes", header.Filename, header.Size, written),
 		})
@@ -214,7 +214,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	case "local":
 		location, err = s.uploadToLocal(ctx, tmpPath, header.Filename, cfg)
 	default:
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("unknown upload backend: %s", cfg.Backend),
 		})
@@ -223,7 +223,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		s.logger.Error("upload file", "backend", cfg.Backend, "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    "UPLOAD_FAILED",
 			Message: fmt.Sprintf("upload failed: %v", err),
 		})
@@ -382,7 +382,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("stat file: %v", err),
 		})
@@ -391,7 +391,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 
 	if info.IsDir() {
 		// Return JSON listing of directory entries.
-		s.serveDirectoryListing(w, reqID, filePath)
+		s.serveDirectoryListing(w, r, reqID, filePath)
 		return
 	}
 
@@ -401,10 +401,10 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveDirectoryListing returns a JSON listing of directory entries.
-func (s *Server) serveDirectoryListing(w http.ResponseWriter, reqID string, dirPath string) {
+func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, reqID string, dirPath string) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, &model.APIError{
+		s.respondInternal(w, r, reqID, &model.APIError{
 			Code:    model.ErrInternal,
 			Message: fmt.Sprintf("read directory: %v", err),
 		})

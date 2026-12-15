@@ -143,7 +143,7 @@ func (s *Server) handleAdminVerifyOutputs(w http.ResponseWriter, r *http.Request
 
 	subs, err := s.collectOutputTree(ctx, root)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	refs := collectOutputFileRefs(root, subs)
@@ -179,7 +179,7 @@ func (s *Server) handleAdminRedeliverOutputs(w http.ResponseWriter, r *http.Requ
 
 	subs, err := s.collectOutputTree(ctx, root)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	// Snapshot the loaded states before anything below mutates them.
@@ -233,13 +233,13 @@ func (s *Server) handleAdminRedeliverOutputs(w http.ResponseWriter, r *http.Requ
 		if changed[sub.ID] == nil {
 			continue
 		}
-		if !s.persistRedelivered(w, reqID, ctx, sub, expect[sub.ID]) {
+		if !s.persistRedelivered(w, r, reqID, ctx, sub, expect[sub.ID]) {
 			return
 		}
 		report.Updated = true
 	}
 	if rootDirty {
-		if !s.persistRedelivered(w, reqID, ctx, root, expect[root.ID]) {
+		if !s.persistRedelivered(w, r, reqID, ctx, root, expect[root.ID]) {
 			return
 		}
 		report.Updated = true
@@ -272,11 +272,11 @@ func (s *Server) handleAdminRedeliverOutputs(w http.ResponseWriter, r *http.Requ
 
 // persistRedelivered writes sub with compare-and-set against expect and
 // answers 409 (returning false) when the row moved on since it was loaded.
-func (s *Server) persistRedelivered(w http.ResponseWriter, reqID string, ctx context.Context, sub *model.Submission, expect subExpect) bool {
+func (s *Server) persistRedelivered(w http.ResponseWriter, r *http.Request, reqID string, ctx context.Context, sub *model.Submission, expect subExpect) bool {
 	applied, err := s.store.UpdateSubmissionIfState(ctx, sub, expect.state, expect.outputState)
 	if err != nil {
 		s.logger.Error("redeliver: update submission", "submission_id", sub.ID, "error", err)
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return false
 	}
 	if !applied {
@@ -310,7 +310,7 @@ func (s *Server) loadOutputRecoveryTarget(w http.ResponseWriter, r *http.Request
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return nil, "", false
 	}
 	if sub == nil {

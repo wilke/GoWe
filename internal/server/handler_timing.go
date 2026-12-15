@@ -23,7 +23,7 @@ func (s *Server) handleSubmissionTiming(w http.ResponseWriter, r *http.Request) 
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -45,7 +45,7 @@ func (s *Server) handleSubmissionTiming(w http.ResponseWriter, r *http.Request) 
 	now := time.Now().UTC()
 	report, err := timing.BuildReport(r.Context(), s.store, s.logger, sub, now, includeChildren, map[string]bool{}, 0)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}

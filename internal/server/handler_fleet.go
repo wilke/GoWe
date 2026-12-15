@@ -55,7 +55,7 @@ func (s *Server) handleFleetRoster(w http.ResponseWriter, r *http.Request) {
 
 	workers, err := s.store.ListWorkers(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
 		return
 	}

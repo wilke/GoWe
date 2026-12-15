@@ -19,7 +19,7 @@ func (s *Server) handleSSESubmission(w http.ResponseWriter, r *http.Request) {
 	// Check if submission exists.
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	if sub == nil {

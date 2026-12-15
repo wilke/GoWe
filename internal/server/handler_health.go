@@ -19,17 +19,18 @@ type workerSummary struct {
 }
 
 type healthResponse struct {
-	Status    string            `json:"status"`
-	Version   string            `json:"version"`
-	GoVersion string            `json:"go_version"`
-	Uptime    string            `json:"uptime"`
-	Scheduler string            `json:"scheduler"`
-	Store     string            `json:"store"`
-	Executors map[string]string `json:"executors"`
+	Status  string `json:"status"`
+	Version string `json:"version"`
+	// The fields below are answered to authenticated callers only.
+	GoVersion string            `json:"go_version,omitempty"`
+	Uptime    string            `json:"uptime,omitempty"`
+	Scheduler string            `json:"scheduler,omitempty"`
+	Store     string            `json:"store,omitempty"`
+	Executors map[string]string `json:"executors,omitempty"`
 	Workers   *workerSummary    `json:"workers,omitempty"`
 	// TokenBlessing is the provider-token policy mode: "enforce" or the loud
 	// "dev" (unblessed tools that request the token are granted it).
-	TokenBlessing string `json:"token_blessing"`
+	TokenBlessing string `json:"token_blessing,omitempty"`
 }
 
 func (s *Server) executorStatus() map[string]string {
@@ -103,21 +104,36 @@ func (s *Server) schedulerStatus() string {
 	return s.scheduler.State()
 }
 
+// handleHealth answers status and version to every caller (probes, start
+// scripts). The rest (Go version, uptime, scheduler, executors, worker
+// summary with group names, token-blessing mode) goes only to an
+// authenticated caller: a request carrying credentials is authenticated as
+// on every other API route (bad credentials: 401), and the anonymous user
+// of --allow-anonymous counts as unauthenticated.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if len(r.Header.Values("Authorization")) == 0 && len(r.Header.Values("X-MG-RAST-Token")) == 0 {
+		s.writeHealth(w, r)
+		return
+	}
+	apiAuthMiddleware(s.store, s.adminConfig, s.anonConfig, s.logger, s.tokenVerifier, s.allowUnverifiedMGRAST, s.authDenylist)(
+		http.HandlerFunc(s.writeHealth)).ServeHTTP(w, r)
+}
+
+func (s *Server) writeHealth(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	version := s.config.Version
 	if version == "" {
 		version = "dev"
 	}
-	respondOK(w, reqID, healthResponse{
-		Status:        "healthy",
-		Version:       version,
-		GoVersion:     runtime.Version(),
-		Uptime:        time.Since(s.startTime).Round(time.Second).String(),
-		Scheduler:     s.schedulerStatus(),
-		Store:         "skeleton",
-		Executors:     s.executorStatus(),
-		Workers:       s.workerSummary(r.Context()),
-		TokenBlessing: s.tokenBlessingMode(),
-	})
+	resp := healthResponse{Status: "healthy", Version: version}
+	if uc := UserFromContext(r.Context()); uc != nil && uc.User != nil && !uc.User.IsAnonymous() {
+		resp.GoVersion = runtime.Version()
+		resp.Uptime = time.Since(s.startTime).Round(time.Second).String()
+		resp.Scheduler = s.schedulerStatus()
+		resp.Store = "skeleton"
+		resp.Executors = s.executorStatus()
+		resp.Workers = s.workerSummary(r.Context())
+		resp.TokenBlessing = s.tokenBlessingMode()
+	}
+	respondOK(w, reqID, resp)
 }

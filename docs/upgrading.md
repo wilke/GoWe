@@ -4,6 +4,24 @@ Version-specific operator guidance. Routine upgrades (stop server, replace binar
 restart) need no special steps — schema migrations run automatically at startup. Entries
 below cover the exceptions.
 
+## 0.40.x → next
+
+- **Deprecation**: `--upload-shock-token` and `--upload-s3-secret-key` (secrets on the server's command line, readable
+  by every local process in `/proc/<pid>/cmdline`) still work in this release with a start-up WARN and will be refused
+  in the next one. Move the secret to a file and pass `--upload-shock-token-file` / `--upload-s3-secret-key-file`
+  (regular file, mode 0600 or stricter). Giving a flag together with its `-file` form is a start-up error.
+  `deploy/apptainer/start-services.sh` now writes `SHOCK_TOKEN` to `$DATA_DIR/server/shock-token` (mode 0600) and
+  passes the file.
+- **Behaviour change**: `GET /api/v1/health` answers only `status` and `version` to a caller without credentials
+  (including the anonymous user of `--allow-anonymous`); the Go version, uptime, scheduler, executors, worker summary
+  and `token_blessing` need an authenticated caller. A request carrying credentials is now authenticated, so invalid
+  credentials on it answer `401`. Probes and start scripts that only test for an answer are unaffected.
+- **Behaviour change**: a `500` answer carries the error detail only for server admins. Any other caller (workers
+  included) gets `internal error; ask a server admin (request <id>)`; the server logs the detail with that request id.
+  A workflow registration or update (`POST`/`PUT /api/v1/workflows`) whose document fails conversion now answers `400`
+  `CWL parse error: …` to every caller (some of these were `500` before), and a server-side failure while checking
+  labels in `PATCH /api/v1/workflows/{id}/labels` answers `500` (was `422`).
+
 ## 0.32.x → next
 
 GoWe-issued service tokens give programs such as the model router an identity of their own (`<name>@service.gowe`;
@@ -140,7 +158,7 @@ Provider-token containment (`security!:`). Do these in order:
    `bvbrc-wait-for-pgfams`, `bvbrc-create-genome-group` (or restrict the blessing's `worker_groups` to groups already rolled).
    Why this order: a 0.21 worker that checks out a blessed task injects the token on the old gate (no image digest check, no
    `--containall --cleanenv`, no env allow-list, no post-task scrub).
-6. **Verify**: `/api/v1/health` shows `token_blessing: "enforce"`; submit the pipeline; `gowe_token_grants_total{outcome="granted"}`
+6. **Verify**: `/api/v1/health` (as an authenticated caller) shows `token_blessing: "enforce"`; submit the pipeline; `gowe_token_grants_total{outcome="granted"}`
    increments; `denied_*` stays at zero for expected workloads.
 
 What changes for users: a tool gets the token only if its own document requests it (hints) AND it is blessed; a step cannot

@@ -175,7 +175,10 @@ Sends SIGTERM to workers first (lets them finish current tasks), waits 2 seconds
 curl -s http://localhost:8091/api/v1/health | python3 -m json.tool
 ```
 
-Returns executor availability, worker summary (online/offline counts, runtimes, groups), and uptime.
+Without credentials it returns only `status` and `version`. With a token
+(`-H "Authorization: $TOKEN"`) it also returns executor availability, worker
+summary (online/offline counts, runtimes, groups), uptime and the
+token-blessing mode.
 
 ## Metrics
 
@@ -688,7 +691,7 @@ process through `/proc/<pid>/cmdline`, including tool containers and `--runtime 
 
 | Flag | Meaning |
 |---|---|
-| `--token-blessing enforce\|dev` | Default `enforce`: a tool gets the user's token in its environment only if it requests it AND an administrator blessed its exact content (`gowe admin bless`). `dev` also grants unblessed requesting tools; loud (WARN per grant, `token_blessing:"dev"` in `/api/v1/health`, UI banner, warning on submissions). Never use in production. |
+| `--token-blessing enforce\|dev` | Default `enforce`: a tool gets the user's token in its environment only if it requests it AND an administrator blessed its exact content (`gowe admin bless`). `dev` also grants unblessed requesting tools; loud (WARN per grant, `token_blessing:"dev"` in `/api/v1/health` for authenticated callers, UI banner, warning on submissions). Never use in production. |
 | `--dev-image-dir DIR` | Dev mode only: resolves relative `.sif` image refs to compute the image digest the worker verifies; without it an unblessed grant is denied. |
 | `--token-inject-groups` | Deprecated, staging-only (WARN at start): no longer injects; worker tasks get a staging credential by need. Remove it. |
 

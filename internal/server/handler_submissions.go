@@ -260,7 +260,7 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 	// Resolve workflow: try by ID first, fall back to name lookup.
 	wf, err := s.resolveWorkflow(r.Context(), req.WorkflowID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -493,7 +493,7 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := s.store.CreateSubmission(r.Context(), sub); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -516,7 +516,7 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 	if err := s.store.BatchCreateStepInstances(r.Context(), stepInstances); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -597,7 +597,7 @@ func (s *Server) handleListSubmissions(w http.ResponseWriter, r *http.Request) {
 
 	subs, total, err := s.store.ListSubmissions(r.Context(), opts)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -631,7 +631,7 @@ func (s *Server) handleGetSubmission(w http.ResponseWriter, r *http.Request) {
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -665,7 +665,7 @@ func (s *Server) handleCancelSubmission(w http.ResponseWriter, r *http.Request) 
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -710,7 +710,7 @@ func (s *Server) handleCancelSubmission(w http.ResponseWriter, r *http.Request) 
 	// versa).
 	result, err := cancelseq.Run(r.Context(), s.store, s.metrics, s.logger, sub, now)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -779,7 +779,7 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -813,7 +813,7 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 	// active children exist (at any nesting depth), refuse: cancel first and
 	// let the cascade finish, then delete.
 	if active, err := s.hasActiveChildSubmissions(r.Context(), id, map[string]bool{}); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	} else if active {
@@ -831,7 +831,7 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 	// the cancel below has then already been applied, so it is completed
 	// (see DeleteSubmission's refusal below) rather than left half done.
 	if running, err := s.store.HasRunningService(r.Context(), id); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	} else if running {
@@ -865,7 +865,7 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 			// first), not what the cancel meant it to be.
 			after, err := s.store.GetSubmission(r.Context(), id)
 			if err != nil {
-				respondError(w, reqID, http.StatusInternalServerError,
+				s.respondInternal(w, r, reqID,
 					&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 				return
 			}
@@ -878,7 +878,7 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -897,7 +897,7 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -930,7 +930,7 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 	// whose service task was never created.
 	tasks, err := s.store.ListTasksBySubmission(r.Context(), sub.ID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -946,7 +946,7 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 
 	wf, err := s.store.GetWorkflow(r.Context(), sub.WorkflowID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -1029,7 +1029,7 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.UpdateSubmission(r.Context(), sub); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -1071,7 +1071,7 @@ func (s *Server) handleDeleteSubmissionSecrets(w http.ResponseWriter, r *http.Re
 
 	sub, err := s.store.GetSubmission(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -1117,7 +1117,7 @@ func (s *Server) handleDeleteSubmissionSecrets(w http.ResponseWriter, r *http.Re
 	now := time.Now().UTC()
 	purged, err := s.purgeSecretsCascade(r.Context(), sub.ID, now, map[string]bool{})
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}

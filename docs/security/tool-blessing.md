@@ -113,7 +113,7 @@ without the token. After the task the worker drops the token. Code:
   env names, and the sha256 of the tool's `.sif` computed from
   `--dev-image-dir` (the worker still verifies it). Anything else (registry
   image, no dir, missing file) is denied. Every grant logs a WARN, `/api/v1/health`
-  reports `token_blessing: "dev"`, the UI shows a banner and the submission
+  reports `token_blessing: "dev"` to authenticated callers, the UI shows a banner and the submission
   response carries a warning naming the tool. Blessed tools behave identically in
   both modes; nothing else is relaxed.
 - **BV-BRC executor**: a token request on a tool that runs on the BV-BRC

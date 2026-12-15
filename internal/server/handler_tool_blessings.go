@@ -63,11 +63,11 @@ func validationErr(w http.ResponseWriter, reqID, msg string) {
 	respondError(w, reqID, http.StatusBadRequest, model.NewValidationError(msg))
 }
 
-func internalErr(w http.ResponseWriter, reqID string, err error) {
-	respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+func (s *Server) internalErr(w http.ResponseWriter, r *http.Request, reqID string, err error) {
+	s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 }
 
-func blessingErr(w http.ResponseWriter, reqID string, e *blessing.Error) {
+func (s *Server) blessingErr(w http.ResponseWriter, r *http.Request, reqID string, e *blessing.Error) {
 	code := model.ErrValidation
 	switch e.Status {
 	case http.StatusNotFound:
@@ -75,7 +75,8 @@ func blessingErr(w http.ResponseWriter, reqID string, e *blessing.Error) {
 	case http.StatusConflict:
 		code = model.ErrConflict
 	case http.StatusInternalServerError:
-		code = model.ErrInternal
+		s.respondInternal(w, r, reqID, model.NewInternalError(e.Message))
+		return
 	}
 	respondError(w, reqID, e.Status, &model.APIError{Code: code, Message: e.Message})
 }
@@ -117,12 +118,12 @@ func (s *Server) handleInspectToolBlessing(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if be != nil {
-		blessingErr(w, reqID, be)
+		s.blessingErr(w, r, reqID, be)
 		return
 	}
 	existing, err := s.store.GetActiveToolBlessingByHash(r.Context(), t.Result.Hash)
 	if err != nil {
-		internalErr(w, reqID, err)
+		s.internalErr(w, r, reqID, err)
 		return
 	}
 	summary := toolhash.Summarize(t.Result.Tool)
@@ -154,7 +155,7 @@ func (s *Server) handleListToolBlessings(w http.ResponseWriter, r *http.Request)
 	inc := r.URL.Query().Get("include_revoked") == "true" || r.URL.Query().Get("all") == "true"
 	list, err := s.store.ListToolBlessings(r.Context(), inc)
 	if err != nil {
-		internalErr(w, reqID, err)
+		s.internalErr(w, r, reqID, err)
 		return
 	}
 	respondOK(w, reqID, map[string]any{"total": len(list), "blessings": list})
@@ -167,7 +168,7 @@ func (s *Server) handlePendingToolBlessings(w http.ResponseWriter, r *http.Reque
 	reqID := RequestIDFromContext(r.Context())
 	out, err := blessing.Pending(r.Context(), s.store)
 	if err != nil {
-		internalErr(w, reqID, err)
+		s.internalErr(w, r, reqID, err)
 		return
 	}
 	respondOK(w, reqID, map[string]any{"total": len(out), "pending": out})
@@ -185,7 +186,7 @@ func (s *Server) handleCreateToolBlessing(w http.ResponseWriter, r *http.Request
 	}
 	// Fail on a missing pin before any (comparatively expensive) lookup.
 	if _, be := blessing.ParseDigests(req.ImageSHA256s); be != nil {
-		blessingErr(w, reqID, be)
+		s.blessingErr(w, r, reqID, be)
 		return
 	}
 
@@ -194,7 +195,7 @@ func (s *Server) handleCreateToolBlessing(w http.ResponseWriter, r *http.Request
 	case req.Workflow != "":
 		t, be := blessing.TargetFromWorkflow(r.Context(), s.store, req.Workflow, req.ToolID)
 		if be != nil {
-			blessingErr(w, reqID, be)
+			s.blessingErr(w, r, reqID, be)
 			return
 		}
 		if req.ToolHash != "" && req.ToolHash != t.Result.Hash {
@@ -205,7 +206,7 @@ func (s *Server) handleCreateToolBlessing(w http.ResponseWriter, r *http.Request
 	case req.ToolHash != "":
 		t, err := blessing.FindToolByHash(r.Context(), s.store, req.ToolHash)
 		if err != nil {
-			internalErr(w, reqID, err)
+			s.internalErr(w, r, reqID, err)
 			return
 		}
 		if t == nil {
@@ -224,7 +225,7 @@ func (s *Server) handleCreateToolBlessing(w http.ResponseWriter, r *http.Request
 		ImageSHA256s: req.ImageSHA256s, Note: req.Note, BlessedBy: blessedBy,
 	})
 	if be != nil {
-		blessingErr(w, reqID, be)
+		s.blessingErr(w, r, reqID, be)
 		return
 	}
 	s.metrics.IncToolBlessingEvent("create")
@@ -248,7 +249,7 @@ func (s *Server) blessingFromPath(w http.ResponseWriter, r *http.Request) *model
 		b, err = s.store.GetToolBlessing(r.Context(), id)
 	}
 	if err != nil {
-		internalErr(w, reqID, err)
+		s.internalErr(w, r, reqID, err)
 		return nil
 	}
 	if b == nil {
@@ -282,7 +283,7 @@ func (s *Server) handleAddBlessingImage(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, store.ErrBlessingNotFound):
 			respondError(w, reqID, http.StatusNotFound, model.NewNotFoundError("tool blessing", b.ID))
 		default:
-			internalErr(w, reqID, err)
+			s.internalErr(w, r, reqID, err)
 		}
 		return
 	}
@@ -291,7 +292,7 @@ func (s *Server) handleAddBlessingImage(w http.ResponseWriter, r *http.Request) 
 		"blessing_id", b.ID, "tool_hash", b.ToolHash, "image_sha256", model.NormalizeSHA256(req.ImageSHA256), "by", adminName(r))
 	updated, err := s.store.GetToolBlessing(r.Context(), b.ID)
 	if err != nil || updated == nil {
-		internalErr(w, reqID, fmt.Errorf("reload blessing: %v", err))
+		s.internalErr(w, r, reqID, fmt.Errorf("reload blessing: %v", err))
 		return
 	}
 	respondOK(w, reqID, updated)
@@ -322,7 +323,7 @@ func (s *Server) handleRevokeToolBlessing(w http.ResponseWriter, r *http.Request
 		case errors.Is(err, store.ErrBlessingNotFound):
 			respondError(w, reqID, http.StatusNotFound, model.NewNotFoundError("tool blessing", b.ID))
 		default:
-			internalErr(w, reqID, err)
+			s.internalErr(w, r, reqID, err)
 		}
 		return
 	}

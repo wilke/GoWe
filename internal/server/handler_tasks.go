@@ -15,7 +15,7 @@ func (s *Server) loadAccessibleSubmission(w http.ResponseWriter, r *http.Request
 	reqID := RequestIDFromContext(r.Context())
 	sub, err := s.store.GetSubmission(r.Context(), subID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return false
 	}
@@ -44,7 +44,7 @@ func (s *Server) loadSubmissionTask(w http.ResponseWriter, r *http.Request, subI
 	reqID := RequestIDFromContext(r.Context())
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return nil
 	}
@@ -67,7 +67,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	opts := parseListOptions(r)
 	tasks, total, err := s.store.ListTasksBySubmissionPaged(r.Context(), subID, opts)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -184,7 +184,7 @@ func (s *Server) handleListTaskAttempts(w http.ResponseWriter, r *http.Request) 
 	// Ownership check: verify the caller can access the parent submission.
 	sub, err := s.store.GetSubmission(r.Context(), subID)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -201,7 +201,7 @@ func (s *Server) handleListTaskAttempts(w http.ResponseWriter, r *http.Request) 
 
 	task, err := s.store.GetTask(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}
@@ -212,7 +212,7 @@ func (s *Server) handleListTaskAttempts(w http.ResponseWriter, r *http.Request) 
 
 	attempts, err := s.store.ListTaskAttempts(r.Context(), tid)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError,
+		s.respondInternal(w, r, reqID,
 			&model.APIError{Code: model.ErrInternal, Message: err.Error()})
 		return
 	}

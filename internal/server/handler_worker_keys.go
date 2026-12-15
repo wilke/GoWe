@@ -121,7 +121,7 @@ func (s *Server) handleListWorkerKeys(w http.ResponseWriter, r *http.Request) {
 
 	keys, err := s.store.ListWorkerKeys(r.Context())
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 
@@ -151,7 +151,7 @@ func (s *Server) handleUpdateWorkerKey(w http.ResponseWriter, r *http.Request) {
 
 	key, err := s.store.GetWorkerKeyByID(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	if key == nil {
@@ -212,7 +212,7 @@ func (s *Server) handleUpdateWorkerKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.UpdateWorkerKey(r.Context(), key); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 
@@ -243,7 +243,7 @@ func (s *Server) handleRevokeWorkerKey(w http.ResponseWriter, r *http.Request) {
 	// Confirm existence first so a genuine store fault surfaces as 500, not 404.
 	existing, err := s.store.GetWorkerKeyByID(r.Context(), id)
 	if err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 	if existing == nil {
@@ -252,7 +252,7 @@ func (s *Server) handleRevokeWorkerKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.DeleteWorkerKey(r.Context(), id); err != nil {
-		respondError(w, reqID, http.StatusInternalServerError, model.NewInternalError(err.Error()))
+		s.respondInternal(w, r, reqID, model.NewInternalError(err.Error()))
 		return
 	}
 

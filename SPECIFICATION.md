@@ -511,9 +511,11 @@ When the server stages on behalf of a run (`cmd/server`):
   post-stage outputs to a BV-BRC Workspace on the server (§7 phases 1.5 / 5.5). Empty =
   passthrough to workers.
 - `--upload-backend shock|s3|local` selects the file-upload proxy backend, configured by:
-  - Shock — `--upload-shock-host`, `--upload-shock-http`, `--upload-shock-token`.
+  - Shock — `--upload-shock-host`, `--upload-shock-http`, `--upload-shock-token-file` (the argv form
+    `--upload-shock-token` is deprecated: start-up WARN, refused from the next release).
   - S3 — `--upload-s3-endpoint`, `--upload-s3-region`, `--upload-s3-bucket`, `--upload-s3-prefix`,
-    `--upload-s3-access-key`, `--upload-s3-secret-key`, `--upload-s3-path-style`, `--upload-s3-disable-ssl`.
+    `--upload-s3-access-key`, `--upload-s3-secret-key-file` (argv `--upload-s3-secret-key` deprecated likewise),
+    `--upload-s3-path-style`, `--upload-s3-disable-ssl`.
   - Local — `--upload-local-dir`; `--upload-download-dirs` allow-lists download roots.
 
 ### 10.4 Worker-side stage-in
@@ -715,7 +717,7 @@ external providers — GoWe stores no user passwords. Rationale for the auth mod
   Otherwise the token is **never** placed in a tool environment. The server option
   `--token-blessing=dev` (default `enforce`) additionally grants the token to an *unblessed*
   requesting tool, pinning the image digest server-side from `--dev-image-dir`; it is announced
-  loudly (WARN on every grant, `token_blessing: "dev"` in `/api/v1/health`, a UI banner, a
+  loudly (WARN on every grant, `token_blessing: "dev"` in `/api/v1/health` for authenticated callers, a UI banner, a
   warning on the submission response) and relaxes nothing else.
 - Staging credential. Separately from injection, a worker task carries the submitter's token as
   an HTTP credential **only so the worker can stage data**, and only when needed, in both
