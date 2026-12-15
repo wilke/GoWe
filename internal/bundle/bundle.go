@@ -47,7 +47,7 @@ func Bundle(workflowPath string) (*Result, error) {
 	}
 
 	// Resolve $import directives before further processing.
-	resolved, err := resolveImports(doc, baseDir)
+	resolved, err := resolveImports(doc, absPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve imports: %w", err)
 	}
@@ -763,9 +763,25 @@ func ParsePathMap(s string) map[string]string {
 	return result
 }
 
-// resolveImports recursively resolves $import directives in a CWL document.
-// It loads referenced files and replaces the $import directive with the file contents.
-func resolveImports(v any, baseDir string) (any, error) {
+// maxImportDepth bounds how deeply $import directives may nest.
+const maxImportDepth = 64
+
+// resolveImports recursively resolves $import directives in a CWL document
+// read from docPath. It loads referenced files and replaces the $import
+// directive with the file contents. A file imported again while it is
+// being resolved (a cycle, the document itself included) and nesting deeper
+// than maxImportDepth are errors.
+func resolveImports(v any, docPath string) (any, error) {
+	abs, err := filepath.Abs(docPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve path: %w", err)
+	}
+	return resolveImportsFrom(v, filepath.Dir(abs), []string{abs})
+}
+
+// resolveImportsFrom resolves v, read from the last file of chain (the
+// files on the current import path), relative to baseDir.
+func resolveImportsFrom(v any, baseDir string, chain []string) (any, error) {
 	switch val := v.(type) {
 	case map[string]any:
 		// Check if this is an $import directive.
@@ -774,6 +790,15 @@ func resolveImports(v any, baseDir string) (any, error) {
 			fullPath := importPath
 			if !filepath.IsAbs(importPath) {
 				fullPath = filepath.Join(baseDir, importPath)
+			}
+			fullPath = filepath.Clean(fullPath)
+			for _, p := range chain {
+				if p == fullPath {
+					return nil, fmt.Errorf("import %q: import cycle: %s", importPath, strings.Join(append(chain[:len(chain):len(chain)], fullPath), " -> "))
+				}
+			}
+			if len(chain) > maxImportDepth {
+				return nil, fmt.Errorf("import %q: more than %d nested imports", importPath, maxImportDepth)
 			}
 
 			// Read and parse the imported file.
@@ -789,7 +814,7 @@ func resolveImports(v any, baseDir string) (any, error) {
 
 			// Recursively resolve imports in the imported content.
 			importDir := filepath.Dir(fullPath)
-			return resolveImports(imported, importDir)
+			return resolveImportsFrom(imported, importDir, append(chain[:len(chain):len(chain)], fullPath))
 		}
 
 		// Check if this is an $include directive.
@@ -809,7 +834,7 @@ func resolveImports(v any, baseDir string) (any, error) {
 		// Recursively process all values in the map.
 		result := make(map[string]any)
 		for k, v := range val {
-			resolved, err := resolveImports(v, baseDir)
+			resolved, err := resolveImportsFrom(v, baseDir, chain)
 			if err != nil {
 				return nil, err
 			}
@@ -821,7 +846,7 @@ func resolveImports(v any, baseDir string) (any, error) {
 		// Recursively process all elements in the array.
 		result := make([]any, len(val))
 		for i, item := range val {
-			resolved, err := resolveImports(item, baseDir)
+			resolved, err := resolveImportsFrom(item, baseDir, chain)
 			if err != nil {
 				return nil, err
 			}
@@ -916,6 +941,16 @@ func resolveStepRuns(steps map[string]any, baseDir string, graph *[]any, toolIDs
 		var toolDoc map[string]any
 		if err := yaml.Unmarshal(toolData, &toolDoc); err != nil {
 			return fmt.Errorf("step %q: parse tool %q: %w", stepName, runRef, err)
+		}
+		// Resolve the tool's own $import/$include directives, relative to
+		// the tool file: the server parses only self-contained documents.
+		resolvedTool, err := resolveImports(toolDoc, toolPath)
+		if err != nil {
+			return fmt.Errorf("step %q: resolve imports in %q: %w", stepName, runRef, err)
+		}
+		toolDoc, ok = resolvedTool.(map[string]any)
+		if !ok {
+			return fmt.Errorf("step %q: tool %q is not a mapping", stepName, runRef)
 		}
 
 		// Assign an ID to the tool (use filename without extension).

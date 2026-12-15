@@ -19,6 +19,7 @@ import (
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/execution"
 	"github.com/me/gowe/internal/fileliteral"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/internal/validate"
@@ -1858,7 +1859,21 @@ func (e *stageInError) Unwrap() error { return e.err }
 // input path remapping and stage-in. It reports nothing: on error the caller
 // reports; a stage-in failure is a *stageInError. Shared by
 // executeWithCWLTool and executeService.
-func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig) (*cwlJob, error) {
+func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig) (_ *cwlJob, retErr error) {
+	// Once the task's secrets are known, an error is redacted with the
+	// task's full secret mask (as tool execution errors are) before the
+	// caller reports or logs it.
+	var mask map[string]string
+	defer func() {
+		if retErr == nil || len(mask) == 0 {
+			return
+		}
+		if sie, ok := retErr.(*stageInError); ok {
+			retErr = &stageInError{err: newRedactedError(sie.err, mask)}
+			return
+		}
+		retErr = newRedactedError(retErr, mask)
+	}()
 	// A File/Directory basename names a local path in several steps below:
 	// refuse one that is not a plain file name before anything is written.
 	for k, v := range task.Job {
@@ -1918,6 +1933,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	stageToken := taskToken(task.RuntimeHints)
 	storageCred := taskStorageCredential(task.RuntimeHints)
 	tokenMask := taskCredentialMask(task.RuntimeHints)
+	mask = tokenMask
 
 	// Parse the tool up front: the image check below needs its image ref, and
 	// a malformed tool should fail before any data is staged.
@@ -1955,6 +1971,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	// before toolexec cuts the stderr tail for an output-collection error.
 	// Redacting only afterwards would miss a token straddling that cut.
 	cfg.SecretValues = mergeSecretsForRedaction(cfg.SecretValues, tokenMask)
+	mask = mergeSecretsForRedaction(cfg.SecretEnvVars, cfg.SecretValues)
 
 	// Remap input paths if configured (host->container translation).
 	if len(w.inputPathMap) > 0 {
@@ -1973,6 +1990,18 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	}
 	stageInMs := time.Since(stageInStart).Milliseconds()
 
+	var loadIDs []string
+	if task.RuntimeHints != nil {
+		loadIDs = task.RuntimeHints.LoadContentsInputs
+		// Workflow-level secondaryFiles the server could not look up.
+		if err := resolveJobSecondaryFiles(job, task.RuntimeHints.SecondaryFilesInputs, cfg.CWLDir); err != nil {
+			return nil, err
+		}
+	}
+	if err := loadJobContents(job, loadIDs, cfg.CWLDir); err != nil {
+		return nil, err
+	}
+
 	return &cwlJob{
 		cfg:         cfg,
 		tool:        tool,
@@ -1982,6 +2011,29 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		tokenMask:   tokenMask,
 		stageInMs:   stageInMs,
 	}, nil
+}
+
+// loadJobContents applies loadContents to the job inputs ids names
+// (RuntimeHints.LoadContentsInputs: the server left them to the worker),
+// after stage-in, when a remote file has become local. Any server-side
+// mark (loadcontents.UnavailableKey) is removed from the job first: on the
+// worker every file is read as the task's tool reads it.
+func loadJobContents(job map[string]any, ids []string, cwlDir string) error {
+	for k, v := range job {
+		job[k] = loadcontents.StripUnavailable(v)
+	}
+	for _, id := range ids {
+		val, ok := job[id]
+		if !ok || val == nil {
+			continue
+		}
+		loaded, err := loadcontents.Process(val, cwlDir)
+		if err != nil {
+			return fmt.Errorf("load contents: input %s: %w", id, err)
+		}
+		job[id] = loaded
+	}
+	return nil
 }
 
 // redactOutputsForReport scans outputs for each exact credential (the

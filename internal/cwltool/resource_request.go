@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/me/gowe/internal/cwlexpr"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/pkg/cwl"
 )
 
@@ -55,7 +56,10 @@ func EvaluateResourceRequest(tool *cwl.CommandLineTool, job map[string]any, expr
 			// the job belongs to the task.
 			inputs := deepCopyMap(mergeScalarDefaults(tool, job))
 			PopulateDerivedFileProperties(inputs)
-			ctx = cwlexpr.NewContext(inputs)
+			// A File whose contents the server did not load is seen as
+			// in the other server-side evaluations: reading its contents
+			// fails (not evaluable), never yields a value without them.
+			ctx = cwlexpr.NewContext(inputs).WithUnavailable(loadcontents.HasUnavailable(inputs))
 			ctx.Runtime = cwlexpr.DefaultRuntimeContext()
 		}
 		return evaluator, ctx

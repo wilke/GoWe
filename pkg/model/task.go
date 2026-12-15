@@ -118,6 +118,22 @@ type Task struct {
 // online and not lost.
 const ServiceStopReleaseAfter = 15 * time.Minute
 
+// SecondaryFilesInput names a job input (and, for a record, one of its
+// fields) with the secondaryFiles patterns of the workflow input it comes
+// from, as written in the workflow (a pattern or required value may be an
+// expression, evaluated as the server's resolver does).
+type SecondaryFilesInput struct {
+	Input    string                 `json:"input"`
+	Field    string                 `json:"field,omitempty"`
+	Patterns []SecondaryFilePattern `json:"patterns"`
+}
+
+// SecondaryFilePattern is one CWL SecondaryFileSchema.
+type SecondaryFilePattern struct {
+	Pattern  string `json:"pattern"`
+	Required any    `json:"required"` // nil: required (CWL default); false is kept
+}
+
 // DatasetRequirement describes a reference dataset needed by a CWL tool.
 // Parsed from the gowe:ResourceData CWL hint.
 type DatasetRequirement struct {
@@ -154,6 +170,16 @@ type RuntimeHints struct {
 
 	// CWLDir is the directory containing the CWL file, used for resolving relative paths.
 	CWLDir string `json:"cwl_dir,omitempty"`
+
+	// LoadContentsInputs are the job inputs whose loadContents the server
+	// did not apply (the file is not one it staged); the worker loads their
+	// contents itself after stage-in. The tool document is left unchanged.
+	LoadContentsInputs []string `json:"load_contents_inputs,omitempty"`
+
+	// SecondaryFilesInputs are the job inputs whose workflow-level
+	// secondaryFiles the server could not look up (the file is not one it
+	// may read); the worker resolves them itself after stage-in.
+	SecondaryFilesInputs []SecondaryFilesInput `json:"secondary_files_inputs,omitempty"`
 
 	// RequiresGPU indicates the task needs a GPU-enabled worker. It is true
 	// whenever GPUs > 0 (older servers and workers read only this field).

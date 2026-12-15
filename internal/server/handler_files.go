@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -425,6 +426,41 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, reqID string, dirP
 	}
 
 	respondOK(w, reqID, listing)
+}
+
+// serverFileRootsSetter is the scheduler side of the loadContents roots
+// wiring (scheduler.Loop.SetServerFileRoots).
+type serverFileRootsSetter interface {
+	SetServerFileRoots(roots []string)
+}
+
+// serverFileRoots returns the directories below which the scheduler may
+// apply loadContents to a submitter's files: with the file proxy enabled,
+// the local upload directory (files clients uploaded, e.g. by gowe run) and
+// the download directories (files any client may already download, such as
+// worker stage-out directories). None otherwise.
+func (s *Server) serverFileRoots() []string {
+	cfg := s.fileUploadConfig
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	var dirs []string
+	if cfg.Backend == "local" && cfg.Local.Dir != "" {
+		dirs = append(dirs, cfg.Local.Dir)
+	}
+	dirs = append(dirs, cfg.AllowedDownloadDirs...)
+	// A relative directory is taken relative to the server's working
+	// directory, as the download check (pathUnderAny) takes it.
+	roots := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			slog.Default().Warn("server file root ignored", "dir", d, "error", err)
+			continue
+		}
+		roots = append(roots, abs)
+	}
+	return roots
 }
 
 // isPathAllowed checks if a file path is under one of the allowed download directories.

@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +64,8 @@ func main() {
 	schedulerPoll := flag.Duration("scheduler-poll", 2*time.Second, "Scheduler poll interval")
 	workspaceStaging := flag.String("workspace-staging", "", "Workspace staging mode: 'server' (pre/post-stage ws:// on server) or empty (passthrough to workers)")
 	wsStagingURL := flag.String("workspace-url", "", "BV-BRC Workspace service URL for server-side staging and the web UI workspace browser (default: production)")
+	var referenceDirFlags listFlag
+	flag.Var(&referenceDirFlags, "reference-dirs", "Read-only reference data directory every submitter's server-side file access may read (stat, secondaryFiles lookups, listings, loadContents), e.g. /local_databases; repeatable and comma-separated. Each must be an existing absolute directory, not a symbolic link, not /, and must not overlap the upload, download or server staging directories. Never served for download or delivered as an output. Empty (default): none")
 	redeliverSourceDirs := flag.String("redeliver-source-dirs", "", "Comma-separated directories the admin re-delivery endpoint may read staged originals from (e.g. the shared stage-out dir); empty refuses local re-upload")
 	preflightDeferral := flag.Int("preflight-deferral", 30, "Ticks to defer worker task dispatch when no capable worker exists (0=disable)")
 	stuckTaskThreshold := flag.Int("stuck-task-threshold", 30, "Consecutive zero-progress ticks before QUEUED tasks are flagged as stuck (0=disable)")
@@ -481,6 +486,10 @@ func main() {
 		logger.Warn("worker API (/api/v1/workers) is running WITHOUT authentication: any client can register workers and receive task checkouts; set --worker-keys to require a worker key")
 	}
 
+	// Allowed download directories (also checked against --reference-dirs
+	// below).
+	downloadDirs := parseDownloadDirs(*uploadDownloadDirs, *uploadLocalDir)
+
 	// Configure file upload proxy.
 	if *uploadBackend != "" {
 		// Resolve S3 credentials from env if not provided
@@ -491,21 +500,6 @@ func main() {
 		}
 		if s3SecretKey == "" {
 			s3SecretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-		}
-
-		// Parse allowed download directories.
-		var downloadDirs []string
-		if *uploadDownloadDirs != "" {
-			for _, d := range strings.Split(*uploadDownloadDirs, ",") {
-				d = strings.TrimSpace(d)
-				if d != "" {
-					downloadDirs = append(downloadDirs, d)
-				}
-			}
-		}
-		// If no download dirs specified, default to the local upload dir.
-		if len(downloadDirs) == 0 && *uploadLocalDir != "" {
-			downloadDirs = []string{*uploadLocalDir}
 		}
 
 		uploadCfg := &server.FileUploadConfig{
@@ -630,6 +624,26 @@ func main() {
 		logger.Info("server-side workspace staging enabled")
 	}
 
+	if len(referenceDirFlags) > 0 {
+		writable := append([]string{*uploadLocalDir}, downloadDirs...)
+		writable = append(writable, scheduler.StagingParents()...)
+		// Server files a reference dir must not contain.
+		home, _ := os.UserHomeDir()
+		sensitive, private, err := referenceDirSecrets(home, dbPath,
+			*tokenKeyFile, *workerKeyFile, *configFile, *authDenylistFile, cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
+			os.Exit(2)
+		}
+		refDirs, err := server.ResolveReferenceDirs(referenceDirFlags, writable, sensitive, private)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--reference-dirs: %v\n", err)
+			os.Exit(2)
+		}
+		serverOpts = append(serverOpts, server.WithReferenceDirs(refDirs))
+		logger.Info("reference directories (read-only, every submitter)", "dirs", refDirs)
+	}
+
 	srv := server.New(cfg, st, sched, logger, serverOpts...)
 
 	// When the client reaches us over HTTPS (native TLS or via a TLS-terminating
@@ -722,6 +736,82 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("server stopped")
+}
+
+// parseDownloadDirs returns the --upload-download-dirs entries, trimmed;
+// none given: the local upload directory, when set.
+func parseDownloadDirs(raw, uploadLocalDir string) []string {
+	var dirs []string
+	for _, d := range strings.Split(raw, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 && uploadLocalDir != "" {
+		dirs = []string{uploadLocalDir}
+	}
+	return dirs
+}
+
+// listFlag is a repeatable flag whose values may also be comma-separated.
+type listFlag []string
+
+func (f *listFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *listFlag) Set(v string) error {
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			*f = append(*f, s)
+		}
+	}
+	return nil
+}
+
+// referenceDirSecrets returns the server's own secret-bearing files and
+// directories a --reference-dirs entry must not contain (the given flag
+// files, a SQLite database with its -wal/-shm files, the BV-BRC token files
+// read from home, ~/.pgpass, ~/.gowe and home itself), and the directories
+// it must neither contain nor lie inside (~/.gowe). Without a home
+// directory it fails: those files cannot be located.
+func referenceDirSecrets(home, dbPath string, files ...string) (sensitive, private []string, err error) {
+	if home == "" {
+		return nil, nil, errors.New("cannot determine the server's home directory, so its credential files cannot be excluded")
+	}
+	sensitive = append(sensitive, files...)
+	if p := sqliteFilePath(dbPath); p != "" {
+		sensitive = append(sensitive, p, p+"-wal", p+"-shm")
+	}
+	for _, n := range []string{".bvbrc_token", ".patric_token", ".p3_token", ".pgpass", ".gowe"} {
+		sensitive = append(sensitive, filepath.Join(home, n))
+	}
+	sensitive = append(sensitive, home)
+	private = append(private, filepath.Join(home, ".gowe"))
+	return sensitive, private, nil
+}
+
+// sqliteFilePath returns the file of a SQLite --db value (a path or a
+// file: URI), "" for an in-memory database or a PostgreSQL URL.
+func sqliteFilePath(db string) string {
+	if strings.HasPrefix(db, "postgres://") || strings.HasPrefix(db, "postgresql://") {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(db, "file:"); ok {
+		rest, _, _ = strings.Cut(rest, "?")
+		if dec, err := url.PathUnescape(rest); err == nil {
+			rest = dec
+		}
+		if strings.HasPrefix(rest, "//") {
+			rest = strings.TrimPrefix(rest, "//")
+			if i := strings.Index(rest, "/"); i > 0 {
+				rest = rest[i:] // file://host/path
+			}
+		}
+		db = rest
+	}
+	if db == "" || strings.HasPrefix(db, ":memory:") {
+		return ""
+	}
+	return db
 }
 
 // withHSTS wraps a handler to emit a Strict-Transport-Security header, telling

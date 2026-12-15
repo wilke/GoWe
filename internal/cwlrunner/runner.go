@@ -25,6 +25,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/secondaryfiles"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/validate"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
@@ -98,7 +99,7 @@ type Runner struct {
 func NewRunner(logger *slog.Logger) *Runner {
 	return &Runner{
 		logger:          logger,
-		parser:          parser.New(logger),
+		parser:          parser.New(logger).WithLocalFiles(), // the user's own files
 		OutDir:          "./cwl-output",
 		OutputFormat:    "json",
 		Parallel:        DefaultParallelConfig(),
@@ -877,16 +878,19 @@ func (r *Runner) executeExpressionTool(tool *cwl.ExpressionTool, inputs map[stri
 	expressionLib := extractExpressionLib(graph, r.cwlDir)
 
 	// Execute the expression.
+	// The standalone runner works on its user's own files: loadContents
+	// reads any local file, as tool execution does.
 	outputs, err := exprtool.Execute(tool, inputs, exprtool.ExecuteOptions{
 		ExpressionLib: expressionLib,
 		CWLDir:        r.cwlDir,
+		Files:         serverfs.Unrestricted(),
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	// Materialize file/directory literals in outputs.
-	return fileliteral.MaterializeOutputs(outputs, r.OutDir)
+	return fileliteral.MaterializeOutputs(outputs, r.OutDir, serverfs.Unrestricted())
 }
 
 // executeSubWorkflow executes a nested workflow and returns its outputs.

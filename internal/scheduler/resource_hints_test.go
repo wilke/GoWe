@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/me/gowe/internal/executor"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
@@ -38,6 +39,11 @@ func clToolMap(reqs, hints map[string]any) map[string]any {
 
 func rrReq(m map[string]any) map[string]any { return map[string]any{"ResourceRequirement": m} }
 
+func markedFile() map[string]any {
+	return map[string]any{"class": "File", "location": "file:///elsewhere/a.txt", "basename": "a.txt",
+		loadcontents.UnavailableKey: true}
+}
+
 func TestResourceHinter_Apply(t *testing.T) {
 	exprReqs := map[string]any{
 		"InlineJavascriptRequirement": map[string]any{},
@@ -59,6 +65,16 @@ func TestResourceHinter_Apply(t *testing.T) {
 		{name: "expression", tool: clToolMap(exprReqs, nil), job: map[string]any{"threads": 16}, cores: 16, ram: 1000},
 		{name: "hints section", tool: clToolMap(nil, rrReq(map[string]any{"coresMin": 3})), cores: 3},
 		{name: "eval failure yields zero and one warn", tool: clToolMap(exprReqs, nil), job: map[string]any{}, cores: 0, ram: 1000, wantWarns: 1},
+		// A File whose contents the server did not load: reading them is
+		// not evaluable (zero, one warn), never a value computed without them.
+		{name: "unavailable contents read", tool: clToolMap(map[string]any{
+			"InlineJavascriptRequirement": map[string]any{},
+			"ResourceRequirement":         map[string]any{"coresMin": "$(inputs.f.contents ? 8 : 1)", "ramMin": 1000},
+		}, nil), job: map[string]any{"f": markedFile()}, cores: 0, ram: 1000, wantWarns: 1},
+		{name: "unavailable mark not visible", tool: clToolMap(map[string]any{
+			"InlineJavascriptRequirement": map[string]any{},
+			"ResourceRequirement":         map[string]any{"coresMin": "$(Object.keys(inputs.f).indexOf('" + loadcontents.UnavailableKey + "') < 0 ? 3 : 7)"},
+		}, nil), job: map[string]any{"f": markedFile()}, cores: 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

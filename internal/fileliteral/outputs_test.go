@@ -5,7 +5,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/me/gowe/internal/serverfs"
 )
 
 // victimSetup makes a file and a directory outside the output directory and
@@ -124,7 +127,7 @@ func TestMaterializeOutputs_StaysInOutputDir(t *testing.T) {
 			root := filepath.Dir(outDir)
 			before := treeOutside(t, root, outDir)
 
-			_, err := MaterializeOutputs(map[string]any{"out": tc.value(vf, vd)}, outDir)
+			_, err := MaterializeOutputs(map[string]any{"out": tc.value(vf, vd)}, outDir, serverfs.Unrestricted())
 			switch {
 			case tc.noErr && err != nil:
 				t.Errorf("unexpected error: %v", err)
@@ -175,7 +178,7 @@ func TestMaterializeOutputs_Legitimate(t *testing.T) {
 		}},
 		"plain": "string value",
 	}
-	got, err := MaterializeOutputs(outputs, outDir)
+	got, err := MaterializeOutputs(outputs, outDir, serverfs.Unrestricted())
 	if err != nil {
 		t.Fatalf("MaterializeOutputs: %v", err)
 	}
@@ -234,8 +237,75 @@ func TestMaterializeOutputs_Repeated(t *testing.T) {
 		}}}
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := MaterializeOutputs(mk(), outDir); err != nil {
+		if _, err := MaterializeOutputs(mk(), outDir, serverfs.Unrestricted()); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}
+}
+
+// ExpressionTool outputs naming an existing file get size and checksum only
+// for a regular file the policy allows; nothing else is opened or hashed.
+func TestMaterializeOutputs_MetadataPolicy(t *testing.T) {
+	root := t.TempDir()
+	inside := filepath.Join(root, "in.txt")
+	if err := os.WriteFile(inside, []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(root, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := serverfs.Confined(root)
+	outDir := t.TempDir()
+
+	for _, tc := range []struct {
+		name, path string
+		wantMeta   bool
+	}{
+		{"below the root", inside, true},
+		{"outside the root", outside, false},
+		{"FIFO below the root (does not block)", fifo, false},
+		{"device", "/dev/zero", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := MaterializeOutputs(map[string]any{"o": map[string]any{"class": "File", "path": tc.path}}, outDir, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := out["o"].(map[string]any)
+			_, hasSize := f["size"]
+			_, hasSum := f["checksum"]
+			if hasSize != tc.wantMeta || hasSum != tc.wantMeta {
+				t.Errorf("output = %v, want metadata %v", f, tc.wantMeta)
+			}
+		})
+	}
+
+	t.Run("directory listing: an outside file is not copied or hashed", func(t *testing.T) {
+		out, err := MaterializeOutputs(map[string]any{"d": map[string]any{
+			"class": "Directory", "basename": "d",
+			"listing": []any{map[string]any{"class": "File", "basename": "s.txt", "path": outside}},
+		}}, outDir, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := out["d"].(map[string]any)["listing"].([]any)[0].(map[string]any)
+		if _, ok := item["checksum"]; ok {
+			t.Errorf("listing item = %v, want no checksum", item)
+		}
+	})
+
+	t.Run("unrestricted (standalone runner): metadata as before", func(t *testing.T) {
+		out, err := MaterializeOutputs(map[string]any{"o": map[string]any{"class": "File", "path": outside}}, outDir, serverfs.Unrestricted())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f := out["o"].(map[string]any); f["size"] != int64(len("secret")) || f["checksum"] == nil {
+			t.Errorf("output = %v, want size and checksum", f)
+		}
+	})
 }

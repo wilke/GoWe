@@ -4,6 +4,7 @@ package secondaryfiles
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -226,17 +227,24 @@ func ResolveForValue(val any, schemas []cwl.SecondaryFileSchema, cwlDir string) 
 // ResolveForValueWithInputs resolves secondary files with access to all inputs.
 // This is needed for expressions that reference $(inputs.xxx).
 func ResolveForValueWithInputs(val any, schemas []cwl.SecondaryFileSchema, cwlDir string, inputs map[string]any) any {
+	return ResolveForValueStat(val, schemas, cwlDir, inputs, os.Stat)
+}
+
+// ResolveForValueStat is ResolveForValueWithInputs looking files up through
+// stat only. The server passes its file policy's Stat, so that it learns
+// nothing about files outside the directories it may read.
+func ResolveForValueStat(val any, schemas []cwl.SecondaryFileSchema, cwlDir string, inputs map[string]any, stat func(string) (fs.FileInfo, error)) any {
 	switch v := val.(type) {
 	case map[string]any:
 		if class, ok := v["class"].(string); ok && class == "File" {
-			return resolveForFileWithInputs(v, schemas, cwlDir, inputs)
+			return resolveForFileStat(v, schemas, cwlDir, inputs, stat)
 		}
 		return v
 
 	case []any:
 		result := make([]any, len(v))
 		for i, item := range v {
-			result[i] = ResolveForValueWithInputs(item, schemas, cwlDir, inputs)
+			result[i] = ResolveForValueStat(item, schemas, cwlDir, inputs, stat)
 		}
 		return result
 
@@ -258,6 +266,10 @@ func ResolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFil
 
 // resolveForFileWithInputs is the internal implementation.
 func resolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFileSchema, cwlDir string, inputs map[string]any) map[string]any {
+	return resolveForFileStat(fileObj, schemas, cwlDir, inputs, os.Stat)
+}
+
+func resolveForFileStat(fileObj map[string]any, schemas []cwl.SecondaryFileSchema, cwlDir string, inputs map[string]any, stat func(string) (fs.FileInfo, error)) map[string]any {
 	// Create a copy to avoid modifying the original.
 	result := make(map[string]any)
 	for k, v := range fileObj {
@@ -298,7 +310,7 @@ func resolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFil
 			exprResult, err := evaluator.Evaluate(schema.Pattern, ctx)
 			if err == nil {
 				// Handle expression results that return File objects.
-				fileObjs := extractFileObjects(exprResult, cwlDir)
+				fileObjs := extractFileObjects(exprResult, cwlDir, stat)
 				secondaryFiles = append(secondaryFiles, fileObjs...)
 				continue
 			}
@@ -315,7 +327,8 @@ func resolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFil
 		secPath := filepath.Join(dir, secFileName)
 
 		// Check if the secondary file exists.
-		if _, err := os.Stat(secPath); err != nil {
+		info, err := stat(secPath)
+		if err != nil {
 			// File doesn't exist - skip (validation will catch this later if required).
 			continue
 		}
@@ -329,9 +342,7 @@ func resolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFil
 		}
 
 		// Add file metadata.
-		if info, err := os.Stat(secPath); err == nil {
-			secFileObj["size"] = info.Size()
-		}
+		secFileObj["size"] = info.Size()
 
 		secondaryFiles = append(secondaryFiles, secFileObj)
 	}
@@ -345,7 +356,7 @@ func resolveForFileWithInputs(fileObj map[string]any, schemas []cwl.SecondaryFil
 
 // extractFileObjects extracts File objects from an expression result.
 // The result can be a single File object, an array of File objects, or nil.
-func extractFileObjects(result any, cwlDir string) []any {
+func extractFileObjects(result any, cwlDir string, stat func(string) (fs.FileInfo, error)) []any {
 	var files []any
 
 	switch v := result.(type) {
@@ -355,14 +366,14 @@ func extractFileObjects(result any, cwlDir string) []any {
 	case map[string]any:
 		// Single File object.
 		if class, ok := v["class"].(string); ok && class == "File" {
-			files = append(files, resolveFileObj(v, cwlDir))
+			files = append(files, resolveFileObj(v, cwlDir, stat))
 		}
 	case []any:
 		// Array of File objects.
 		for _, item := range v {
 			if m, ok := item.(map[string]any); ok {
 				if class, ok := m["class"].(string); ok && class == "File" {
-					files = append(files, resolveFileObj(m, cwlDir))
+					files = append(files, resolveFileObj(m, cwlDir, stat))
 				}
 			}
 		}
@@ -372,7 +383,7 @@ func extractFileObjects(result any, cwlDir string) []any {
 }
 
 // resolveFileObj resolves paths in a File object and adds metadata.
-func resolveFileObj(fileObj map[string]any, cwlDir string) map[string]any {
+func resolveFileObj(fileObj map[string]any, cwlDir string, stat func(string) (fs.FileInfo, error)) map[string]any {
 	result := make(map[string]any)
 	for k, v := range fileObj {
 		result[k] = v
@@ -401,7 +412,7 @@ func resolveFileObj(fileObj map[string]any, cwlDir string) map[string]any {
 		}
 
 		// Add file metadata.
-		if info, err := os.Stat(filePath); err == nil {
+		if info, err := stat(filePath); err == nil {
 			result["size"] = info.Size()
 		}
 	}

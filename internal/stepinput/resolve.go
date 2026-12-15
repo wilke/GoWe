@@ -7,14 +7,17 @@
 package stepinput
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
 	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/cwloutput"
 	"github.com/me/gowe/internal/fileliteral"
+	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 )
 
 // InputDef represents a step input definition with all CWL semantics.
@@ -33,6 +36,14 @@ type Options struct {
 	CWLDir           string   // Directory for resolving relative paths
 	ExpressionLib    []string // JavaScript library from InlineJavascriptRequirement
 	SkipAllValueFrom bool     // Skip all valueFrom evaluation (used for scatter steps)
+
+	// Files decides which local files loadContents reads (nil: none).
+	Files *serverfs.Policy
+	// LiteralDir, when set, gives the directory below which a file literal
+	// in a step input default is materialized (each in a fresh
+	// subdirectory) instead of the shared $TMPDIR/cwl-literals; on error
+	// the literal is left with its contents only (tool execution writes it).
+	LiteralDir func() (string, error)
 }
 
 // ResolveInputs resolves step inputs following CWL semantics:
@@ -109,7 +120,8 @@ func ResolveInputs(
 
 		// Apply default if source resolved to nil.
 		if value == nil && inp.Default != nil {
-			value = ResolveDefaultValue(inp.Default, opts.CWLDir)
+			// A mark in a default is never trusted.
+			value = resolveDefaultValueIn(loadcontents.StripUnavailable(inp.Default), opts.CWLDir, opts.LiteralDir)
 		}
 
 		resolved[inp.ID] = value
@@ -117,10 +129,16 @@ func ResolveInputs(
 
 	// Second pass: apply loadContents before valueFrom.
 	// This happens before valueFrom so expressions can access self.contents.
+	// A File the server cannot read is passed on marked
+	// loadcontents.UnavailableKey (see ApplyLoadContents).
 	for _, inp := range inputs {
 		if inp.LoadContents {
 			if val := resolved[inp.ID]; val != nil {
-				resolved[inp.ID] = ApplyLoadContents(val, opts.CWLDir)
+				loaded, err := ApplyLoadContents(val, opts.CWLDir, opts.Files)
+				if err != nil {
+					return nil, fmt.Errorf("input %s: %w", inp.ID, err)
+				}
+				resolved[inp.ID] = loaded
 			}
 		}
 	}
@@ -161,24 +179,30 @@ func ResolveSource(source string, workflowInputs map[string]any, stepOutputs map
 // ResolveDefaultValue resolves a default value, handling File/Directory objects specially.
 // File and Directory paths are resolved relative to the CWL file directory.
 func ResolveDefaultValue(v any, cwlDir string) any {
+	return resolveDefaultValueIn(v, cwlDir, nil)
+}
+
+// resolveDefaultValueIn is ResolveDefaultValue with literals materialized
+// below literalDir (Options.LiteralDir) when it is set.
+func resolveDefaultValueIn(v any, cwlDir string, literalDir func() (string, error)) any {
 	switch val := v.(type) {
 	case map[string]any:
 		if class, ok := val["class"].(string); ok {
 			if class == "File" || class == "Directory" {
 				// Resolve File/Directory paths relative to CWL file.
-				return resolveFileObject(val, cwlDir)
+				return resolveFileObject(val, cwlDir, literalDir)
 			}
 		}
 		// Recursively resolve nested maps.
 		resolved := make(map[string]any)
 		for k, v := range val {
-			resolved[k] = ResolveDefaultValue(v, cwlDir)
+			resolved[k] = resolveDefaultValueIn(v, cwlDir, literalDir)
 		}
 		return resolved
 	case []any:
 		resolved := make([]any, len(val))
 		for i, item := range val {
-			resolved[i] = ResolveDefaultValue(item, cwlDir)
+			resolved[i] = resolveDefaultValueIn(item, cwlDir, literalDir)
 		}
 		return resolved
 	default:
@@ -188,7 +212,7 @@ func ResolveDefaultValue(v any, cwlDir string) any {
 
 // resolveFileObject resolves paths in a File or Directory object relative to cwlDir.
 // It also handles file literals (File objects with contents but no path/location).
-func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
+func resolveFileObject(obj map[string]any, cwlDir string, literalDir func() (string, error)) map[string]any {
 	result := make(map[string]any, len(obj))
 	for k, v := range obj {
 		result[k] = v
@@ -196,7 +220,11 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 
 	// Handle file literals: File objects with "contents" but no path/location.
 	// These need to be materialized as actual files before execution.
-	if _, err := fileliteral.MaterializeFileObject(result); err != nil {
+	if literalDir != nil {
+		if dir, err := literalDir(); err == nil {
+			_, _ = fileliteral.MaterializeRecursiveIn(result, dir)
+		}
+	} else if _, err := fileliteral.MaterializeFileObject(result); err != nil {
 		// Log error but continue - file literals are not critical.
 		_ = err
 	}
@@ -227,7 +255,7 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 	if listing, ok := result["listing"].([]any); ok {
 		for i, item := range listing {
 			if itemMap, ok := item.(map[string]any); ok {
-				listing[i] = resolveFileObject(itemMap, cwlDir)
+				listing[i] = resolveFileObject(itemMap, cwlDir, literalDir)
 			}
 		}
 	}
@@ -237,7 +265,7 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 		resolved := make([]any, len(sf))
 		for i, f := range sf {
 			if fmap, ok := f.(map[string]any); ok {
-				resolved[i] = resolveFileObject(fmap, cwlDir)
+				resolved[i] = resolveFileObject(fmap, cwlDir, literalDir)
 			} else {
 				resolved[i] = f
 			}
@@ -248,9 +276,18 @@ func resolveFileObject(obj map[string]any, cwlDir string) map[string]any {
 	return result
 }
 
-// ApplyLoadContents reads the first 64 KiB of a file and adds it to the contents field.
+// ApplyLoadContents reads a file of at most 64 KiB and adds it to the contents field
+// (a larger file is an error, loadcontents.ErrTooLarge),
+// reading only the files the policy allows (a nil policy allows none).
 // This implements CWL's loadContents feature for File objects.
-func ApplyLoadContents(value any, cwlDir string) any {
+//
+// A File that does not exist is left unchanged. A File that cannot be read
+// for another reason (not allowed by the policy, not a local file, not a
+// regular file) and carries no contents yet is returned marked
+// loadcontents.UnavailableKey: an expression reading its contents fails
+// (cwlexpr.ErrContentsUnavailable), a worker task loads them itself
+// (RuntimeHints.LoadContentsInputs).
+func ApplyLoadContents(value any, cwlDir string, files *serverfs.Policy) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		// Check if this is a File object.
@@ -265,14 +302,16 @@ func ApplyLoadContents(value any, cwlDir string) any {
 			if p, ok := v["location"].(string); ok && p != "" {
 				candidates = append(candidates, p)
 			}
+			// A marked File is judged again (the mark is never trusted).
 			if len(candidates) == 0 {
-				return value
+				return value, nil
 			}
 
 			// Read up to 64 KiB of the first readable candidate.
-			const maxSize = 64 * 1024
 			var data []byte
 			var err error
+			var read string
+			unreadable := false
 			for _, path := range candidates {
 				// Handle file:// URLs.
 				path = strings.TrimPrefix(path, "file://")
@@ -280,35 +319,57 @@ func ApplyLoadContents(value any, cwlDir string) any {
 				if !filepath.IsAbs(path) && cwlDir != "" {
 					path = filepath.Join(cwlDir, path)
 				}
-				if data, err = os.ReadFile(path); err == nil {
+				if strings.Contains(path, "://") {
+					err = serverfs.ErrNotLocal
+				} else if data, err = loadcontents.Read(files, path); err == nil {
+					read = path
 					break
+				}
+				if !errors.Is(err, fs.ErrNotExist) {
+					unreadable = true
 				}
 			}
 			if err != nil {
-				return value // Return unchanged if we can't read.
+				if unreadable && !loadcontents.HasContents(v) && !loadcontents.IsUnavailable(v) {
+					marked := make(map[string]any, len(v)+1)
+					for k, val := range v {
+						marked[k] = val
+					}
+					marked[loadcontents.UnavailableKey] = true
+					return marked, nil
+				}
+				return value, nil // Return unchanged if it does not exist.
 			}
-			if len(data) > maxSize {
-				data = data[:maxSize]
+			if len(data) > loadcontents.MaxSize {
+				return nil, fmt.Errorf("loadContents: file %q %w", read, loadcontents.ErrTooLarge)
 			}
 
 			// Create a new map with contents field.
 			result := make(map[string]any, len(v)+1)
 			for k, val := range v {
+				if k == loadcontents.UnavailableKey {
+					continue
+				}
 				result[k] = val
 			}
 			result["contents"] = string(data)
-			return result
+			return result, nil
 		}
-		return value
+		return value, nil
 	case []any:
 		// Handle arrays of files.
+		var firstErr error
 		result := make([]any, len(v))
 		for i, item := range v {
-			result[i] = ApplyLoadContents(item, cwlDir)
+			var err error
+			result[i], err = ApplyLoadContents(item, cwlDir, files)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-		return result
+		return result, firstErr
 	default:
-		return value
+		return value, nil
 	}
 }
 
@@ -349,13 +410,17 @@ func evaluateValueFromExpressions(
 		inputsCtx[k] = v
 	}
 
+	// Files whose loadContents the server did not apply are looked for
+	// once for all the step's expressions.
+	marked := loadcontents.HasUnavailable(inputsCtx)
+
 	// Evaluate each valueFrom expression.
 	for _, inp := range inputs {
 		if inp.ValueFrom == "" {
 			continue
 		}
 		self := resolved[inp.ID]
-		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self)
+		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self).WithUnavailable(marked)
 		evaluated, err := evaluator.Evaluate(inp.ValueFrom, ctx)
 		if err != nil {
 			return fmt.Errorf("input %s valueFrom: %w", inp.ID, err)

@@ -22,6 +22,7 @@ import (
 	"github.com/me/gowe/internal/bvbrc"
 	"github.com/me/gowe/internal/cancelseq"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/store"
@@ -1011,7 +1012,7 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		WorkflowID:   wf.ID,
 		WorkflowName: wf.Name,
 		State:        model.SubmissionStatePending,
-		Inputs:       inputs,
+		Inputs:       loadcontents.StripUnavailableMap(inputs), // a mark is never taken from a client
 		Outputs:      map[string]any{},
 		Labels:       labels,
 		CreatedAt:    now,

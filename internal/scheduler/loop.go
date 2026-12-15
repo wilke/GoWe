@@ -21,8 +21,10 @@ import (
 	"github.com/me/gowe/internal/exprtool"
 	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/stepinput"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/toolhash"
@@ -215,6 +217,14 @@ type Loop struct {
 	// in dispatchStep before any task is created, in resubmitRetrying and
 	// in AttachRequeueCredentials. Set by server.New before Start.
 	hostExecutorAllowed func(username string, t model.ExecutorType) bool
+
+	// serverFileRoots are the directories below which loadContents reads
+	// a confined submitter's files (SetServerFileRoots,
+	// serverFilePolicy). Set by server.New before Start.
+	serverFileRoots []string
+	// referenceDirs are the operator's read-only reference directories
+	// (SetReferenceDirs), roots of every confined policy too.
+	referenceDirs []string
 }
 
 // SetGroupPolicy wires the worker-group access policy (#261) into the
@@ -906,15 +916,17 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	}
 
 	// Merge workflow input defaults.
-	mergedInputs := MergeWorkflowInputDefaults(wf, sub.Inputs)
-	mergedInputs = ResolveWorkflowSecondaryFiles(wf, mergedInputs, "")
-	mergedInputs = ResolveWorkflowLoadContents(wf, mergedInputs, "")
+	// A mark in submitted inputs or defaults is never trusted (contents.go).
+	mergedInputs := withoutMarks(MergeWorkflowInputDefaults(wf, sub.Inputs))
+	files := l.serverFilePolicy(ctx, sub)
+	mergedInputs, workflowSecondary := ResolveWorkflowSecondaryFiles(wf, mergedInputs, "", files, l.inheritedSecondaryFiles(ctx, sub))
+	mergedInputs, workflowContents := ResolveWorkflowLoadContents(wf, mergedInputs, "", files, l.inheritedContentsInputs(ctx, sub))
 
 	// Evaluate 'when' condition for non-scatter steps.
 	// For scatter steps, the 'when' condition is evaluated per-iteration inside
 	// dispatchScatterStep, not at the step level.
 	if step.When != "" && len(step.Scatter) == 0 {
-		shouldRun, err := l.evaluateWhenConditionFromSteps(step, mergedInputs, stepOutputs)
+		shouldRun, err := l.evaluateWhenConditionFromSteps(step, mergedInputs, stepOutputs, files)
 		if err != nil {
 			// CWL spec: non-boolean 'when' expressions must fail the step.
 			now := time.Now().UTC()
@@ -947,7 +959,17 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	tasksByStep := buildSyntheticTasksByStep(allSteps)
 
 	var populateErr error
-	if err := l.populateToolAndJob(tmpTask, step, wf, mergedInputs, tasksByStep); err != nil {
+	if err := l.populateToolAndJob(tmpTask, step, wf, mergedInputs, tasksByStep, files); err != nil {
+		// The step needs the contents of a file the server does not read
+		// (serverFilePolicy, or not a local file): fail it, no fallback.
+		if errors.Is(err, serverfs.ErrNotPermitted) || errors.Is(err, cwlexpr.ErrContentsUnavailable) {
+			now := time.Now().UTC()
+			si.State = model.StepStateFailed
+			si.Error = fmt.Sprintf("resolve inputs: %v", err)
+			si.CompletedAt = &now
+			l.logger.Warn("step failed: contents of a file not available to the server", "si_id", si.ID)
+			return l.updateStepInstance(ctx, si)
+		}
 		// A workflow with a CWL document always runs through the parsed
 		// tool: a step whose tool cannot be resolved fails. Only a workflow
 		// without one (built in-process, never registered through the API)
@@ -964,6 +986,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		l.logger.Warn("failed to populate Tool/Job, falling back to legacy mode",
 			"si_id", si.ID, "error", err)
 	}
+	sc := newStepContents(step, workflowContents, workflowSecondary, mergedInputs, tmpTask.Job)
 
 	// Evaluate ResourceRequirement (including expressions) into the hints so
 	// the preflight and CheckoutTask see what the worker will enforce (#324).
@@ -1064,22 +1087,22 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// Sub-workflow dispatch.
 	if isSubWorkflow(tmpTask.Tool) {
 		if len(step.Scatter) > 0 {
-			return l.dispatchScatterSubWorkflow(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs)
+			return l.dispatchScatterSubWorkflow(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs, sc)
 		}
-		return l.dispatchSubWorkflowStep(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs)
+		return l.dispatchSubWorkflowStep(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs, sc)
 	}
 
 	// Scatter dispatch.
 	if len(step.Scatter) > 0 {
-		return l.dispatchScatterStep(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs, execType, populateErr, hinter)
+		return l.dispatchScatterStep(ctx, si, tmpTask, step, wf, sub, mergedInputs, tasksByStep, stepOutputs, execType, populateErr, hinter, sc)
 	}
 
 	// ExpressionTool dispatch.
 	if isExpressionTool(tmpTask.Tool) {
-		outputs, err := l.executeExpressionTool(tmpTask)
+		outputs, err := l.executeExpressionTool(tmpTask, files, serverListing(files), sc.marked)
 		if err == nil {
 			// Materialize file/directory literals in expression tool outputs.
-			outputs, err = materializeExpressionOutputs(outputs, "exprtool-"+si.ID+"-")
+			outputs, err = l.materializeExpressionOutputs(ctx, sub, outputs, "exprtool-"+si.ID+"-", files)
 		}
 		now := time.Now().UTC()
 		if err != nil {
@@ -1089,7 +1112,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 			l.logger.Error("expression tool failed", "si_id", si.ID, "error", err)
 		} else {
 			si.State = model.StepStateCompleted
-			si.Outputs = outputs
+			si.Outputs = withoutMarks(outputs)
 			si.CompletedAt = &now
 			l.logger.Info("expression tool completed", "si_id", si.ID)
 		}
@@ -1100,13 +1123,15 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	task := l.createTaskFromStep(si, tmpTask, step, sub, execType, -1)
 
 	// Resolve legacy inputs.
-	if err := ResolveTaskInputs(task, step, mergedInputs, tasksByStep, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, mergedInputs, tasksByStep, nil, files); err != nil {
 		now := time.Now().UTC()
 		si.State = model.StepStateFailed
 		si.Error = fmt.Sprintf("resolve inputs: %v", err)
 		si.CompletedAt = &now
 		return l.updateStepInstance(ctx, si)
 	}
+	// Job and Inputs are stored without marks (after both are resolved).
+	sc.leaveToWorker(task, true)
 
 	// Credential policy: token grant (blessing check), user token for
 	// staging, opted-in submission secrets. A denial fails the task
@@ -1367,7 +1392,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 	step *model.Step, wf *model.Workflow, sub *model.Submission,
 	mergedInputs map[string]any, tasksByStep map[string]*model.Task,
 	stepOutputs map[string]map[string]any, execType model.ExecutorType, populateErr error,
-	hinter *resourceHinter) error {
+	hinter *resourceHinter, sc *stepContents) error {
 
 	l.logger.Info("dispatching scatter step",
 		"si_id", si.ID, "step_id", si.StepID,
@@ -1419,6 +1444,8 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 		return l.updateStepInstance(ctx, si)
 	}
 
+	sc.forScatter(step)
+
 	// Apply valueFrom per-iteration.
 	if hasStepValueFrom(step) {
 		var expressionLib []string
@@ -1426,7 +1453,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 			expressionLib = tmpTask.RuntimeHints.ExpressionLib
 		}
 		for i, combo := range combinations {
-			if err := applyScatterValueFrom(step, combo, mergedInputs, expressionLib); err != nil {
+			if err := applyScatterValueFrom(step, combo, mergedInputs, expressionLib, sc.marked); err != nil {
 				now := time.Now().UTC()
 				si.State = model.StepStateFailed
 				si.Error = fmt.Sprintf("scatter iteration %d valueFrom: %v", i, err)
@@ -1455,7 +1482,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 				if step.When != "" {
 					// An iteration `when` skips needs no worker; an evaluation
 					// error is reported by the dispatch loop below.
-					if run, err := l.evaluateWhenForScatterIterationFromSteps(step, combinations[i], mergedInputs, stepOutputs); err != nil || !run {
+					if run, err := l.evaluateWhenForScatterIterationFromSteps(step, combinations[i], mergedInputs, stepOutputs, sc.marked); err != nil || !run {
 						continue
 					}
 				}
@@ -1471,10 +1498,12 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 
 	// For ExpressionTools, execute inline and collect results.
 	if isExprTool {
+		files := l.serverFilePolicy(ctx, sub)
+		lister := serverListing(files) // one listing budget for the whole step
 		var results []map[string]any
 		for i, combo := range combinations {
 			if step.When != "" {
-				shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs)
+				shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs, sc.marked)
 				if err != nil {
 					// CWL spec: non-boolean 'when' expressions must fail the step.
 					now := time.Now().UTC()
@@ -1494,10 +1523,10 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 			}
 			iterTask := *tmpTask
 			iterTask.Job = combo
-			outputs, err := l.executeExpressionTool(&iterTask)
+			outputs, err := l.executeExpressionTool(&iterTask, files, lister, sc.marked)
 			if err == nil {
 				// Materialize file/directory literals in scatter iteration outputs.
-				outputs, err = materializeExpressionOutputs(outputs, fmt.Sprintf("exprtool-%s-%d-", si.ID, i))
+				outputs, err = l.materializeExpressionOutputs(ctx, sub, outputs, fmt.Sprintf("exprtool-%s-%d-", si.ID, i), files)
 			}
 			if err != nil {
 				now := time.Now().UTC()
@@ -1508,7 +1537,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 			}
 			results = append(results, outputs)
 		}
-		si.Outputs = l.mergeScatterOutputs(results, step, method, scatterArrays)
+		si.Outputs = withoutMarks(l.mergeScatterOutputs(results, step, method, scatterArrays))
 		now := time.Now().UTC()
 		si.State = model.StepStateCompleted
 		si.CompletedAt = &now
@@ -1523,7 +1552,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 	for i, combo := range combinations {
 		// Evaluate 'when' per iteration.
 		if step.When != "" {
-			shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs)
+			shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs, sc.marked)
 			if err != nil {
 				// CWL spec: non-boolean 'when' expressions must fail.
 				now := time.Now().UTC()
@@ -1545,6 +1574,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 				task.CompletedAt = &now
 				task.Job = combo
 				task.Inputs = combo
+				sc.leaveToWorker(task, false)
 				if err := l.store.CreateTask(ctx, task); err != nil {
 					now := time.Now().UTC()
 					si.State = model.StepStateFailed
@@ -1560,6 +1590,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 		task := l.createTaskFromStep(si, tmpTask, step, sub, execType, i)
 		task.Job = combo
 		task.Inputs = combo
+		sc.leaveToWorker(task, true)
 		hinter.applyRequest(task, reqs[i])
 
 		if err := l.attachCredentials(ctx, task, step, wf, sub); err != nil {
@@ -1593,7 +1624,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 	}
 
 	if allCompleted {
-		si.Outputs = l.mergeScatterOutputs(results, step, method, scatterArrays)
+		si.Outputs = withoutMarks(l.mergeScatterOutputs(results, step, method, scatterArrays))
 		now := time.Now().UTC()
 		si.State = model.StepStateCompleted
 		si.CompletedAt = &now
@@ -1621,7 +1652,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 func (l *Loop) dispatchSubWorkflowStep(ctx context.Context, si *model.StepInstance, tmpTask *model.Task,
 	step *model.Step, wf *model.Workflow, sub *model.Submission,
 	mergedInputs map[string]any, tasksByStep map[string]*model.Task,
-	stepOutputs map[string]map[string]any) error {
+	stepOutputs map[string]map[string]any, sc *stepContents) error {
 
 	l.logger.Info("dispatching sub-workflow step", "si_id", si.ID, "step_id", si.StepID)
 
@@ -1636,6 +1667,9 @@ func (l *Loop) dispatchSubWorkflowStep(ctx context.Context, si *model.StepInstan
 	}
 
 	task := l.createSubworkflowProxyTask(si, tmpTask, step, sub, tmpTask.Job, -1)
+	// The child gets its inputs without marks and applies loadContents to
+	// the listed ones itself (inheritedContentsInputs).
+	sc.leaveToWorker(task, true)
 
 	// Persist the proxy and the DISPATCHED step in ONE transaction: a crash
 	// can never leave a DISPATCHED step without its task (or vice versa) —
@@ -1667,7 +1701,7 @@ func (l *Loop) dispatchSubWorkflowStep(ctx context.Context, si *model.StepInstan
 func (l *Loop) dispatchScatterSubWorkflow(ctx context.Context, si *model.StepInstance, tmpTask *model.Task,
 	step *model.Step, wf *model.Workflow, sub *model.Submission,
 	mergedInputs map[string]any, tasksByStep map[string]*model.Task,
-	stepOutputs map[string]map[string]any) error {
+	stepOutputs map[string]map[string]any, sc *stepContents) error {
 
 	l.logger.Info("dispatching scatter sub-workflow", "si_id", si.ID, "step_id", si.StepID)
 
@@ -1711,6 +1745,7 @@ func (l *Loop) dispatchScatterSubWorkflow(ctx context.Context, si *model.StepIns
 	case "flat_crossproduct", "nested_crossproduct":
 		combinations = scatterFlatCrossProduct(tmpTask.Job, step.Scatter, scatterArrays)
 	}
+	sc.forScatter(step)
 
 	if hasStepValueFrom(step) {
 		var expressionLib []string
@@ -1718,7 +1753,7 @@ func (l *Loop) dispatchScatterSubWorkflow(ctx context.Context, si *model.StepIns
 			expressionLib = tmpTask.RuntimeHints.ExpressionLib
 		}
 		for i, combo := range combinations {
-			if err := applyScatterValueFrom(step, combo, mergedInputs, expressionLib); err != nil {
+			if err := applyScatterValueFrom(step, combo, mergedInputs, expressionLib, sc.marked); err != nil {
 				now := time.Now().UTC()
 				si.State = model.StepStateFailed
 				si.Error = fmt.Sprintf("scatter iteration %d valueFrom: %v", i, err)
@@ -1747,7 +1782,7 @@ func (l *Loop) dispatchScatterSubWorkflow(ctx context.Context, si *model.StepIns
 	childless := make(map[string]bool) // task IDs of when-skipped combos: no child
 	for i, combo := range combinations {
 		if step.When != "" {
-			shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs)
+			shouldRun, err := l.evaluateWhenForScatterIterationFromSteps(step, combo, mergedInputs, stepOutputs, sc.marked)
 			if err != nil {
 				// CWL spec: non-boolean 'when' expressions must fail the step.
 				now := time.Now().UTC()
@@ -1768,13 +1803,16 @@ func (l *Loop) dispatchScatterSubWorkflow(ctx context.Context, si *model.StepIns
 				task.CompletedAt = &now
 				task.Job = combo
 				task.Inputs = combo
+				sc.leaveToWorker(task, false)
 				task.MaxRetries = 0
 				tasks = append(tasks, task)
 				childless[task.ID] = true
 				continue
 			}
 		}
-		tasks = append(tasks, l.createSubworkflowProxyTask(si, tmpTask, step, sub, combo, i))
+		proxy := l.createSubworkflowProxyTask(si, tmpTask, step, sub, combo, i)
+		sc.leaveToWorker(proxy, true)
+		tasks = append(tasks, proxy)
 	}
 
 	// Persist all proxies and the DISPATCHED step in ONE transaction — a
@@ -2498,6 +2536,7 @@ func isSyncExecutor(t model.ExecutorType) bool {
 // would start a second copy). When the CAS loses, the winning write stands:
 // the row is left alone (DEBUG), which is not an error.
 func (l *Loop) persistSubmitOutcome(ctx context.Context, task *model.Task, from model.TaskState) {
+	task.Outputs = withoutMarks(task.Outputs)
 	if task.ExecutorType == model.ExecutorTypeWorker && !task.State.IsTerminal() {
 		applied, err := l.store.TerminalizeTaskFrom(ctx, task, from)
 		if err != nil {
@@ -2556,7 +2595,9 @@ func buildSyntheticTasksByStep(steps []*model.StepInstance) map[string]*model.Ta
 }
 
 // evaluateWhenConditionFromSteps evaluates 'when' using step instance outputs.
-func (l *Loop) evaluateWhenConditionFromSteps(step *model.Step, submissionInputs map[string]any, stepOutputs map[string]map[string]any) (bool, error) {
+// Step-level loadContents applies before the condition is evaluated, as for
+// the scatter iterations (whose inputs come from the step job).
+func (l *Loop) evaluateWhenConditionFromSteps(step *model.Step, submissionInputs map[string]any, stepOutputs map[string]map[string]any, files *serverfs.Policy) (bool, error) {
 	if step.When == "" {
 		return true, nil
 	}
@@ -2626,14 +2667,25 @@ func (l *Loop) evaluateWhenConditionFromSteps(step *model.Step, submissionInputs
 		}
 	}
 
+	for _, si := range step.In {
+		if v := inputs[si.ID]; si.LoadContents && v != nil {
+			loaded, err := stepinput.ApplyLoadContents(v, "", files)
+			if err != nil {
+				return false, fmt.Errorf("when condition input %s: %w", si.ID, err)
+			}
+			inputs[si.ID] = loaded
+		}
+	}
+
 	evaluator := cwlexpr.NewEvaluator(nil)
-	ctx := cwlexpr.NewContext(inputs)
+	ctx := cwlexpr.NewContext(inputs).WithUnavailable(loadcontents.HasUnavailable(inputs))
 	return evaluator.EvaluateBool(step.When, ctx)
 }
 
 // evaluateWhenForScatterIterationFromSteps evaluates 'when' for a scatter iteration using step outputs.
+// marked is stepContents.marked, decided once per step.
 func (l *Loop) evaluateWhenForScatterIterationFromSteps(step *model.Step, iterInputs map[string]any,
-	submissionInputs map[string]any, stepOutputs map[string]map[string]any) (bool, error) {
+	submissionInputs map[string]any, stepOutputs map[string]map[string]any, marked bool) (bool, error) {
 
 	inputs := make(map[string]any)
 	for k, v := range submissionInputs {
@@ -2644,7 +2696,7 @@ func (l *Loop) evaluateWhenForScatterIterationFromSteps(step *model.Step, iterIn
 	}
 
 	evaluator := cwlexpr.NewEvaluator(nil)
-	evalCtx := cwlexpr.NewContext(inputs)
+	evalCtx := cwlexpr.NewContext(inputs).WithUnavailable(marked)
 	return evaluator.EvaluateBool(step.When, evalCtx)
 }
 
@@ -2973,6 +3025,7 @@ func (l *Loop) pollInFlight(ctx context.Context, affected map[string]bool) error
 				task.Stdout = stdout
 				task.Stderr = stderr
 				scrubTaskToken(task)
+				task.Outputs = withoutMarks(task.Outputs)
 				l.logger.Info("task completed (poll)", "task_id", task.ID, "state", newState)
 
 				// CAS write: a concurrent cancel may have already terminalized
@@ -3122,7 +3175,7 @@ func (l *Loop) pollSubworkflowTask(ctx context.Context, task *model.Task, affect
 	switch child.State {
 	case model.SubmissionStateCompleted:
 		task.State = model.TaskStateSuccess
-		task.Outputs = child.Outputs
+		task.Outputs = withoutMarks(child.Outputs)
 	case model.SubmissionStateFailed:
 		task.State = model.TaskStateFailed
 		task.Stderr = formatChildError(child)
@@ -3596,15 +3649,15 @@ func (l *Loop) advanceSteps(ctx context.Context, affected map[string]bool) error
 									}
 								}
 								if si.ScatterMethod == "nested_crossproduct" && len(si.ScatterDims) > 1 {
-									si.Outputs = mergeScatterResultsNested(results, step.Out, si.ScatterDims)
+									si.Outputs = withoutMarks(mergeScatterResultsNested(results, step.Out, si.ScatterDims))
 								} else {
-									si.Outputs = mergeScatterResults(results, step.Out)
+									si.Outputs = withoutMarks(mergeScatterResults(results, step.Out))
 								}
 							}
 						}
 					}
 				} else if len(tasks) == 1 {
-					si.Outputs = tasks[0].Outputs
+					si.Outputs = withoutMarks(tasks[0].Outputs)
 				}
 			}
 			si.CompletedAt = &now
@@ -3695,7 +3748,7 @@ func (l *Loop) finalizeSubmissions(ctx context.Context, affected map[string]bool
 							Message: outErr.Error(),
 						}
 					} else {
-						sub.Outputs = outputs
+						sub.Outputs = withoutMarks(outputs)
 						l.logger.Debug("collected workflow outputs", "submission_id", subID, "outputs", len(outputs))
 					}
 				}
@@ -3871,7 +3924,7 @@ func findStep(wf *model.Workflow, stepID string) *model.Step {
 // populateToolAndJob extracts the full CWL tool definition from the workflow's
 // RawCWL and resolves inputs for the task. This enables workers to build the
 // full command line with inputBindings, requirements, etc.
-func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.Workflow, submissionInputs map[string]any, tasksByStepID map[string]*model.Task) error {
+func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.Workflow, submissionInputs map[string]any, tasksByStepID map[string]*model.Task, files *serverfs.Policy) error {
 	if wf.RawCWL == "" {
 		return fmt.Errorf("workflow has no RawCWL")
 	}
@@ -3972,7 +4025,12 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	// For scatter steps, skip ALL valueFrom — it must be applied per-iteration
 	// AFTER scatter splits the array (CWL v1.2 spec). Non-scattered inputs with
 	// valueFrom may reference scattered variables, so they need per-iteration eval too.
-	opts := stepinput.Options{}
+	// A File whose loadContents the server cannot apply is marked
+	// (loadcontents.UnavailableKey): an expression evaluated here that reads
+	// its contents fails the step; a worker task loads them itself, and a
+	// child submission applies loadContents again (contents.go).
+	opts := stepinput.Options{Files: files,
+		LiteralDir: func() (string, error) { return literalDir(task.SubmissionID) }}
 	if len(step.Scatter) > 0 {
 		opts.SkipAllValueFrom = true
 	}
@@ -4255,15 +4313,20 @@ func isExpressionTool(tool map[string]any) bool {
 // executeExpressionTool executes an ExpressionTool directly in the scheduler.
 // ExpressionTools evaluate JavaScript expressions and don't need external execution.
 // materializeExpressionOutputs writes the file/directory literals of an
-// ExpressionTool's outputs into a fresh temporary directory (named by
-// pattern, one per call). A failure fails the step; what was written is
-// removed.
-func materializeExpressionOutputs(outputs map[string]any, pattern string) (map[string]any, error) {
-	tmpDir, err := os.MkdirTemp("", pattern)
+// ExpressionTool's outputs into a fresh directory (named by pattern, one per
+// call) below the submission tree's expression output root. A failure fails
+// the step; what was written is removed. Metadata of an existing file is
+// computed only for a file files allows, and its checksum only within the
+// server's limits and never below a reference directory.
+func (l *Loop) materializeExpressionOutputs(ctx context.Context, sub *model.Submission, outputs map[string]any, pattern string, files *serverfs.Policy) (map[string]any, error) {
+	tmpDir, err := l.exprOutputDir(ctx, sub, pattern)
 	if err != nil {
+		l.logger.Warn("expression tool output directory", "submission_id", sub.ID, "error", err)
 		return nil, errors.New("materialize outputs: cannot create output directory")
 	}
-	materialized, err := fileliteral.MaterializeOutputs(outputs, tmpDir)
+	// Metadata work is bounded per result, reference data is never hashed
+	// and a listed file is linked, never copied.
+	materialized, err := fileliteral.MaterializeOutputsLimited(outputs, tmpDir, files, fileliteral.ServerLimits(l.referenceDirs))
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("materialize outputs: %w", err)
@@ -4271,7 +4334,10 @@ func materializeExpressionOutputs(outputs map[string]any, pattern string) (map[s
 	return materialized, nil
 }
 
-func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
+// loadContents reads only the files allowed by files (serverFilePolicy).
+// marked is stepContents.marked: the job may hold Files whose contents
+// are not available to the server.
+func (l *Loop) executeExpressionTool(task *model.Task, files *serverfs.Policy, lister *cwltool.Lister, marked bool) (map[string]any, error) {
 	// Convert task.Tool map back to cwl.ExpressionTool.
 	data, err := json.Marshal(task.Tool)
 	if err != nil {
@@ -4284,7 +4350,11 @@ func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
 
 	// Populate directory listings for inputs with loadListing before evaluation.
 	// ExpressionTools need listings populated just like CommandLineTools.
-	cwltool.PopulateDirectoryListingsFromDefs(tool.Inputs, tool.Requirements, task.Job, false)
+	// Listings read only directories files allows, within serverListing's
+	// limits; anything else fails the step.
+	if err := cwltool.PopulateDirectoryListingsWith(tool.Inputs, tool.Requirements, task.Job, lister); err != nil {
+		return nil, fmt.Errorf("load listing: %w", err)
+	}
 
 	// Validate inputs AFTER defaults are merged (#273): a null/missing value
 	// backed by a declared default must not be flagged. exprtool.Execute
@@ -4313,6 +4383,8 @@ func (l *Loop) executeExpressionTool(task *model.Task) (map[string]any, error) {
 	return exprtool.Execute(&tool, task.Job, exprtool.ExecuteOptions{
 		ExpressionLib: expressionLib,
 		CWLDir:        cwlDir,
+		Files:         files,
+		Unavailable:   marked,
 	})
 }
 

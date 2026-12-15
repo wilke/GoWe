@@ -14,8 +14,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/cancelseq"
-	"github.com/me/gowe/internal/fileliteral"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/tokencheck"
@@ -538,7 +538,7 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		WorkflowID:        wf.ID,
 		WorkflowName:      wf.Name,
 		State:             model.SubmissionStatePending,
-		Inputs:            req.Inputs,
+		Inputs:            loadcontents.StripUnavailableMap(req.Inputs), // a mark is never taken from a client
 		Outputs:           map[string]any{},
 		Labels:            req.Labels,
 		SubmittedBy:       userCtx.User.Username,
@@ -562,13 +562,11 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 
 	// Materialize file literals in submission inputs.
 	// CWL file literals are File objects with "contents" but no path/location.
-	// These must be written to temp files before execution.
-	for k, v := range sub.Inputs {
-		if materialized, err := fileliteral.MaterializeRecursive(v); err != nil {
-			s.logger.Warn("materialize file literal", "input", k, "error", err)
-		} else {
-			sub.Inputs[k] = materialized
-		}
+	// These must be written to temp files before execution: into the
+	// submission's own private literal directory (a root of its server file
+	// policy), never a directory shared between submitters.
+	if err := scheduler.MaterializeInputLiterals(sub.ID, sub.Inputs); err != nil {
+		s.logger.Warn("materialize file literal", "submission_id", sub.ID, "error", err)
 	}
 
 	if err := s.store.CreateSubmission(r.Context(), sub); err != nil {

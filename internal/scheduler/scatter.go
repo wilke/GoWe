@@ -204,7 +204,9 @@ func hasStepValueFrom(step *model.Step) bool {
 // iteration's inputs. This implements the CWL v1.2 requirement that valueFrom
 // is applied AFTER scatter splits the array, so `self` refers to the individual
 // element rather than the whole array.
-func applyScatterValueFrom(step *model.Step, combo map[string]any, workflowInputs map[string]any, expressionLib []string) error {
+// marked (stepContents.marked, decided once per step) makes the evaluations
+// look for Files whose contents are not available to the server.
+func applyScatterValueFrom(step *model.Step, combo map[string]any, workflowInputs map[string]any, expressionLib []string, marked bool) error {
 	evaluator := cwlexpr.NewEvaluator(expressionLib)
 
 	// Build the inputs context snapshot (before valueFrom transformation).
@@ -221,7 +223,7 @@ func applyScatterValueFrom(step *model.Step, combo map[string]any, workflowInput
 			continue
 		}
 		self := combo[si.ID]
-		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self)
+		ctx := cwlexpr.NewContext(inputsCtx).WithSelf(self).WithUnavailable(marked)
 		evaluated, err := evaluator.Evaluate(si.ValueFrom, ctx)
 		if err != nil {
 			return fmt.Errorf("input %s valueFrom: %w", si.ID, err)

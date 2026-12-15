@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/dop251/goja"
+	"github.com/me/gowe/internal/loadcontents"
 )
 
 // MaxResultDepth is the deepest nesting of objects and arrays a script may
@@ -487,6 +488,9 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 		keys := obj.Keys()
 		m := make(map[string]any, len(keys))
 		for _, k := range keys {
+			if lo != nil && lo.marked && k == "contents" {
+				continue // shown to the script only; the mark is kept below
+			}
 			var jv goja.Value
 			var g any
 			fromGo := false
@@ -504,6 +508,14 @@ func (x *resultExporter) export(v goja.Value, depth int) (exported, error) {
 				return exported{}, err
 			}
 			m[k] = ev
+		}
+		if lo != nil && lo.marked {
+			// A marked File written to keeps its mark, as one passed through.
+			if err := x.countNodes(1); err != nil {
+				return exported{}, err
+			}
+			res.size++
+			m[loadcontents.UnavailableKey] = true
 		}
 		res.val = m
 	}

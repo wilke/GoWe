@@ -16,7 +16,7 @@ func TestResolveTaskInputs_WorkflowInput(t *testing.T) {
 	}
 	subInputs := map[string]any{"msg": "hello"}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := task.Inputs["message"]; got != "hello" {
@@ -43,7 +43,7 @@ func TestResolveTaskInputs_UpstreamOutput(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := task.Inputs["input_file"]; got != "/path/to/file" {
@@ -67,7 +67,7 @@ func TestResolveTaskInputs_BaseCommandAndGlobs(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -119,7 +119,7 @@ func TestResolveTaskInputs_DockerImage(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -148,7 +148,7 @@ func TestResolveTaskInputs_NoDockerImageWithoutHints(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -168,7 +168,7 @@ func TestResolveTaskInputs_MissingWorkflowInput(t *testing.T) {
 
 	// Per CWL v1.2 semantics (see §4.1.5 "WorkflowStepInput"), a missing source
 	// is treated as null rather than raising an error, so we expect nil here.
-	err := ResolveTaskInputs(task, step, map[string]any{}, nil, nil)
+	err := ResolveTaskInputs(task, step, map[string]any{}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestResolveTaskInputs_MissingUpstreamOutput(t *testing.T) {
 	}
 
 	// Per CWL semantics, missing outputs resolve to nil (not an error).
-	err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil)
+	err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestResolveTaskInputs_EmptySource(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, map[string]any{}, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, map[string]any{}, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Per CWL semantics, empty source resolves to nil and is included in the map.
@@ -289,7 +289,7 @@ func TestResolveTaskInputs_BVBRCAppID(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -313,7 +313,7 @@ func TestResolveTaskInputs_NoBVBRCAppIDWithoutHints(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -343,7 +343,7 @@ func TestResolveTaskInputs_MissingUpstreamOutput_SuccessEmptyOutputs(t *testing.
 	}
 	subInputs := map[string]any{"sleep_seconds": 5}
 
-	if err := ResolveTaskInputs(task, step, subInputs, tasksByStepID, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, tasksByStepID, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// trigger should be nil (tolerated missing output)
@@ -376,7 +376,7 @@ func TestResolveTaskInputs_MissingUpstreamOutput_NilOutputs(t *testing.T) {
 		},
 	}
 
-	if err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, nil, tasksByStepID, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if val, exists := task.Inputs["trigger"]; !exists {
@@ -407,7 +407,7 @@ func TestResolveTaskInputs_NormalizeDirectory_BareStringBVBRC(t *testing.T) {
 	}
 	subInputs := map[string]any{"out_dir": "/awilke@bvbrc/home/gowe-test"}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -445,7 +445,7 @@ func TestResolveTaskInputs_NormalizeDirectory_BareStringDocker(t *testing.T) {
 	}
 	subInputs := map[string]any{"out_dir": "/tmp/output"}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -482,7 +482,7 @@ func TestResolveTaskInputs_NormalizeDirectory_ExplicitScheme(t *testing.T) {
 	}
 	subInputs := map[string]any{"out_dir": "ws:///awilke@bvbrc/home/gowe-test"}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestResolveTaskInputs_NormalizeDirectory_MapPassthrough(t *testing.T) {
 	}
 	subInputs := map[string]any{"out_dir": dirObj}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -545,7 +545,7 @@ func TestResolveTaskInputs_NormalizeDirectory_NilPassthrough(t *testing.T) {
 	}
 	subInputs := map[string]any{"out_dir": nil}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -572,7 +572,7 @@ func TestResolveTaskInputs_NormalizeDirectory_NonDirectoryUnchanged(t *testing.T
 	}
 	subInputs := map[string]any{"user_name": "alice"}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -622,7 +622,7 @@ func TestResolveTaskInputs_ValueFrom(t *testing.T) {
 		"name":   "World",
 	}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := task.Inputs["message"]; got != "Hello World" {
@@ -647,7 +647,7 @@ func TestResolveTaskInputs_ValueFrom_NoSource(t *testing.T) {
 		"x": 21,
 	}
 
-	if err := ResolveTaskInputs(task, step, subInputs, nil, nil); err != nil {
+	if err := ResolveTaskInputs(task, step, subInputs, nil, nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Expression evaluates to 42 (may be int64 or float64 depending on JS engine)

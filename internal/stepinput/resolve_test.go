@@ -1,10 +1,14 @@
 package stepinput
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/me/gowe/internal/loadcontents"
+	"github.com/me/gowe/internal/serverfs"
 )
 
 func TestResolveSource_WorkflowInput(t *testing.T) {
@@ -255,7 +259,8 @@ func TestApplyLoadContents(t *testing.T) {
 		"class": "File",
 		"path":  testFile,
 	}
-	result := ApplyLoadContents(fileObj, "")
+	files := serverfs.Confined(tmpDir)
+	result, _ := ApplyLoadContents(fileObj, "", files)
 	resultMap, ok := result.(map[string]any)
 	if !ok {
 		t.Fatalf("expected map, got %T", result)
@@ -266,7 +271,7 @@ func TestApplyLoadContents(t *testing.T) {
 
 	// Test with array of File objects.
 	fileArr := []any{fileObj}
-	result = ApplyLoadContents(fileArr, "")
+	result, _ = ApplyLoadContents(fileArr, "", files)
 	resultArr, ok := result.([]any)
 	if !ok || len(resultArr) != 1 {
 		t.Fatalf("expected array of length 1, got %T", result)
@@ -277,9 +282,24 @@ func TestApplyLoadContents(t *testing.T) {
 	}
 
 	// Test with non-File value (should pass through unchanged).
-	strVal := ApplyLoadContents("just a string", "")
+	strVal, _ := ApplyLoadContents("just a string", "", files)
 	if strVal != "just a string" {
 		t.Errorf("expected string pass-through, got %v", strVal)
+	}
+}
+
+// A file over the loadContents limit is an error, never truncated.
+func TestApplyLoadContents_OverLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	big := filepath.Join(tmpDir, "big.txt")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x", loadcontents.MaxSize+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileObj := map[string]any{"class": "File", "path": big}
+	for _, v := range []any{fileObj, []any{fileObj}} {
+		if _, err := ApplyLoadContents(v, "", serverfs.Confined(tmpDir)); !errors.Is(err, loadcontents.ErrTooLarge) {
+			t.Errorf("ApplyLoadContents(%T) err = %v, want ErrTooLarge", v, err)
+		}
 	}
 }
 
@@ -381,6 +401,7 @@ func TestResolveInputs_LoadContentsBeforeValueFrom(t *testing.T) {
 
 	resolved, err := ResolveInputs(inputs, workflowInputs, stepOutputs, Options{
 		CWLDir: tmpDir,
+		Files:  serverfs.Confined(tmpDir),
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

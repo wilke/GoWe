@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
+	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/pkg/staging"
 )
 
@@ -263,17 +266,182 @@ func MaterializeRecursive(value any) (any, error) {
 	}
 }
 
+// MaterializeRecursiveIn is MaterializeRecursive writing each file literal
+// into a fresh private subdirectory of baseDir (MaterializeFileObjectIn),
+// instead of the shared $TMPDIR/cwl-literals, so literals of the same
+// basename never meet and nothing else can have created the name.
+func MaterializeRecursiveIn(value any, baseDir string) (any, error) {
+	switch v := value.(type) {
+	case map[string]any:
+		class, _ := v["class"].(string)
+		if class == "File" {
+			if err := materializeFileObjectFresh(v, baseDir); err != nil {
+				return nil, err
+			}
+		}
+		for _, key := range []string{"listing", "secondaryFiles"} {
+			if items, ok := v[key].([]any); ok {
+				for i, item := range items {
+					resolved, err := MaterializeRecursiveIn(item, baseDir)
+					if err != nil {
+						return nil, err
+					}
+					items[i] = resolved
+				}
+			}
+		}
+		return v, nil
+	case []any:
+		for i, item := range v {
+			resolved, err := MaterializeRecursiveIn(item, baseDir)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = resolved
+		}
+		return v, nil
+	default:
+		return value, nil
+	}
+}
+
+// materializeFileObjectFresh materializes obj, when it is a file literal,
+// below a new private subdirectory of baseDir.
+func materializeFileObjectFresh(obj map[string]any, baseDir string) error {
+	_, hasContents := obj["contents"].(string)
+	_, hasPath := obj["path"]
+	_, hasLocation := obj["location"]
+	if !hasContents || hasPath || hasLocation {
+		return nil
+	}
+	dir, err := os.MkdirTemp(baseDir, "lit-")
+	if err != nil {
+		return err
+	}
+	_, err = MaterializeFileObjectIn(obj, dir)
+	return err
+}
+
 // MaterializeOutputs processes ExpressionTool outputs to materialize file/directory
 // literals and add required metadata (checksum, size, location).
 // outDir is where materialized files should be written: every File or
 // Directory written at the top level of an output gets its own fresh
 // subdirectory of outDir, so outputs with the same basename never meet.
 // Nothing is written outside outDir: names must be plain file names and no
-// entry is written over or through an existing one.
-func MaterializeOutputs(outputs map[string]any, outDir string) (map[string]any, error) {
+// entry is written over or through an existing one. Metadata of an existing
+// file is computed only for a regular file files allows; other File outputs
+// pass through without checksum or size (the standalone runner passes
+// serverfs.Unrestricted, the server the submission's policy).
+func MaterializeOutputs(outputs map[string]any, outDir string, files *serverfs.Policy) (map[string]any, error) {
+	return MaterializeOutputsLimited(outputs, outDir, files, MetadataLimits{})
+}
+
+// MetadataLimits bounds the checksums MaterializeOutputsLimited computes
+// for existing files (the server's, per expression result); the zero value
+// sets no bound. A file over a bound keeps its size but gets no checksum.
+type MetadataLimits struct {
+	// NoHashDirs are real directory paths whose files are never hashed
+	// (reference data).
+	NoHashDirs []string
+	// MaxFileBytes is the largest file hashed.
+	MaxFileBytes int64
+	// MaxFiles is the number of distinct files hashed per call.
+	MaxFiles int
+	// MaxTotalBytes is the number of bytes hashed per call.
+	MaxTotalBytes int64
+	// MaxEntries is the number of File entries per call that get any
+	// metadata (opened at all); later ones get none.
+	MaxEntries int
+	// NoCopy refuses to copy a listed file into a Directory output when it
+	// cannot be linked there (the entry fails instead).
+	NoCopy bool
+	// MaxCreated is the number of entries (directories, links, file
+	// literals) written per call; more fail the call.
+	MaxCreated int
+	// MaxLiteralBytes is the number of file literal bytes written per call;
+	// more fail the call.
+	MaxLiteralBytes int64
+}
+
+// Server limits for MaterializeOutputsLimited.
+const (
+	ServerMaxHashFileBytes  = 64 << 20
+	ServerMaxHashFiles      = 10000
+	ServerMaxHashTotalBytes = 1 << 30
+	ServerMaxEntries        = 100000
+	ServerMaxLiteralBytes   = 64 << 20
+)
+
+// ServerLimits returns the server's limits, with reference directories
+// noHash.
+func ServerLimits(noHash []string) MetadataLimits {
+	return MetadataLimits{
+		NoHashDirs:      noHash,
+		MaxFileBytes:    ServerMaxHashFileBytes,
+		MaxFiles:        ServerMaxHashFiles,
+		MaxTotalBytes:   ServerMaxHashTotalBytes,
+		MaxEntries:      ServerMaxEntries,
+		NoCopy:          true,
+		MaxCreated:      ServerMaxEntries,
+		MaxLiteralBytes: ServerMaxLiteralBytes,
+	}
+}
+
+// create counts one entry written, failing past MaxCreated.
+func (m *metaState) create() error {
+	m.created++
+	if m.limits.MaxCreated > 0 && m.created > m.limits.MaxCreated {
+		return fmt.Errorf("more than %d entries to write (the server's limit per expression result)", m.limits.MaxCreated)
+	}
+	return nil
+}
+
+// literal counts n file literal bytes written, failing past
+// MaxLiteralBytes.
+func (m *metaState) literal(n int) error {
+	m.literalBytes += int64(n)
+	if m.limits.MaxLiteralBytes > 0 && m.literalBytes > m.limits.MaxLiteralBytes {
+		return fmt.Errorf("file literals over %d bytes to write (the server's limit per expression result)", m.limits.MaxLiteralBytes)
+	}
+	return nil
+}
+
+// symlink creates the links of a materialized Directory listing
+// (replaceable in tests).
+var symlink = os.Symlink
+
+// metaState is the metadata work of one MaterializeOutputsLimited call:
+// a real path is hashed at most once.
+type metaState struct {
+	limits  MetadataLimits
+	sums    map[string]string // real path -> checksum
+	files   int
+	bytes   int64
+	visited int
+	skipped int
+	// entries and literal bytes written
+	created      int
+	literalBytes int64
+}
+
+// MaterializeOutputsLimited is MaterializeOutputs with checksums bounded
+// by limits. Refused lookups and entries over MaxEntries are logged once
+// per call, with their count.
+func MaterializeOutputsLimited(outputs map[string]any, outDir string, files *serverfs.Policy, limits MetadataLimits) (map[string]any, error) {
+	m := &metaState{limits: limits, sums: make(map[string]string)}
+	files, refused := files.Counting()
+	defer func() {
+		if n := refused(); n > 0 {
+			slog.Default().Warn("server file access refused", "files", n, "context", "expression tool output metadata")
+		}
+		if m.skipped > 0 {
+			slog.Default().Warn("expression tool output: entries over the server's limit got no size or checksum",
+				"limit", limits.MaxEntries, "entries", m.skipped)
+		}
+	}()
 	result := make(map[string]any)
 	for k, v := range outputs {
-		materialized, err := materializeOutputValue(v, outDir)
+		materialized, err := materializeOutputValue(v, outDir, files, m)
 		if err != nil {
 			return nil, fmt.Errorf("output %s: %w", k, err)
 		}
@@ -283,7 +451,7 @@ func MaterializeOutputs(outputs map[string]any, outDir string) (map[string]any, 
 }
 
 // materializeOutputValue recursively materializes output values.
-func materializeOutputValue(value any, outDir string) (any, error) {
+func materializeOutputValue(value any, outDir string, files *serverfs.Policy, m *metaState) (any, error) {
 	switch v := value.(type) {
 	case map[string]any:
 		class, _ := v["class"].(string)
@@ -294,6 +462,9 @@ func materializeOutputValue(value any, outDir string) (any, error) {
 			}
 			dir := outDir
 			if writesEntry(v) {
+				if err := m.create(); err != nil {
+					return nil, err
+				}
 				fresh, err := os.MkdirTemp(outDir, "out-")
 				if err != nil {
 					return nil, entryError(class, "create output directory", err)
@@ -301,15 +472,15 @@ func materializeOutputValue(value any, outDir string) (any, error) {
 				dir = fresh
 			}
 			if class == "File" {
-				return materializeFileOutput(v, dir)
+				return materializeFileOutput(v, dir, files, m)
 			}
-			return materializeDirOutput(v, dir)
+			return materializeDirOutput(v, dir, files, m)
 		}
 
 		// Recursively process other map values.
 		result := make(map[string]any)
 		for key, val := range v {
-			processed, err := materializeOutputValue(val, outDir)
+			processed, err := materializeOutputValue(val, outDir, files, m)
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +491,7 @@ func materializeOutputValue(value any, outDir string) (any, error) {
 	case []any:
 		result := make([]any, len(v))
 		for i, item := range v {
-			processed, err := materializeOutputValue(item, outDir)
+			processed, err := materializeOutputValue(item, outDir, files, m)
 			if err != nil {
 				return nil, err
 			}
@@ -389,7 +560,7 @@ func createNewFile(path string, data []byte) error {
 }
 
 // materializeFileOutput materializes a File output.
-func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, error) {
+func materializeFileOutput(obj map[string]any, outDir string, files *serverfs.Policy, m *metaState) (map[string]any, error) {
 	if err := checkOutputName(obj); err != nil {
 		return nil, err
 	}
@@ -410,6 +581,12 @@ func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, e
 			basename = b
 		}
 
+		if err := m.create(); err != nil {
+			return nil, err
+		}
+		if err := m.literal(len(contents)); err != nil {
+			return nil, err
+		}
 		filePath := filepath.Join(outDir, basename)
 		if err := createNewFile(filePath, []byte(contents)); err != nil {
 			return nil, entryError(basename, "write file literal", err)
@@ -425,7 +602,7 @@ func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, e
 	} else if hasPath {
 		// File exists on disk - add metadata if missing.
 		path := result["path"].(string)
-		if err := addFileMetadata(result, path); err != nil {
+		if _, err := addFileMetadata(result, path, files, m, false); err != nil {
 			return nil, err
 		}
 	}
@@ -434,7 +611,7 @@ func materializeFileOutput(obj map[string]any, outDir string) (map[string]any, e
 }
 
 // materializeDirOutput materializes a Directory output.
-func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, error) {
+func materializeDirOutput(obj map[string]any, outDir string, files *serverfs.Policy, m *metaState) (map[string]any, error) {
 	if err := checkOutputName(obj); err != nil {
 		return nil, err
 	}
@@ -456,6 +633,9 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 	// If directory has no path but has listing, create it.
 	listing, hasListing := result["listing"].([]any)
 	if !hasPath && !hasLocation && hasListing {
+		if err := m.create(); err != nil {
+			return nil, err
+		}
 		dirPath := filepath.Join(outDir, basename)
 		if err := os.Mkdir(dirPath, 0755); err != nil {
 			return nil, entryError(basename, "create directory", err)
@@ -481,16 +661,25 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 				seen[name] = true
 			}
 
-			// Materialize each item directly inside dirPath.
+			// Materialize each item directly inside dirPath. A File with a
+			// path is only linked (below): its metadata is read there, from
+			// the file the link names.
 			var processed any
 			var err error
-			switch fileObj["class"] {
-			case "File":
-				processed, err = materializeFileOutput(fileObj, dirPath)
-			case "Directory":
-				processed, err = materializeDirOutput(fileObj, dirPath)
+			_, hasSrc := fileObj["path"].(string)
+			switch {
+			case fileObj["class"] == "File" && hasSrc:
+				cp := make(map[string]any, len(fileObj))
+				for k, v := range fileObj {
+					cp[k] = v
+				}
+				processed = cp
+			case fileObj["class"] == "File":
+				processed, err = materializeFileOutput(fileObj, dirPath, files, m)
+			case fileObj["class"] == "Directory":
+				processed, err = materializeDirOutput(fileObj, dirPath, files, m)
 			default:
-				processed, err = materializeOutputValue(item, dirPath)
+				processed, err = materializeOutputValue(item, dirPath, files, m)
 			}
 			if err != nil {
 				return nil, err
@@ -519,17 +708,27 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 					if _, err := os.Lstat(linkPath); err == nil {
 						return nil, fmt.Errorf("entry %q: already exists", itemBasename)
 					}
-					if err := os.Symlink(srcPath, linkPath); err != nil {
-						if errors.Is(err, fs.ErrExist) {
+					if err := m.create(); err != nil {
+						return nil, err
+					}
+					// One lookup: the metadata and the link are of the same
+					// real path (or, unopened, the cleaned one), never the
+					// path as written.
+					real, err := addFileMetadata(processedObj, srcPath, files, m, true)
+					if err != nil {
+						return nil, err
+					}
+					target := real
+					if target == "" {
+						target = filepath.Clean(strings.TrimPrefix(srcPath, "file://"))
+					}
+					if err := symlink(target, linkPath); err != nil {
+						if errors.Is(err, fs.ErrExist) || m.limits.NoCopy {
 							return nil, entryError(itemBasename, "link", err)
 						}
-						// Fallback to copy.
-						data, err := os.ReadFile(srcPath)
-						if err != nil {
-							return nil, entryError(itemBasename, "read source file", err)
-						}
-						if err := createNewFile(linkPath, data); err != nil {
-							return nil, entryError(itemBasename, "copy file", err)
+						// Fallback to copy, of a file files allows only.
+						if err := copyAllowed(srcPath, linkPath, itemBasename, files); err != nil {
+							return nil, err
 						}
 					}
 
@@ -537,9 +736,6 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 					// but fall back to basename if no original location exists.
 					if _, hasLoc := processedObj["location"].(string); !hasLoc {
 						processedObj["location"] = itemBasename
-					}
-					if err := addFileMetadata(processedObj, srcPath); err != nil {
-						return nil, err
 					}
 				}
 			}
@@ -555,25 +751,101 @@ func materializeDirOutput(obj map[string]any, outDir string) (map[string]any, er
 	return result, nil
 }
 
-// addFileMetadata adds checksum and size to a file object if missing.
-func addFileMetadata(obj map[string]any, path string) error {
-	info, err := os.Stat(path)
+// addFileMetadata adds checksum and size to a file object if missing, for a
+// regular file files allows; any other file is left without them. It
+// returns the real path of the file it opened ("" when it opened none);
+// needReal opens it also when no metadata is missing. Past the call's
+// MaxEntries no file is opened.
+func addFileMetadata(obj map[string]any, path string, files *serverfs.Policy, m *metaState, needReal bool) (string, error) {
+	_, hasSize := obj["size"]
+	_, hasChecksum := obj["checksum"]
+	if hasSize && hasChecksum && !needReal {
+		return "", nil
+	}
+	if m.limits.MaxEntries > 0 && m.visited >= m.limits.MaxEntries {
+		m.skipped++
+		return "", nil
+	}
+	m.visited++
+	f, real, err := files.OpenReal(path)
 	if err != nil {
-		return nil // File doesn't exist, skip metadata
+		return "", nil // Missing or not allowed: skip metadata.
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", nil
 	}
 
-	if _, hasSize := obj["size"]; !hasSize {
+	if !hasSize {
 		obj["size"] = info.Size()
 	}
 
-	if _, hasChecksum := obj["checksum"]; !hasChecksum {
-		checksum, err := computeSHA1File(path)
-		if err == nil {
-			obj["checksum"] = checksum
+	if !hasChecksum {
+		if sum, ok := m.checksum(f, real, info.Size()); ok {
+			obj["checksum"] = sum
 		}
 	}
 
-	return nil
+	return real, nil
+}
+
+// checksum returns the SHA-1 checksum of the open file f (real path real,
+// size), or false when limits leave it without one: below a NoHashDirs
+// directory, larger than MaxFileBytes, or past the call's MaxFiles /
+// MaxTotalBytes. A real path already hashed in this call is not read
+// again.
+func (m *metaState) checksum(f *os.File, real string, size int64) (string, bool) {
+	if sum, ok := m.sums[real]; ok {
+		return sum, true
+	}
+	l := m.limits
+	for _, d := range l.NoHashDirs {
+		if rel, err := filepath.Rel(d, real); err == nil && rel != ".." && filepath.IsLocal(rel) {
+			return "", false
+		}
+	}
+	if (l.MaxFileBytes > 0 && size > l.MaxFileBytes) ||
+		(l.MaxFiles > 0 && m.files >= l.MaxFiles) ||
+		(l.MaxTotalBytes > 0 && m.bytes+size > l.MaxTotalBytes) {
+		slog.Debug("output file not hashed: over the server's checksum limits", "size", size)
+		return "", false
+	}
+	h := sha1.New()
+	var r io.Reader = f
+	if l.MaxFileBytes > 0 {
+		// The file may have grown since its size was read.
+		r = io.LimitReader(f, l.MaxFileBytes+1)
+	}
+	n, err := io.Copy(h, r)
+	m.files++
+	m.bytes += n
+	if err != nil || (l.MaxFileBytes > 0 && n > l.MaxFileBytes) {
+		return "", false
+	}
+	sum := fmt.Sprintf("sha1$%x", h.Sum(nil))
+	m.sums[real] = sum
+	return sum, true
+}
+
+// copyAllowed copies the regular file src, as files allows, to a new file
+// dst (named name in errors); an existing entry is never written over or
+// through.
+func copyAllowed(src, dst, name string, files *serverfs.Policy) error {
+	in, err := files.Open(src)
+	if err != nil {
+		return entryError(name, "read source file", err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0644)
+	if err != nil {
+		return entryError(name, "copy file", err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return entryError(name, "copy file", err)
+	}
+	return out.Close()
 }
 
 // computeSHA1String computes SHA1 checksum of a string.
@@ -581,20 +853,4 @@ func computeSHA1String(s string) string {
 	h := sha1.New()
 	h.Write([]byte(s))
 	return fmt.Sprintf("sha1$%x", h.Sum(nil))
-}
-
-// computeSHA1File computes SHA1 checksum of a file.
-func computeSHA1File(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha1.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-
-	return fmt.Sprintf("sha1$%x", h.Sum(nil)), nil
 }
