@@ -1063,7 +1063,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		if len(step.Scatter) == 0 && tmpTask.RuntimeHints != nil {
 			req = cwltool.ResourceRequest{Cores: tmpTask.RuntimeHints.Cores, RamMB: tmpTask.RuntimeHints.RamMB}
 		}
-		canMatch, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), needsHostTools(tmpTask))
+		canMatch, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask))
 		if !canMatch {
 			return l.deferOrFailPreflight(ctx, si, reason)
 		}
@@ -1487,7 +1487,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 						continue
 					}
 				}
-				if ok, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), needsHostTools(tmpTask)); !ok {
+				if ok, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask)); !ok {
 					return l.deferOrFailPreflight(ctx, si, fmt.Sprintf("scatter iteration %d: %s", i, reason))
 				}
 			}

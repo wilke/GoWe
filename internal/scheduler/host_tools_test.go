@@ -113,3 +113,57 @@ func TestDetectStuckTasks_HostTools(t *testing.T) {
 		t.Errorf("stderr does not name --allow-host-tools:\n%s", got.Stderr)
 	}
 }
+
+// A workflow without a CWL document (legacy tasks): the preflight's template
+// task has no inputs yet, so it cannot tell whether the task names an image.
+// The host-tools rule is left to the checkout: the step dispatches.
+func TestDispatchStep_LegacyTask_NoHostToolsPreflight(t *testing.T) {
+	sched := preflightScheduler(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	w := &model.Worker{ID: "c-1", Name: "c-1", Group: "default", State: model.WorkerStateOnline,
+		Runtime: model.RuntimeApptainer, HostTools: boolPtr(false), Labels: map[string]string{},
+		LastSeen: now, RegisteredAt: now}
+	if err := sched.store.CreateWorker(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	wf := &model.Workflow{
+		ID: "wf_legacy_ht", Name: "legacy-ht", CWLVersion: "v1.2",
+		Steps: []model.Step{{
+			ID: "s", ToolRef: "t",
+			ToolInline: &model.Tool{ID: "t", Class: "CommandLineTool", BaseCommand: []string{"true"},
+				Inputs: []model.ToolInput{}, Outputs: []model.ToolOutput{}},
+			Hints:     &model.StepHints{DockerImage: "alpine:3"},
+			DependsOn: []string{}, In: []model.StepInput{}, Out: []string{},
+		}},
+		Inputs: []model.WorkflowInput{}, Outputs: []model.WorkflowOutput{},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := sched.store.CreateWorkflow(ctx, wf); err != nil {
+		t.Fatal(err)
+	}
+	sub := &model.Submission{ID: "sub_legacy_ht", WorkflowID: wf.ID, WorkflowName: wf.Name,
+		State: model.SubmissionStatePending, Inputs: map[string]any{}, Outputs: map[string]any{},
+		Labels: map[string]string{}, CreatedAt: now}
+	if err := sched.store.CreateSubmission(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	si := &model.StepInstance{ID: "si_legacy_ht", SubmissionID: sub.ID, StepID: "s",
+		State: model.StepStateWaiting, Outputs: map[string]any{}, CreatedAt: now}
+	if err := sched.store.CreateStepInstance(ctx, si); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := sched.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := getStepInstancesByStep(t, sched.store, sub.ID)["s"]
+	if got.State != model.StepStateDispatched {
+		t.Fatalf("s = %s %q, want DISPATCHED", got.State, got.Error)
+	}
+	tasks := hintsByStep(t, sched, sub.ID)["s"]
+	if len(tasks) != 1 || !tasks[0].RunsInContainer() {
+		t.Fatalf("tasks = %+v, want one task naming an image", tasks)
+	}
+}
