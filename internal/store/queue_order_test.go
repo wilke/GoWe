@@ -380,3 +380,41 @@ func TestMigrate_BackfillsQueueOrder(t *testing.T) {
 		}
 	}
 }
+
+// Rows written before the fixed timestamp layout keep RFC3339Nano text in
+// created_at (and, copied from it, root_created_at). The hold rule compares
+// the holder's keys with those columns as text, so a task ahead of the holder
+// in the same submission must not count as behind it.
+func TestCheckoutTask_HoldLegacyTimestamps(t *testing.T) {
+	ctx := context.Background()
+	st := holdStore(t, 10*time.Minute, nil)
+	legacy := func(age time.Duration) string {
+		return time.Now().UTC().Add(-age).Truncate(time.Second).Add(500 * time.Millisecond).Format(time.RFC3339Nano)
+	}
+	qSub(t, st, "sub_L", 60*time.Minute)
+	seedRunning(t, st, "run1", "wrk_a", intP(6), int64P(0))
+	big := capTask("big", 8, 0, 30*time.Minute)
+	big.SubmissionID = "sub_L"
+	mustCreateTask(t, st, big)
+	small := capTask("small", 2, 0, 40*time.Minute)
+	small.SubmissionID = "sub_L"
+	mustCreateTask(t, st, small)
+
+	root := legacy(60 * time.Minute)
+	for _, u := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE submissions SET created_at = ? WHERE id = ?`, []any{root, "sub_L"}},
+		{`UPDATE tasks SET root_created_at = ?, created_at = ? WHERE id = ?`, []any{root, legacy(30 * time.Minute), "big"}},
+		{`UPDATE tasks SET root_created_at = ?, created_at = ? WHERE id = ?`, []any{root, legacy(40 * time.Minute), "small"}},
+	} {
+		if _, err := st.db.ExecContext(ctx, u.query, u.args...); err != nil {
+			t.Fatalf("set legacy timestamps: %v", err)
+		}
+	}
+
+	if got := checkoutID(t, st, "wrk_a"); got != "small" {
+		t.Errorf("checked out %q, want small (it is ahead of the held big task)", got)
+	}
+}

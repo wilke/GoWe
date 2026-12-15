@@ -4074,7 +4074,12 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		// charge binds nothing). Never a service-mode worker: queue order is
 		// the batch one.
 		var short, charged []string
-		extraArgs := queueBehindArgs(holder)
+		var rootCreatedAt, createdAt string
+		if err := tx.QueryRowContext(ctx, `SELECT root_created_at, created_at FROM tasks WHERE id = ?`, holder.ID).
+			Scan(&rootCreatedAt, &createdAt); err != nil {
+			return nil, fmt.Errorf("read checkout holder queue keys: %w", err)
+		}
+		extraArgs := queueBehindArgs(holder, rootCreatedAt, createdAt)
 		if shortCores {
 			short = append(short, "cores")
 			charged = append(charged, charge("cores")+` != 0`)
@@ -4266,10 +4271,12 @@ const queueBehindSQL = `(submission_priority < ? OR (submission_priority = ? AND
 	   (priority < ? OR (priority = ? AND
 	   (root_created_at > ? OR (root_created_at = ? AND created_at >= ?))))))`
 
-// queueBehindArgs binds queueBehindSQL for task h.
-func queueBehindArgs(h *model.Task) []any {
-	rc := formatTime(h.RootCreatedAt)
-	return []any{h.SubmissionPriority, h.SubmissionPriority, h.Priority, h.Priority, rc, rc, formatTime(h.CreatedAt)}
+// queueBehindArgs binds queueBehindSQL for task h. rootCreatedAt and
+// createdAt are h's root_created_at and created_at column text as stored
+// (rows written before the fixed layout hold RFC3339Nano text, which a
+// re-formatted time would not compare equal to).
+func queueBehindArgs(h *model.Task, rootCreatedAt, createdAt string) []any {
+	return []any{h.SubmissionPriority, h.SubmissionPriority, h.Priority, h.Priority, rootCreatedAt, rootCreatedAt, createdAt}
 }
 
 // checkoutHoldScan bounds the hold rule's search (CheckoutTask, findHolder):
