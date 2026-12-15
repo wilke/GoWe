@@ -91,11 +91,13 @@ func Stage(tool *cwl.CommandLineTool, inputs map[string]any, workDir string, opt
 		return nil, err
 	}
 
+	// Items of a listing written as an array are the tool document's own.
+	_, toolDoc := listingRaw.([]any)
 	for _, item := range listing {
 		if item == nil {
 			continue
 		}
-		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname, policy)
+		mounts, err := stageIWDItem(item, inputs, workDir, evaluator, opts.CWLDir, stagedPaths, opts.LiteralDir, opts.CopyForContainer, opts.InplaceUpdate, allowAbsoluteEntryname, policy, toolDoc)
 		if err != nil {
 			return nil, err
 		}

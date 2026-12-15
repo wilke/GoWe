@@ -10,8 +10,8 @@ import (
 
 // With StageOptions.LiteralDir, a file literal in the listing is materialized
 // below that directory (job-private) instead of the shared
-// $TMPDIR/cwl-literals; the staged entry (a symlink for host execution)
-// resolves there.
+// $TMPDIR/cwl-literals; the staged entry (a symlink for host execution with
+// trusted sources) resolves there.
 func TestStageFileLiteralUsesLiteralDir(t *testing.T) {
 	tool := func(contents string) *cwl.CommandLineTool {
 		return &cwl.CommandLineTool{Requirements: map[string]any{
@@ -22,7 +22,7 @@ func TestStageFileLiteralUsesLiteralDir(t *testing.T) {
 	}
 	for _, contents := range []string{"A", "B"} {
 		workDir, litDir := t.TempDir(), t.TempDir()
-		if _, err := Stage(tool(contents), map[string]any{}, workDir, StageOptions{LiteralDir: litDir}); err != nil {
+		if _, err := Stage(tool(contents), map[string]any{}, workDir, StageOptions{LiteralDir: litDir, TrustSources: true}); err != nil {
 			t.Fatalf("Stage: %v", err)
 		}
 		staged := filepath.Join(workDir, "lit.txt")

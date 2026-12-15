@@ -56,18 +56,25 @@ func resolveIWDListing(listingRaw any, inputs map[string]any, evaluator *cwlexpr
 // Returns ContainerMounts for items with absolute entryname paths.
 // allowAbsoluteEntryname controls whether absolute paths in entryname are permitted.
 // inplaceUpdate: if true, writable entries are symlinked instead of copied (InplaceUpdateRequirement).
-func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy) ([]ContainerMount, error) {
+// toolDoc marks an item written in the tool document's listing (not the
+// result of a listing expression).
+func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cwlexpr.Evaluator, cwlDir string, stagedPaths map[string]string, literalDir string, copyForContainer bool, inplaceUpdate bool, allowAbsoluteEntryname bool, policy *sourcePolicy, toolDoc bool) ([]ContainerMount, error) {
 	switch v := item.(type) {
 	case map[string]any:
 		// Check if this is a File or Directory object (has "class" field).
+		// A File or Directory written in the tool document (toolDoc) is no input of
+		// the job: on a confined run it is copied into the working
+		// directory (as a writable entry is), so that outputs naming it stay
+		// inside the task's directories.
 		if class, ok := v["class"].(string); ok {
+			copyLiteral := toolDoc && !policy.trusted()
 			switch class {
 			case "File":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDFile(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDFile(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			case "Directory":
 				resolveIWDObjectPaths(v, cwlDir)
-				return stageIWDDirectory(v, "", false, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+				return stageIWDDirectory(v, "", copyLiteral, workDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
 			}
 		}
 		// Otherwise treat as Dirent.
@@ -80,7 +87,7 @@ func stageIWDItem(item any, inputs map[string]any, workDir string, evaluator *cw
 			if sub == nil {
 				continue
 			}
-			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy)
+			subMounts, err := stageIWDItem(sub, inputs, workDir, evaluator, cwlDir, stagedPaths, literalDir, copyForContainer, inplaceUpdate, allowAbsoluteEntryname, policy, toolDoc)
 			if err != nil {
 				return nil, err
 			}
