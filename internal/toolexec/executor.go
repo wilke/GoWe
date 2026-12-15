@@ -151,7 +151,9 @@ type Options struct {
 
 	// InputRoots, when set (NewInputRoots), confines the input files and
 	// directories bind-mounted into a container: each must pass
-	// CheckInputPath. Empty: no allow-list.
+	// CheckInputPath. It also narrows the task scope (stdin, outputs): an
+	// input that fails CheckInputPath is not part of it. Empty: no
+	// allow-list.
 	InputRoots []string
 
 	// SecretEnvVars are environment variables injected into containers.
@@ -238,7 +240,11 @@ func (e *Executor) Execute(ctx context.Context, opts *Options) (*Result, error) 
 		e.SnapshotSymlinks(opts.WorkDir)
 	}
 	if !opts.TrustPaths {
-		e.scope = iwdr.NewTaskScope(opts.WorkDir, opts.Inputs)
+		var check func(string) error
+		if len(opts.InputRoots) > 0 {
+			check = func(p string) error { return CheckInputPath(p, opts.InputRoots) }
+		}
+		e.scope = iwdr.NewTaskScope(opts.WorkDir, opts.Inputs, check)
 	}
 	if opts.Service != nil && opts.Mode != ModeApptainer {
 		return nil, fmt.Errorf("a service runs only in an Apptainer container")

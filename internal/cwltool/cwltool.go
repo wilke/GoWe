@@ -487,6 +487,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			SecretEnvVars:   cfg.SecretEnvVars,
 			EnvVars:         cfg.EnvVars,
 			MaskSecrets:     cfg.SecretValues,
+			InputRoots:      cfg.InputRoots,
 
 			InheritHostEnv: cfg.InheritHostEnv,
 			PreserveEnv:    cfg.PreserveEnv,

@@ -458,3 +458,73 @@ func TestExecute_LocationRewrittenFromPath(t *testing.T) {
 		t.Fatalf("location = %v, want %s", o["location"], want)
 	}
 }
+
+// TestExecute_StdinConfinedToInputRoots: with input roots (a worker with
+// --input-root) stdin is opened only inside the task's directories or an
+// input that lies below a root. A listing entry of an input Directory is an
+// input of the job, but one that links outside the roots (listings are
+// filled in after the input-root check of the job) must not let stdin read
+// the link's target.
+func TestExecute_StdinConfinedToInputRoots(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	root := t.TempDir()
+	ext := t.TempDir()
+	extFile := filepath.Join(ext, "secret.txt")
+	inFile := filepath.Join(root, "in.txt")
+	for _, f := range []string{extFile, inFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(root, "d")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "lnk")
+	if err := os.Symlink(extFile, link); err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]any{
+		"f": map[string]any{"class": "File", "path": inFile, "location": "file://" + inFile},
+		"d": map[string]any{"class": "Directory", "path": dir, "location": "file://" + dir,
+			"listing": []any{map[string]any{"class": "File", "path": link, "location": "file://" + link}}},
+		"outside": map[string]any{"class": "File", "path": extFile, "location": "file://" + extFile},
+	}
+	tests := []struct {
+		name, stdin string
+		wantErr     bool
+	}{
+		{"input below a root", inFile, false},
+		{"listing entry linking outside the roots", link, true},
+		{"input outside the roots", extFile, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := filepath.Join(t.TempDir(), "task")
+			if err := os.MkdirAll(workDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			opts := &Options{
+				Tool:       &cwl.CommandLineTool{Outputs: map[string]cwl.ToolOutputParam{}},
+				Command:    &cmdline.BuildResult{Command: []string{"sh", "-c", "cat > /dev/null"}, Stdin: tc.stdin},
+				Inputs:     inputs,
+				WorkDir:    workDir,
+				OutDir:     workDir,
+				Mode:       ModeLocal,
+				InputRoots: NewInputRoots(root),
+			}
+			_, err := NewExecutor(slog.New(slog.NewTextHandler(io.Discard, nil))).Execute(context.Background(), opts)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "resolves outside") {
+				t.Fatalf("Execute error = %v, want stdin refused", err)
+			}
+		})
+	}
+}

@@ -47,8 +47,17 @@ func newSourcePolicy(opts StageOptions, workDir string, inputs map[string]any) *
 			p.taskRoots = append(p.taskRoots, filepath.Join(parent, filepath.Base(r)))
 		}
 	}
+	var inputPaths []string
 	for _, in := range inputs {
-		collectInputPaths(in, &p.inputRoots)
+		collectInputPaths(in, &inputPaths)
+	}
+	// With a source check (the worker's input roots), an input path that
+	// fails it is no input root: listings are filled in after the job's
+	// input-root check, and an entry may link outside the roots.
+	for _, ip := range inputPaths {
+		if p.check == nil || p.check(ip) == nil {
+			p.inputRoots = append(p.inputRoots, ip)
+		}
 	}
 	p.inputRoots = outermost(p.inputRoots)
 	return p
@@ -283,8 +292,10 @@ func LocalDest(dir, name, what string) (string, error) {
 type TaskScope struct{ p *sourcePolicy }
 
 // NewTaskScope builds the scope of the task run in workDir with inputs.
-func NewTaskScope(workDir string, inputs map[string]any) *TaskScope {
-	return &TaskScope{p: newSourcePolicy(StageOptions{}, workDir, inputs)}
+// check, when set (the worker's input roots), is applied to the real path
+// of every input: one that fails it is not part of the scope.
+func NewTaskScope(workDir string, inputs map[string]any, check func(string) error) *TaskScope {
+	return &TaskScope{p: newSourcePolicy(StageOptions{CheckSource: check}, workDir, inputs)}
 }
 
 // Outside reports whether p resolves (symlinks followed) to a real path that

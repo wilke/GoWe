@@ -23,7 +23,7 @@ func inputScope(taskDir string, paths ...string) *iwdr.TaskScope {
 	for i, p := range paths {
 		job[string(rune('a'+i))] = map[string]any{"class": "File", "path": p}
 	}
-	return iwdr.NewTaskScope(taskDir, job)
+	return iwdr.NewTaskScope(taskDir, job, nil)
 }
 
 func quietWorker(t *testing.T) *Worker {

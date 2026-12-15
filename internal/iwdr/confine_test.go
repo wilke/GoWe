@@ -293,7 +293,7 @@ func TestTaskScopeOutside_DotDotThroughLink(t *testing.T) {
 	if err := os.Symlink(filepath.Join(base, "sub"), filepath.Join(workDir, "lnk")); err != nil {
 		t.Fatal(err)
 	}
-	scope := NewTaskScope(workDir, map[string]any{})
+	scope := NewTaskScope(workDir, map[string]any{}, nil)
 	p := workDir + "/lnk/../" + filepath.Base(victim)
 	if !scope.Outside(p) {
 		t.Errorf("Outside(%q) = false", p)
@@ -311,7 +311,7 @@ func TestTaskScopeOutside_DotDotThroughLink(t *testing.T) {
 // missing one does not.
 func TestTaskScopeOutside_Unresolved(t *testing.T) {
 	_, workDir, _ := fakeTask(t)
-	scope := NewTaskScope(workDir, map[string]any{})
+	scope := NewTaskScope(workDir, map[string]any{}, nil)
 	dangling := filepath.Join(workDir, "dangling")
 	if err := os.Symlink(filepath.Join(workDir, "missing"), dangling); err != nil {
 		t.Fatal(err)
