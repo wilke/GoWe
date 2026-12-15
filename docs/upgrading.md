@@ -53,8 +53,14 @@ below cover the exceptions.
   container added to those tools or a worker group whose workers opt in with `--allow-host-tools`.
 - **Behaviour change**: on workers and in the server's host executors a task fails when one of its collected outputs
   (or its `stdin`) resolves outside the task's directories and the job's inputs, or is a link that does not resolve
-  (dangling). A `File` or `Directory` written in the tool's own `InitialWorkDirRequirement` listing is copied into the
-  working directory there (it was linked), so outputs naming it are collected; `cwl-runner` still links it.
+  (dangling). A `File` or `Directory` written in the tool's own `InitialWorkDirRequirement` listing is now copied into
+  the working directory there also when the tool runs on the host (container runs already copied it; host runs linked
+  it), so outputs naming it are collected; `cwl-runner` still links it on the host. These copies are bounded per task
+  (100,000 entries, 1 GiB), and any `InitialWorkDirRequirement` directory copy whose source contains its destination
+  or the task's working directory is refused.
+- **Behaviour change**: a staged `InitialWorkDirRequirement` link (and the path checked for it) for a source written
+  as a link followed by `..` now leads to the file the system opens for that path (the link is followed before `..`),
+  not to the lexically shortened path; this holds on every worker and host executor, with or without `--input-root`.
 - **Behaviour change**: all web UI sessions end at the upgrade: sessions are now stored by a hash of their id with the
   token encrypted, and start-up deletes those stored in the earlier form, so every signed-in user signs in again.
 - **Behaviour change**: a web UI sign-in needs the token-encryption key (`GOWE_TOKEN_KEY` or `--token-key-file`);
