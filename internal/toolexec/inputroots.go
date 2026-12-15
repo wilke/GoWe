@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/me/gowe/internal/iwdr"
 	"github.com/me/gowe/pkg/cwl"
 )
 
@@ -104,28 +105,41 @@ func checkLocalValue(inputID string, v any, roots []string, baseDir string, file
 				if s == "" || strings.HasPrefix(s, "_:") { // literal: written by the worker
 					continue
 				}
-				p := s
+				paths := []string{s}
 				if key == "location" {
-					var scheme string
-					if scheme, p = cwl.ParseLocationScheme(s); scheme != cwl.SchemeFile && scheme != "" {
+					scheme, _ := cwl.ParseLocationScheme(s)
+					if scheme != cwl.SchemeFile && scheme != "" {
 						continue
 					}
-				}
-				if p == "" {
-					continue
-				}
-				if !filepath.IsAbs(p) {
-					if requireAbs {
-						return fmt.Errorf("input %s: local %s %q is not absolute (a worker with --input-root accepts only absolute local paths)", inputID, key, s)
+					loc := s
+					if scheme == cwl.SchemeFile { // the scheme in any case
+						loc = "file://" + s[len("file://"):]
 					}
-					if baseDir != "" {
-						p = filepath.Join(baseDir, p)
-					} else if abs, err := filepath.Abs(p); err == nil {
-						p = abs
+					// Every local form a reader may take (percent-decoded
+					// and as written, file://localhost), as the task scope
+					// and output checks derive them; another host is refused.
+					var err error
+					if paths, err = iwdr.LocationPaths(loc); err != nil {
+						return fmt.Errorf("input %s: %w", inputID, err)
 					}
 				}
-				if err := CheckInputPath(p, roots); err != nil {
-					return fmt.Errorf("input %s: %w", inputID, err)
+				for _, p := range paths {
+					if p == "" {
+						continue
+					}
+					if !filepath.IsAbs(p) {
+						if requireAbs {
+							return fmt.Errorf("input %s: local %s %q is not absolute (a worker with --input-root accepts only absolute local paths)", inputID, key, s)
+						}
+						if baseDir != "" {
+							p = filepath.Join(baseDir, p)
+						} else if abs, err := filepath.Abs(p); err == nil {
+							p = abs
+						}
+					}
+					if err := CheckInputPath(p, roots); err != nil {
+						return fmt.Errorf("input %s: %w", inputID, err)
+					}
 				}
 			}
 		}

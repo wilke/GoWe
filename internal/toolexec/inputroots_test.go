@@ -133,6 +133,12 @@ func TestCheckLocalInputs(t *testing.T) {
 		{"record field outside", map[string]any{"r": []any{map[string]any{"class": "Directory", "path": outside}}}, false},
 		{"relative path below base", map[string]any{"class": "File", "path": "a.txt"}, true},
 		{"relative path leaving base", map[string]any{"class": "File", "path": "../" + filepath.Base(outside) + "/b.txt"}, false},
+		// Locations are read in every local form iwdr.LocationPaths gives
+		// (the task scope and output checks use the same forms).
+		{"percent-encoded .. leaving the root", map[string]any{"class": "File",
+			"location": "file://" + root + "/%2E%2E/" + filepath.Base(outside) + "/b.txt"}, filepath.Dir(root) != filepath.Dir(outside)},
+		{"file://localhost inside", map[string]any{"class": "File", "location": "file://localhost" + in}, true},
+		{"FILE:// in upper case outside", map[string]any{"class": "File", "location": "FILE://" + out}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
