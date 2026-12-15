@@ -4,6 +4,7 @@ package toolexec
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,6 +124,58 @@ func TestContainerLaunch_InputOutsideRootsRefused(t *testing.T) {
 	})
 	if !strings.Contains(strings.Join(args, " "), "destination="+inside) {
 		t.Errorf("input below the roots not mounted: %q", args)
+	}
+}
+
+// Per-process entries (/proc, /dev/fd, /dev/std*) mean something else to the
+// container runtime a path is handed to: refused with roots, lexically and
+// on the way, existing or not. A missing path must also be below a root by
+// its lexical form.
+func TestCheckInputPath_ProcessSpecificAndLexical(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{root, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := filepath.Join(root, "in.txt")
+	if err := os.WriteFile(in, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/proc/self/cwd", filepath.Join(root, "proclink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(outside, "toroot")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	t.Chdir(root)
+	roots := NewInputRoots(root)
+	for name, p := range map[string]string{
+		"proc cwd, missing leaf":                         "/proc/self/cwd/missing.txt",
+		"proc cwd, existing leaf":                        "/proc/self/cwd/in.txt",
+		"proc fd naming a file in a root":                fmt.Sprintf("/proc/self/fd/%d", f.Fd()),
+		"dev fd":                                         fmt.Sprintf("/dev/fd/%d", f.Fd()),
+		"dev stdin":                                      "/dev/stdin",
+		"link in a root to proc, missing":                filepath.Join(root, "proclink", "missing.txt"),
+		"link in a root to proc, existing":               filepath.Join(root, "proclink", "in.txt"),
+		"missing, resolved inside but lexically outside": filepath.Join(outside, "toroot", "missing.txt"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckInputPath(p, roots); !errors.Is(err, ErrInputOutsideRoots) {
+				t.Fatalf("CheckInputPath(%s) = %v, want the input-root refusal", p, err)
+			}
+		})
+	}
+	// Existing through a link outside into a root: judged by its real path.
+	if err := CheckInputPath(filepath.Join(outside, "toroot", "in.txt"), roots); err != nil {
+		t.Errorf("existing file reached through a link into a root: %v", err)
 	}
 }
 

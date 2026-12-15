@@ -45,68 +45,156 @@ func NewInputRoots(dirs ...string) []string {
 // path is taken in the current directory). Its real path must be below a
 // root. A path that does not exist is judged by the real path of its deepest
 // existing ancestor joined with the remaining elements, none of which may be
-// ".."; an existing entry on the way that does not resolve (a dangling link)
-// is refused. The caller must open exactly the string it checked. A path
-// refused gets an error wrapping ErrInputOutsideRoots that names the path and
-// the --input-root flag; any other failure to resolve it (such as a
-// permission error) is reported as such.
+// ".."; it is accepted only when its lexical form (cleaned) is below a root
+// as well. An existing entry on the way that does not resolve (a dangling
+// link) is refused, and so is a path that names, lexically or on the way
+// while it is resolved, a per-process file system entry (/proc, /dev/fd,
+// /dev/stdin, /dev/stdout, /dev/stderr): it means something else to the
+// container runtime the path is handed to. The caller must open exactly the
+// string it checked. A path refused gets an error wrapping
+// ErrInputOutsideRoots that names the path and the --input-root flag; any
+// other failure to resolve it (such as a permission error) is reported as
+// such.
 func CheckInputPath(path string, roots []string) error {
 	if len(roots) == 0 {
 		return nil
 	}
-	real, err := resolveInputPath(path)
+	abs, err := absNoClean(path)
+	if err != nil {
+		return fmt.Errorf("local path %s cannot be checked against the worker's input roots: %w", path, err)
+	}
+	lexical := filepath.Clean(abs)
+	if processSpecific(lexical) {
+		err = errProcessSpecific
+	}
+	var real string
+	var missing bool
+	if err == nil {
+		real, missing, err = resolveInputPath(abs)
+	}
 	switch {
-	case errors.Is(err, errDotDotAfterMissing) || errors.Is(err, errDangling):
+	case errors.Is(err, errDotDotAfterMissing) || errors.Is(err, errDangling) || errors.Is(err, errProcessSpecific):
 		return fmt.Errorf("local path %s is taken as %w: %v (the worker operator can allow its directory with --input-root)", path, ErrInputOutsideRoots, err)
 	case err != nil:
 		return fmt.Errorf("local path %s cannot be checked against the worker's input roots: %w", path, err)
-	case belowRoot(real, roots):
+	case belowRoot(real, roots) && (!missing || belowRoot(lexical, roots)):
 		return nil
 	}
 	return fmt.Errorf("local path %s is %w (the worker operator can allow its directory with --input-root)", path, ErrInputOutsideRoots)
 }
 
 // resolveInputPath errors for a path that cannot be judged: a ".." element
-// after a missing one (where it leads depends on what is created later), and
-// an existing entry on the way that does not resolve.
+// after a missing one (where it leads depends on what is created later), an
+// existing entry on the way that does not resolve, and a per-process entry
+// (processSpecific) on the way.
 var (
 	errDotDotAfterMissing = errors.New(`".." follows an element that does not exist`)
 	errDangling           = errors.New("an entry on the path does not resolve (a dangling link)")
+	errProcessSpecific    = errors.New("it names a per-process entry (/proc, /dev/fd, /dev/stdin, /dev/stdout, /dev/stderr)")
 )
 
-// resolveInputPath returns the path CheckInputPath judges for p: its real
-// path, or for a missing p the real path of its deepest existing ancestor
-// joined with the remaining elements.
-func resolveInputPath(p string) (string, error) {
-	sep := string(filepath.Separator)
-	if !filepath.IsAbs(p) {
-		wd, err := os.Getwd()
+// processSpecific reports whether the clean absolute path p is, or lies
+// below, a file system entry whose meaning depends on the process that
+// resolves it.
+func processSpecific(p string) bool {
+	for _, prefix := range []string{"/proc", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"} {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// absNoClean returns p made absolute without lexical cleaning.
+func absNoClean(p string) (string, error) {
+	if filepath.IsAbs(p) {
+		return p, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + p, nil
+}
+
+// maxLinkHops bounds the symbolic links followed while resolving one path.
+const maxLinkHops = 255
+
+// realPathChecked resolves the absolute path p as the kernel does (like
+// filepath.EvalSymlinks) and fails with errProcessSpecific when any
+// directory or entry reached on the way, link targets included, is a
+// per-process entry (processSpecific).
+func realPathChecked(p string) (string, error) {
+	rest := strings.Split(p, "/")
+	dest := "/"
+	hops := 0
+	for len(rest) > 0 {
+		comp := rest[0]
+		rest = rest[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			dest = filepath.Dir(dest)
+			continue
+		}
+		next := filepath.Join(dest, comp)
+		if processSpecific(next) {
+			return "", errProcessSpecific
+		}
+		fi, err := os.Lstat(next)
 		if err != nil {
 			return "", err
 		}
-		p = wd + sep + p
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			if len(rest) > 0 && !fi.IsDir() {
+				return "", &fs.PathError{Op: "lstat", Path: next, Err: syscall.ENOTDIR}
+			}
+			dest = next
+			continue
+		}
+		if hops++; hops > maxLinkHops {
+			return "", &fs.PathError{Op: "lstat", Path: next, Err: syscall.ELOOP}
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			dest = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
 	}
+	return dest, nil
+}
+
+// resolveInputPath returns the path CheckInputPath judges for the absolute
+// path p: its real path (missing false), or for a missing p the real path of
+// its deepest existing ancestor joined with the remaining elements (missing
+// true).
+func resolveInputPath(p string) (string, bool, error) {
+	sep := string(filepath.Separator)
 	var rest []string // missing elements, outermost first
 	for {
-		real, err := filepath.EvalSymlinks(p)
+		real, err := realPathChecked(p)
 		if err == nil {
 			for _, e := range rest {
 				if e == ".." {
-					return "", errDotDotAfterMissing
+					return "", false, errDotDotAfterMissing
 				}
 			}
-			return filepath.Join(append([]string{real}, rest...)...), nil
+			return filepath.Join(append([]string{real}, rest...)...), len(rest) > 0, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			return "", err
+			return "", false, err
 		}
 		if _, lerr := os.Lstat(p); lerr == nil {
-			return "", errDangling
+			return "", false, errDangling
 		}
 		trimmed := strings.TrimRight(p, sep)
 		i := strings.LastIndex(trimmed, sep)
 		if trimmed == "" || i < 0 {
-			return "", err
+			return "", false, err
 		}
 		if e := trimmed[i+1:]; e != "" && e != "." {
 			rest = append([]string{e}, rest...)
