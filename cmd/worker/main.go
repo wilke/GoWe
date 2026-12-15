@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/logging"
 	"github.com/me/gowe/internal/worker"
 	"github.com/me/gowe/pkg/model"
@@ -44,6 +45,7 @@ func main() {
 	flag.StringVar(&cfg.WorkDir, "workdir", "", "Local working directory (default: $TMPDIR/gowe-worker)")
 	flag.StringVar(&cfg.StageOut, "stage-out", "local", "Output staging mode (local, file:///path, http://..., s3://bucket; shock:// is refused: Shock uploads follow a submission's output_destination)")
 	flag.DurationVar(&cfg.Poll, "poll", 5*time.Second, "Poll interval")
+	expressionTimeout := flag.Duration("expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 	flag.BoolVar(&cfg.KeepTaskDirs, "keep-task-dirs", false, "Retain task working directories after successful completion (failed tasks are always kept)")
 	flag.DurationVar(&cfg.KeptTaskDirTTL, "kept-task-dir-ttl", 0, "Remove kept task directories (failed, cancelled, debug, --keep-task-dirs, earlier attempts) whose <dir>.kept marker is older than this, checked at start-up and hourly (0 = never; otherwise at least 1h, e.g. 720h)")
 
@@ -189,6 +191,10 @@ func main() {
 	}
 
 	logger := logging.NewLogger(logging.ParseLevel(*logLevel), *logFormat)
+	cwlexpr.SetTimeLimit(*expressionTimeout)
+	if *expressionTimeout <= 0 {
+		logger.Warn("CWL expression time limit disabled (--expression-timeout)")
+	}
 
 	// Resolve the worker key (file or env only; argv is refused).
 	workerKeyOnArgv, shockTokenOnArgv := false, false

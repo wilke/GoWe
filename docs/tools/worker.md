@@ -41,6 +41,7 @@ gowe-worker [flags]
 | `--workdir` | `$TMPDIR/gowe-worker` | Local working directory for task execution |
 | `--stage-out` | `local` | Output staging mode (local, file://, http://, https://) |
 | `--poll` | `5s` | Poll interval for checking new tasks |
+| `--expression-timeout` | `30s` | Wall-clock time limit for one CWL JavaScript expression evaluation (`expressionLib` included); an evaluation over it fails the task, like any expression error. `0` = no limit. See [CWL-Specs §3.9.7](../CWL-Specs.md#397-evaluation-limits) |
 | `--stage-mode` | `copy` | File staging mode (`copy`, `symlink`, `reference`) |
 | `--keep-task-dirs` | `false` | Retain task working directories after successful completion (failed tasks are always kept) |
 | `--kept-task-dir-ttl` | `0` | Remove kept task directories (failed, cancelled, `--debug`, `--keep-task-dirs`, `.attempt-N`) whose `<dir>.kept` marker is older than this, at start-up and hourly. `0` never removes them; otherwise at least `1h` (e.g. `720h`). See [Removing kept directories](#removing-kept-directories) |

@@ -20,6 +20,7 @@ import (
 
 	"github.com/me/gowe/internal/bvbrc"
 	"github.com/me/gowe/internal/config"
+	"github.com/me/gowe/internal/cwlexpr"
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/dbconfig"
 	"github.com/me/gowe/internal/executor"
@@ -62,6 +63,7 @@ func main() {
 
 	// Scheduler options
 	schedulerPoll := flag.Duration("scheduler-poll", 2*time.Second, "Scheduler poll interval")
+	expressionTimeout := flag.Duration("expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 	workspaceStaging := flag.String("workspace-staging", "", "Workspace staging mode: 'server' (pre/post-stage ws:// on server) or empty (passthrough to workers)")
 	wsStagingURL := flag.String("workspace-url", "", "BV-BRC Workspace service URL for server-side staging and the web UI workspace browser (default: production)")
 	var referenceDirFlags listFlag
@@ -135,6 +137,10 @@ func main() {
 	}
 
 	logger := logging.NewLogger(logging.ParseLevel(cfg.LogLevel), cfg.LogFormat)
+	cwlexpr.SetTimeLimit(*expressionTimeout)
+	if *expressionTimeout <= 0 {
+		logger.Warn("CWL expression time limit disabled (--expression-timeout): an endless expression blocks the scheduler")
+	}
 
 	// Validate TLS flags: cert and key must be provided together.
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
