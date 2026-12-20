@@ -268,6 +268,13 @@ type RuntimeHints struct {
 	// scheduler from the step hints; such a task gets MaxRetries 0. Metadata;
 	// survives ScrubSecrets.
 	Service *ServiceSpec `json:"service,omitempty"`
+
+	// Image is the tool's container image stored as a Shock node, built and
+	// checked by the scheduler at dispatch from the final merged tool
+	// (DockerRequirement.dockerPull "shock://..." + gowe:Image). Such a task
+	// runs only on the worker executor and is checked out only by a worker
+	// that can fetch from Image.Host. Metadata; survives ScrubSecrets.
+	Image *ImageSpec `json:"image,omitempty"`
 }
 
 // StagerOverrides allows per-task stager customization.

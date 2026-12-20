@@ -80,6 +80,14 @@ type Worker struct {
 	// CheckoutTask offers a worker with false only tasks that name a
 	// container image.
 	HostTools *bool `json:"host_tools,omitempty"`
+	// ArtifactFetch is declared at registration: whether the worker can
+	// fetch a container image stored as a Shock node. nil means not
+	// reported (an older worker): it cannot. See CanFetchImageFrom.
+	ArtifactFetch *bool `json:"artifact_fetch,omitempty"`
+	// ShockHosts are the Shock hosts (normalised, staging.NormalizeShockHost)
+	// the worker may fetch from, as it registered them (its --shock-host
+	// list); nil = not reported.
+	ShockHosts []string `json:"shock_hosts,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,

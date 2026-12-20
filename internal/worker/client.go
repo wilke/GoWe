@@ -125,6 +125,14 @@ type RegisterOptions struct {
 	// HostTools declares whether the worker runs tools without a container
 	// on its host (--allow-host-tools); always sent.
 	HostTools bool
+	// ArtifactFetch declares that the worker can fetch a container image
+	// stored as a Shock node; false is not sent. No worker sets it yet: the
+	// fetch itself comes in a later release.
+	ArtifactFetch bool
+	// ShockHosts are the Shock hosts the worker may fetch from (its
+	// --shock-host list); nil or empty is not sent. Unset, like
+	// ArtifactFetch.
+	ShockHosts []string
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -195,6 +203,12 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 			reg["gpu_share"] = true
 		}
 		reg["host_tools"] = opts[0].HostTools
+		if opts[0].ArtifactFetch {
+			reg["artifact_fetch"] = true
+		}
+		if len(opts[0].ShockHosts) > 0 {
+			reg["shock_hosts"] = opts[0].ShockHosts
+		}
 	}
 	body, err := json.Marshal(reg)
 	if err != nil {

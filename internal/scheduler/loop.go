@@ -287,6 +287,7 @@ type taskRequirementKey struct {
 	Cores       int    // RuntimeHints.Cores (0 = none)
 	RamMB       int64  // RuntimeHints.RamMB (0 = none)
 	HostTool    bool   // runs without a container (needsHostTools)
+	ImageHost   string // RuntimeHints.Image.Host ("" = no Shock image)
 }
 
 // stuckTracker tracks per-requirement-key progress of QUEUED tasks.
@@ -998,8 +999,39 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		hinter.apply(tmpTask)
 	}
 
+	// A Shock image (DockerRequirement.dockerPull shock://... + gowe:Image)
+	// is read from the final merged tool, after the workflow, step and job
+	// requirements were merged into it: any inconsistency fails the step
+	// before a task exists. Every task of the step gets it (scatter
+	// iterations clone the template's hints).
+	if populateErr == nil && tmpTask.Tool != nil && !isSubWorkflow(tmpTask.Tool) && !isExpressionTool(tmpTask.Tool) {
+		image, err := toolShockImage(tmpTask.Tool)
+		if err != nil {
+			return l.failStepShockImage(ctx, si, sub, err.Error())
+		}
+		if image != nil {
+			if tmpTask.RuntimeHints == nil {
+				tmpTask.RuntimeHints = &model.RuntimeHints{}
+			}
+			tmpTask.RuntimeHints.Image = image
+		}
+	}
+
 	// Determine executor type.
 	execType := l.determineExecutorType(step, sub)
+
+	// A step whose tool runs a Shock image runs only on the worker
+	// executor, like a service step: only a worker fetches the image. A
+	// server that forces another executor, or an executor hint other than
+	// worker / container, fails the step before any task exists; otherwise
+	// the executor IS worker, whatever the online workers (the task waits
+	// QUEUED for a worker that can fetch from the image's host).
+	if hasShockImage(tmpTask) {
+		if reason := shockImageExecutorRefusal(l.config.ForceExecutor, step.Hints); reason != "" {
+			return l.failStepShockImage(ctx, si, sub, reason)
+		}
+		execType = model.ExecutorTypeWorker
+	}
 
 	// A service step (gowe:Service) runs only on the worker executor: never
 	// inside the scheduler tick on the server host (local), nor anywhere
@@ -1055,9 +1087,11 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// Pre-flight check: if executor is "worker", verify a capable worker exists.
 	// Not for a service step: its task waits in the queue until a
 	// service-mode worker of its group takes it, which the preflight's
-	// capacity (ordinary workers only) cannot tell.
+	// capacity (ordinary workers only) cannot tell. Nor for a step with a
+	// Shock image: its task waits, as a service's does, for a worker that
+	// can fetch from the image's host.
 	if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 &&
-		(step.Hints == nil || step.Hints.Service == nil) {
+		(step.Hints == nil || step.Hints.Service == nil) && !hasShockImage(tmpTask) {
 		caps := l.workerCapabilities()
 		var req cwltool.ResourceRequest
 		if len(step.Scatter) == 0 && tmpTask.RuntimeHints != nil {
@@ -1289,6 +1323,54 @@ func serviceExecutorRefusal(force string, hint model.ExecutorType) string {
 	return fmt.Sprintf("a service step runs only on the worker executor; its gowe:Execution.executor is %q", hint)
 }
 
+// toolShockImage returns the Shock image of a final merged tool document
+// (parser.ImageSpecFromDocument on its hints and requirements), nil when it
+// has none.
+func toolShockImage(tool map[string]any) (*model.ImageSpec, error) {
+	hints, _ := tool["hints"].(map[string]any)
+	reqs, _ := tool["requirements"].(map[string]any)
+	return parser.ImageSpecFromDocument(hints, reqs)
+}
+
+// hasShockImage reports whether task (a template or a task) runs a Shock
+// image (RuntimeHints.Image).
+func hasShockImage(task *model.Task) bool {
+	return task.RuntimeHints != nil && task.RuntimeHints.Image != nil
+}
+
+// shockImageExecutorRefusal is the reason a step with a Shock image cannot
+// run: the server forces an executor other than worker, or the step's
+// gowe:Execution.executor names one other than worker / container. ""
+// when it may run (on the worker executor).
+func shockImageExecutorRefusal(force string, hints *model.StepHints) string {
+	if force != "" && model.ExecutorType(force) != model.ExecutorTypeWorker {
+		return fmt.Sprintf("a step whose image is a Shock node runs only on the worker executor; the server forces executor %q (--force-executor)", force)
+	}
+	if hints == nil {
+		return ""
+	}
+	switch hints.ExecutorType {
+	case "", model.ExecutorTypeWorker, model.ExecutorTypeContainer:
+		return ""
+	}
+	return fmt.Sprintf("a step whose image is a Shock node runs only on the worker executor; its gowe:Execution.executor is %q", hints.ExecutorType)
+}
+
+// failStepShockImage fails si because of its tool's Shock image: an
+// inconsistent image declaration of the merged tool, or an executor other
+// than worker. Same mechanism as failStepServiceExecutor: FAILED with the
+// reason, no task created.
+func (l *Loop) failStepShockImage(ctx context.Context, si *model.StepInstance, sub *model.Submission, reason string) error {
+	delete(l.deferredSteps, si.ID)
+	now := time.Now().UTC()
+	si.State = model.StepStateFailed
+	si.Error = reason
+	si.CompletedAt = &now
+	l.logger.Warn("step failed: Shock image",
+		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID, "reason", reason)
+	return l.updateStepInstance(ctx, si)
+}
+
 // failStepServiceExecutor fails si because it is a service step that would
 // not run on the worker executor (serviceExecutorRefusal gives reason). Same
 // mechanism as failStepGroupDenied: FAILED with the reason, no task created;
@@ -1474,7 +1556,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 	var reqs []cwltool.ResourceRequest
 	if !isExprTool {
 		reqs = hinter.evaluateAll(combinations)
-		if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 {
+		if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 && !hasShockImage(tmpTask) {
 			caps := l.workerCapabilities()
 			for i, req := range reqs {
 				if req.Cores == 0 && req.RamMB == 0 {
@@ -2250,6 +2332,9 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 //   - Host tools: hostTool (a task that runs without a container,
 //     needsHostTools) needs a worker that did not register host_tools false
 //     (CheckoutTask's rule; an older worker that reported nothing counts)
+//   - Shock image: a task with RuntimeHints.Image needs a worker that can
+//     fetch from the image's host (model.Worker.CanFetchImageFrom,
+//     CheckoutTask's rule)
 //
 // DockerRequirement (DockerImage) is NOT checked here because CWL treats it as
 // a hint — workers without container runtimes can still execute tools bare.
@@ -2279,12 +2364,22 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 		wantCores, wantRam = hints.Cores, hints.RamMB
 	}
 
+	wantImageHost := ""
+	if hints != nil && hints.Image != nil {
+		wantImageHost = hints.Image.Host
+	}
+	wantImage := hints != nil && hints.Image != nil
+
 	// Fast path: no constraints beyond "any worker".
-	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool {
+	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage {
 		return true, ""
 	}
 
 	for _, w := range caps.Workers {
+		// Check the Shock image: only a worker that can fetch from its host.
+		if wantImage && !w.CanFetchImageFrom(wantImageHost) {
+			continue
+		}
 		// Check host tools: a worker that declared it runs no tool on its
 		// host takes only tasks that run in a container.
 		if hostTool && !runsHostTools(w) {
@@ -2394,6 +2489,26 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 			}
 			reasons = append(reasons, fmt.Sprintf("no worker %s runs tools without a container: the tool declares no DockerRequirement, "+
 				"so it needs a worker started with --allow-host-tools", where))
+		}
+	}
+	if wantImage {
+		canFetch := false
+		for _, w := range caps.Workers {
+			wGroup := w.Group
+			if wGroup == "" {
+				wGroup = "default"
+			}
+			if w.CanFetchImageFrom(wantImageHost) && (wantGroup == "" || wGroup == wantGroup) {
+				canFetch = true
+				break
+			}
+		}
+		if !canFetch {
+			where := "online"
+			if wantGroup != "" {
+				where = fmt.Sprintf("online in group %q", wantGroup)
+			}
+			reasons = append(reasons, fmt.Sprintf("no worker %s can fetch a container image from Shock host %q", where, wantImageHost))
 		}
 	}
 	if len(reasons) == 0 {
@@ -3358,7 +3473,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost,
 				"stale_ticks", l.stuck.staleTicks[key],
 				"threshold", l.config.StuckTaskThreshold)
 		}
@@ -3372,14 +3487,14 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost,
 				"stale_ticks", l.stuck.staleTicks[key])
 		} else {
 			l.logger.Warn("stuck tasks: queued but not being picked up",
 				"count", count,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost,
 				"stale_ticks", l.stuck.staleTicks[key])
 		}
 
@@ -3451,6 +3566,9 @@ func requirementKeyForTask(task *model.Task) taskRequirementKey {
 	key := taskRequirementKey{HostTool: needsHostTools(task)}
 	if task.RuntimeHints != nil {
 		key.WorkerGroup = task.RuntimeHints.WorkerGroup
+		if task.RuntimeHints.Image != nil {
+			key.ImageHost = task.RuntimeHints.Image.Host
+		}
 		key.Cores = task.RuntimeHints.Cores
 		key.RamMB = task.RuntimeHints.RamMB
 		var prestageIDs []string
@@ -3481,6 +3599,9 @@ func hintsFromRequirementKey(key taskRequirementKey) *model.RuntimeHints {
 	}
 	hints.Cores = key.Cores
 	hints.RamMB = key.RamMB
+	if key.ImageHost != "" {
+		hints.Image = &model.ImageSpec{Host: key.ImageHost}
+	}
 	if key.PrestageIDs != "" {
 		for _, id := range strings.Split(key.PrestageIDs, ",") {
 			hints.RequiredDatasets = append(hints.RequiredDatasets, model.DatasetRequirement{
@@ -3511,7 +3632,10 @@ func buildStuckTaskError(key taskRequirementKey, reason string, caps *WorkerCapa
 	if key.HostTool {
 		b.WriteString(" host_tools (no container: --allow-host-tools)")
 	}
-	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 && !key.HostTool {
+	if key.ImageHost != "" {
+		fmt.Fprintf(&b, " image_fetch_from=%s", key.ImageHost)
+	}
+	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 && !key.HostTool && key.ImageHost == "" {
 		b.WriteString(" (no specific constraints)")
 	}
 	b.WriteString("\n")

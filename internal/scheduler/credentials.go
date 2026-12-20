@@ -91,6 +91,10 @@ func cloneRuntimeHints(h *model.RuntimeHints) *model.RuntimeHints {
 		svc := *h.Service
 		cp.Service = &svc
 	}
+	if h.Image != nil {
+		img := *h.Image
+		cp.Image = &img
+	}
 	return &cp
 }
 
@@ -221,6 +225,12 @@ func (l *Loop) applyTokenGrant(ctx context.Context, task *model.Task, step *mode
 	}
 	if !toolhash.ToolRequestsToken(task.Tool) {
 		return nil
+	}
+	// The blessing pins a .sif file's digest; a Shock image has no blessing
+	// support yet (the registration refuses the combination).
+	if h.Image != nil {
+		l.metrics.IncTokenGrant(sub.WorkflowName, grantDeniedInvalid)
+		return fmt.Errorf("token injection denied: tool %q requests the user's token, which is not supported for a tool whose image is a Shock node", l.toolLabel(task, step))
 	}
 
 	if task.ExecutorType == model.ExecutorTypeBVBRC {

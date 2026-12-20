@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // handleRegisterWorker creates a new worker record.
@@ -81,6 +83,14 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// (--allow-host-tools); optional, absent (an older worker) is
 		// stored as not reported, which CheckoutTask treats as true.
 		HostTools *bool `json:"host_tools"`
+		// Whether the worker can fetch a container image stored as a
+		// Shock node, and the Shock hosts it may fetch from (its
+		// --shock-host list); optional, absent (an older worker) is
+		// stored as not reported, which CheckoutTask treats as "cannot".
+		// shock_hosts is checked and normalised (validShockHosts); an
+		// invalid list is a 400.
+		ArtifactFetch *bool    `json:"artifact_fetch"`
+		ShockHosts    []string `json:"shock_hosts"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -168,24 +178,34 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	shockHosts, err := validShockHosts(req.ShockHosts)
+	if err != nil {
+		respondError(w, reqID, http.StatusBadRequest,
+			model.NewValidationError(err.Error(),
+				model.FieldError{Field: "shock_hosts", Message: err.Error()}))
+		return
+	}
+
 	now := time.Now().UTC()
 	worker := &model.Worker{
-		ID:           "wrk_" + uuid.New().String(),
-		Name:         req.Name,
-		Hostname:     req.Hostname,
-		Group:        group,
-		State:        model.WorkerStateOnline,
-		Runtime:      runtime,
-		Version:      req.Version,
-		GPUEnabled:   req.GPUEnabled,
-		GPUDevice:    req.GPUDevice,
-		Datasets:     req.Datasets,
-		Labels:       req.Labels,
-		LastSeen:     now,
-		RegisteredAt: now,
-		PeerAddr:     peerAddr(r),
-		ServiceMode:  req.ServiceMode,
-		HostTools:    req.HostTools,
+		ID:            "wrk_" + uuid.New().String(),
+		Name:          req.Name,
+		Hostname:      req.Hostname,
+		Group:         group,
+		State:         model.WorkerStateOnline,
+		Runtime:       runtime,
+		Version:       req.Version,
+		GPUEnabled:    req.GPUEnabled,
+		GPUDevice:     req.GPUDevice,
+		Datasets:      req.Datasets,
+		Labels:        req.Labels,
+		LastSeen:      now,
+		RegisteredAt:  now,
+		PeerAddr:      peerAddr(r),
+		ServiceMode:   req.ServiceMode,
+		HostTools:     req.HostTools,
+		ArtifactFetch: req.ArtifactFetch,
+		ShockHosts:    shockHosts,
 	}
 	// Self-reported capacity; non-positive or above the sane range means "not
 	// reported" (legacy), so per-host claimed sums cannot overflow.
@@ -324,7 +344,8 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 			"max_cpus", capLog(worker.MaxCPUs), "max_mem_mb", capLog(worker.MaxMemMB),
 			"default_task_cores", capLog(worker.DefaultTaskCores), "default_task_ram_mb", capLog(worker.DefaultTaskRamMB),
 			"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
-			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode, "gpu_share", worker.GPUShare)
+			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode, "gpu_share", worker.GPUShare,
+			"artifact_fetch", worker.ArtifactFetch != nil && *worker.ArtifactFetch, "shock_hosts", worker.ShockHosts)
 	} else {
 		// Key ids only, never key material or the incarnation.
 		s.logger.Info("service-mode worker resumed under its worker id",
@@ -337,6 +358,9 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	// peer address is not shown to it.
 	resp := *worker
 	resp.PeerAddr = ""
+	// Not echoed: the answer is no confirmation that the server will hand
+	// out Shock image tasks (the worker routes still show the columns).
+	resp.ArtifactFetch, resp.ShockHosts = nil, nil
 	if resume != nil || worker.Incarnation != "" {
 		respondCreated(w, reqID, &registeredWorkerResponse{
 			Worker: resp, Resumed: resume != nil, IssuedIncarnation: worker.Incarnation,
@@ -515,6 +539,41 @@ const (
 	// a log line (it may quote the data).
 	maxLoggedErrorLen = 256
 )
+
+// Limits on a registration's shock_hosts.
+const (
+	maxWorkerShockHosts      = 32
+	maxWorkerShockHostLength = 255
+)
+
+// validShockHosts checks a registration's shock_hosts and returns them
+// normalised (staging.NormalizeShockHost: ASCII host names or [IPv6], an
+// optional port, lower case, :443 dropped), without duplicates, in the
+// order sent. nil (not sent) stays nil; an empty list stays empty. More
+// than maxWorkerShockHosts entries, an entry longer than
+// maxWorkerShockHostLength or an invalid entry is an error naming it.
+func validShockHosts(hosts []string) ([]string, error) {
+	if hosts == nil {
+		return nil, nil
+	}
+	if len(hosts) > maxWorkerShockHosts {
+		return nil, fmt.Errorf("shock_hosts: at most %d hosts, got %d", maxWorkerShockHosts, len(hosts))
+	}
+	out := make([]string, 0, len(hosts))
+	for i, h := range hosts {
+		if len(h) > maxWorkerShockHostLength {
+			return nil, fmt.Errorf("shock_hosts[%d]: longer than %d bytes", i, maxWorkerShockHostLength)
+		}
+		n, err := staging.NormalizeShockHost(h)
+		if err != nil {
+			return nil, fmt.Errorf("shock_hosts[%d]: %w", i, err)
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
 
 // gpuShareRefusal is why a registration's gpu_share is not accepted, "" when
 // it is: the worker must be a service-mode GPU worker with a host id and a

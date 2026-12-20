@@ -168,3 +168,41 @@ func TestRegister_NoEchoDisablesSharing(t *testing.T) {
 		})
 	}
 }
+
+// artifact_fetch and shock_hosts are sent only when set; the worker does not
+// set them yet (no fetch exists), so a default registration has neither.
+func TestClientRegister_ArtifactFetch(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      RegisterOptions
+		wantFetch any
+		wantHosts any
+	}{
+		{"unset", RegisterOptions{}, nil, nil},
+		{"set", RegisterOptions{ArtifactFetch: true, ShockHosts: []string{"shock.example.org"}}, true, []any{"shock.example.org"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"status":"ok","data":{"id":"wrk_1","name":"n"}}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, nil)
+			if _, err := c.Register(context.Background(), "n", "h", "default", "apptainer", tt.opts); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			if got := body["artifact_fetch"]; !reflect.DeepEqual(got, tt.wantFetch) {
+				t.Errorf("artifact_fetch = %v, want %v", got, tt.wantFetch)
+			}
+			if got := body["shock_hosts"]; !reflect.DeepEqual(got, tt.wantHosts) {
+				t.Errorf("shock_hosts = %v, want %v", got, tt.wantHosts)
+			}
+		})
+	}
+}

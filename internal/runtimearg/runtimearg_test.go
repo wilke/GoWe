@@ -33,7 +33,7 @@ func TestMountAndBindValue(t *testing.T) {
 
 func TestImage(t *testing.T) {
 	for ref, ok := range map[string]bool{
-		"alpine": true, "/x/y.sif": true, "docker://a": true, "docker.io/library/debian:stable-slim": true,
+		"alpine": true, "/x/y.sif": true, "docker://a": false, "shock://h/node/x": false, "SHOCK://h": false, "a/b://c": false, "docker.io/library/debian:stable-slim": true,
 		"ubuntu@sha256:0123abcd": true, "gpu/predict.sif": true,
 		"": false, "--privileged": false, "-v": false,
 		"alpine --privileged": false, "alpine\t-v": false, "alpine\n": false, "a\x00b": false, "a\x7fb": false, "a\u00a0b": false,
