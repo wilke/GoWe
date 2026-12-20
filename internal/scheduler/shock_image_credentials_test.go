@@ -85,7 +85,7 @@ func TestShockImage_CountsAsShockLocation(t *testing.T) {
 			{name: "batch task, image on another host", task: imageTask(model.ExecutorTypeWorker, "other.example.org", false), storageTok: storageTestToken, wantErr: "container image is on Shock host \"other.example.org\""},
 			{name: "batch task, no storage token", task: imageTask(model.ExecutorTypeWorker, storageTestHost, false), wantErr: model.StorageCredentialMissing},
 			{name: "service task, storage token: refused as before", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), storageTok: storageTestToken, wantErr: model.ServiceStorageCredentialRefused},
-			{name: "service task, no storage token", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), wantErr: model.ServiceShockStagingRefused},
+			{name: "service task, no storage token", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), wantErr: model.ServiceShockImageRefused},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {

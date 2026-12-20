@@ -542,8 +542,9 @@ func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
 //     container image) while the
 //     submission carries no storage token, never sent or purged
 //     (model.StorageCredentialMissing): it could only fail on the worker;
-//     a gowe:Service task in that case gets model.ServiceShockStagingRefused
-//     instead, as a storage token would not help it;
+//     a gowe:Service task in that case gets model.ServiceShockImageRefused
+//     when its tool runs a Shock container image, else
+//     model.ServiceShockStagingRefused, as a storage token would not help it;
 //   - a task that gets the credential (taskNeedsStorageCredential) while a
 //     shock:// location of its job, the shock:// destination or its Shock
 //     container image names no host or another host than the submission's
@@ -558,6 +559,9 @@ func storageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 	if task.ExecutorType == model.ExecutorTypeWorker && model.IsServiceUsername(sub.SubmittedBy) &&
 		sub.StorageToken == "" && taskUsesShock(task, sub) {
 		if isServiceTask(task) {
+			if hasShockImage(task) {
+				return errors.New(model.ServiceShockImageRefused)
+			}
 			return errors.New(model.ServiceShockStagingRefused)
 		}
 		return errors.New(model.StorageCredentialMissing)
