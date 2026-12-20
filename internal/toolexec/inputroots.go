@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -38,6 +39,36 @@ func NewInputRoots(dirs ...string) []string {
 	return roots
 }
 
+// denyRootPrefix marks a DenyRoots entry among the roots (a NUL byte never
+// starts a path).
+const denyRootPrefix = "\x00deny:"
+
+// DenyRoots returns root entries that refuse every local input below dir
+// (made absolute and, when it exists, also with its symlinks resolved),
+// whatever the other roots, also when there is no other root (no
+// allow-list). Appended to the roots a worker passes everywhere it checks
+// local inputs (CheckInputPath, CheckLocalInputs, CheckJobInputs, input
+// mounts, IWDR sources, the task scope); used for the artifact cache.
+func DenyRoots(dir string) []string {
+	var out []string
+	for _, r := range NewInputRoots(dir) {
+		out = append(out, denyRootPrefix+r)
+	}
+	return out
+}
+
+// splitRoots separates the allow-list from the DenyRoots entries.
+func splitRoots(roots []string) (allow, deny []string) {
+	for _, r := range roots {
+		if d, ok := strings.CutPrefix(r, denyRootPrefix); ok {
+			deny = append(deny, d)
+		} else {
+			allow = append(allow, r)
+		}
+	}
+	return allow, deny
+}
+
 // CheckInputPath checks a local input path against roots (from
 // NewInputRoots; none = no allow-list, every path passes). The path is
 // resolved as the kernel resolves it when the file is opened: nothing is
@@ -55,12 +86,21 @@ func NewInputRoots(dirs ...string) []string {
 // ErrInputOutsideRoots that names the path and the --input-root flag; any
 // other failure to resolve it (such as a permission error) is reported as
 // such.
+//
+// Entries made by DenyRoots refuse every path whose lexical form or real
+// path is their directory, lies below it or is an ancestor of it (a
+// directory containing it), whatever the other roots; with deny entries
+// only, any other path passes (also one that cannot be resolved).
 func CheckInputPath(path string, roots []string) error {
 	if len(roots) == 0 {
 		return nil
 	}
+	roots, deny := splitRoots(roots)
 	abs, err := absNoClean(path)
 	if err != nil {
+		if len(roots) == 0 {
+			return nil
+		}
 		return fmt.Errorf("local path %s cannot be checked against the worker's input roots: %w", path, err)
 	}
 	lexical := filepath.Clean(abs)
@@ -71,6 +111,12 @@ func CheckInputPath(path string, roots []string) error {
 	var missing bool
 	if err == nil {
 		real, missing, err = resolveInputPath(abs)
+	}
+	if len(deny) > 0 && (touchesRoot(lexical, deny) || (err == nil && touchesRoot(real, deny))) {
+		return fmt.Errorf("local path %s is %w: it lies in or contains the worker's artifact cache, which no job may read", path, ErrInputOutsideRoots)
+	}
+	if len(roots) == 0 {
+		return nil
 	}
 	switch {
 	case errors.Is(err, errDotDotAfterMissing) || errors.Is(err, errDangling) || errors.Is(err, errProcessSpecific):
@@ -206,6 +252,140 @@ func resolveInputPath(p string) (string, bool, error) {
 	}
 }
 
+// touchesRoot reports whether path is a root, lies below one or is an
+// ancestor of one.
+func touchesRoot(path string, roots []string) bool {
+	if belowRoot(path, roots) {
+		return true
+	}
+	for _, r := range roots {
+		if rel, err := filepath.Rel(path, r); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveLocalImage resolves a local Apptainer image once and returns the
+// path to launch: its real path (links resolved as the kernel resolves
+// them). image is ResolveApptainerImage's result (ref, the submitted
+// reference, and imageDir only name it in messages); a reference with a
+// scheme (docker://...) is returned unchanged. The image must exist and be
+// a regular file. It is refused when its lexical form or its real path lies
+// in a DenyRoots entry of roots (the artifact cache: only the cache itself
+// launches its images, Options.ResolvedImageCached) or in one of writable,
+// the directories a task can write (NewInputRoots form): there the file or
+// a link on its path could be replaced between this check and the moment
+// the runtime opens it. Every element of the returned path lies outside
+// those directories, so the file it names stays the one checked. ids (from
+// NewRootIDs, taken at start-up) also catches such a directory reached
+// under another host path (a bind-mount alias): every ancestor of the real
+// path is compared with the roots' (device, inode).
+func ResolveLocalImage(image, ref, imageDir string, roots, writable []string, ids RootIDs) (string, error) {
+	if strings.Contains(image, "://") {
+		return image, nil
+	}
+	abs, err := absNoClean(image)
+	if err != nil {
+		return "", fmt.Errorf("container image %s cannot be resolved: %w", image, err)
+	}
+	lexical := filepath.Clean(abs)
+	real, err := realPathChecked(abs)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		return "", fmt.Errorf("container image %s does not exist or a link on its path does not resolve (image %q, worker --image-dir %q)", image, ref, imageDir)
+	case err != nil:
+		return "", fmt.Errorf("container image %s cannot be resolved (image %q): %w", image, ref, err)
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return "", fmt.Errorf("container image %s cannot be resolved (image %q): %w", image, ref, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("container image %s is not a regular file (image %q, worker --image-dir %q)", image, ref, imageDir)
+	}
+	inCache, inWritable := imagePlacement(lexical, real, filepath.Dir(real), roots, writable, ids)
+	if inCache {
+		return "", fmt.Errorf("container image %s %w: a tool names a cached image only by its Shock reference", image, ErrImageInCache)
+	}
+	if inWritable {
+		return "", fmt.Errorf("container image %s %w (--workdir, a file:// --stage-out, --shared-stage-out-dir, --extra-bind, --dataset or --pre-stage-dir): it could be replaced while it starts; keep images in --image-dir or another directory outside them", image, ErrImageInWritableDir)
+	}
+	return real, nil
+}
+
+// ErrImageInCache and ErrImageInWritableDir are wrapped by
+// ResolveLocalImage's refusals of an image placed in the artifact cache or
+// in a directory a task can write.
+var (
+	ErrImageInCache       = errors.New("lies in the worker's artifact cache")
+	ErrImageInWritableDir = errors.New("lies in a directory tasks on this worker can write")
+)
+
+// DirID is a directory's (device, inode) identity.
+type DirID struct{ Dev, Ino uint64 }
+
+// RootIDs are the identities of the DenyRoots entries (the artifact cache)
+// and of the task-writable directories, taken once (NewRootIDs).
+type RootIDs struct{ Deny, Writable []DirID }
+
+// NewRootIDs stats the DenyRoots entries of roots and every writable
+// directory; one that cannot be stat'ed is left out (its path checks
+// still apply).
+func NewRootIDs(roots, writable []string) RootIDs {
+	_, deny := splitRoots(roots)
+	ids := func(dirs []string) []DirID {
+		var out []DirID
+		for _, d := range dirs {
+			if id, ok := statDirID(d); ok && !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	return RootIDs{Deny: ids(deny), Writable: ids(writable)}
+}
+
+// imagePlacement reports whether lexical or real lies in the cache (a
+// DenyRoots entry of roots) or in a writable root, by path, or whether dir
+// or one of its ancestors up to / has the identity of such a root.
+func imagePlacement(lexical, real, dir string, roots, writable []string, ids RootIDs) (inCache, inWritable bool) {
+	_, deny := splitRoots(roots)
+	inCache = belowRoot(lexical, deny) || belowRoot(real, deny)
+	inWritable = belowRoot(lexical, writable) || belowRoot(real, writable)
+	if inCache || inWritable || len(ids.Deny)+len(ids.Writable) == 0 {
+		return inCache, inWritable
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		if id, ok := statDirID(d); ok {
+			if slices.Contains(ids.Deny, id) {
+				return true, false
+			}
+			if slices.Contains(ids.Writable, id) {
+				return false, true
+			}
+		}
+		if d == filepath.Dir(d) {
+			return false, false
+		}
+	}
+}
+
+// DirPlacement reports whether the directory dir (made absolute; links
+// resolved when it exists) lies in the cache or in a writable root, by path
+// or by identity (as ResolveLocalImage judges an image in it).
+func DirPlacement(dir string, roots, writable []string, ids RootIDs) (inCache, inWritable bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false, false
+	}
+	real := abs
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		real = r
+	}
+	return imagePlacement(abs, real, real, roots, writable, ids)
+}
+
 // belowRoot reports whether path is a root or lies below one.
 func belowRoot(path string, roots []string) bool {
 	for _, r := range roots {
@@ -228,24 +408,38 @@ func CheckLocalInputs(inputID string, v any, roots []string, baseDir string) err
 	if len(roots) == 0 {
 		return nil
 	}
-	return checkLocalValue(inputID, v, roots, baseDir, false, false)
+	return checkLocalValue(inputID, v, roots, []string{baseDir}, false, false)
 }
 
 // CheckJobInputs is CheckLocalInputs for the job of a worker task, whose
 // local paths the server always sends absolute: with roots, a local path or
 // location that is not absolute is refused as well, instead of being
 // resolved against a directory other than the one later code opens it in.
-// No roots: nothing is checked.
-func CheckJobInputs(inputID string, v any, roots []string) error {
+// With DenyRoots entries alone a relative path is accepted, and checked as
+// taken in the current directory and below each of baseDirs (the
+// directories readers resolve it in, such as the tool's directory). No
+// roots: nothing is checked.
+func CheckJobInputs(inputID string, v any, roots []string, baseDirs ...string) error {
 	if len(roots) == 0 {
 		return nil
 	}
-	return checkLocalValue(inputID, v, roots, "", false, true)
+	// Absolute paths are required with an allow-list only (not for DenyRoots
+	// entries alone).
+	allow, _ := splitRoots(roots)
+	bases := []string{""}
+	for _, b := range baseDirs {
+		if b != "" {
+			bases = append(bases, b)
+		}
+	}
+	return checkLocalValue(inputID, v, roots, bases, false, len(allow) > 0)
 }
 
-// checkLocalValue is CheckLocalInputs; fileEntry marks v as an entry of a
-// listing or secondaryFiles; requireAbs refuses a relative local path.
-func checkLocalValue(inputID string, v any, roots []string, baseDir string, fileEntry, requireAbs bool) error {
+// checkLocalValue is CheckLocalInputs; bases are the directories a relative
+// path is taken in ("" = the current directory), each checked; fileEntry
+// marks v as an entry of a listing or secondaryFiles; requireAbs refuses a
+// relative local path.
+func checkLocalValue(inputID string, v any, roots []string, bases []string, fileEntry, requireAbs bool) error {
 	switch val := v.(type) {
 	case map[string]any:
 		class, _ := val["class"].(string)
@@ -278,33 +472,41 @@ func checkLocalValue(inputID string, v any, roots []string, baseDir string, file
 					if p == "" {
 						continue
 					}
+					candidates := []string{p}
 					if !filepath.IsAbs(p) {
 						if requireAbs {
 							return fmt.Errorf("input %s: local %s %q is not absolute (a worker with --input-root accepts only absolute local paths)", inputID, key, s)
 						}
-						// Joined as the readers join it: below baseDir
+						// Joined as the readers join it: below a base
 						// with filepath.Join (loadContents, defaults),
 						// else opened in the current directory, which
 						// CheckInputPath takes without cleaning.
-						if baseDir != "" {
-							p = filepath.Join(baseDir, p)
+						candidates = candidates[:0]
+						for _, b := range bases {
+							if b == "" {
+								candidates = append(candidates, p)
+							} else {
+								candidates = append(candidates, filepath.Join(b, p))
+							}
 						}
 					}
-					if err := CheckInputPath(p, roots); err != nil {
-						return fmt.Errorf("input %s: %w", inputID, err)
+					for _, c := range candidates {
+						if err := CheckInputPath(c, roots); err != nil {
+							return fmt.Errorf("input %s: %w", inputID, err)
+						}
 					}
 				}
 			}
 		}
 		for k, nested := range val {
 			entries := fileObj && (k == "listing" || k == "secondaryFiles")
-			if err := checkLocalValue(inputID+"."+k, nested, roots, baseDir, entries, requireAbs); err != nil {
+			if err := checkLocalValue(inputID+"."+k, nested, roots, bases, entries, requireAbs); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for i, item := range val {
-			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir, fileEntry, requireAbs); err != nil {
+			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, bases, fileEntry, requireAbs); err != nil {
 				return err
 			}
 		}

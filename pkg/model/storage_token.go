@@ -50,6 +50,12 @@ const (
 	// before dispatch: submitting again with a storage_token would not help
 	// (ServiceStorageCredentialRefused).
 	ServiceShockStagingRefused = "a service workflow (gowe:Service) cannot stage through Shock (shock:// location or output destination) with a service identity: a service never gets the storage credential; stage its shock:// data in a batch workflow instead"
+
+	// ServiceShockImageRefused is the reason a service step (gowe:Service)
+	// of a service identity's submission whose tool runs a container image
+	// stored in Shock fails before dispatch (no storage token; with one:
+	// ServiceStorageCredentialRefused).
+	ServiceShockImageRefused = "a service identity's gowe:Service cannot yet run a container image stored in Shock: a service never gets the storage credential"
 )
 
 // ValidateStorageToken checks the form of a storage token: 8-4096 bytes of

@@ -328,7 +328,7 @@ hints:
     size_bytes: 5094096896      # optional
 ```
 
-> **Not runnable yet.** This release accepts, checks and routes such a tool, but no released worker can fetch an image from Shock: no worker registers the capability, so a task with a Shock image waits `QUEUED` (the services list shows `no online service-mode worker of group … can fetch a container image from Shock host "…"` for a service). The fetch comes with a later release.
+**Workers.** Only a worker started with `--artifact-cache-dir`, the Apptainer runtime and the image's host on `--shock-host` runs such a tool (it registers `artifact_fetch: true`); with none online the task waits `QUEUED` (the services list shows `no online service-mode worker of group … can fetch a container image from Shock host "…"` for a service). The worker reads the node with the task's own Shock credential (the submitter's token, or a batch task's storage credential; never anonymously) on every use, a cache hit included, downloads it once into its artifact cache, checks size and sha256, and runs the cached file; a task it cannot serve fails before launch. See `docs/tools/worker.md` (Artifact Cache).
 
 **Reference** (`dockerPull`): exactly `shock://<host>/node/<uuid>`: the scheme in lower case, the host required (`host` or `host:port`, ASCII names or `[IPv6]`; compared in lower case, `:443` dropped), the node id a lower-case UUID, and nothing else (no query, fragment, user info, escapes or further path). The host is part of the reference so it names the same node on every worker. An IP-literal or loopback host is accepted, but it means the Shock server on whichever host the worker runs: use one only for a worker on the same host.
 
@@ -356,7 +356,7 @@ These rules apply to every `CommandLineTool` of the document, also one run only 
 
 **Dispatch.** The scheduler reads the image from the final tool, after workflow, step and job (`cwl:requirements`) requirements are merged into it, by the same rules; any inconsistency (e.g. a job `DockerRequirement` replacing the Shock image of a tool with `gowe:Image`) fails the step before a task exists. This check stays the backstop for every path into the merged tool. Such a step runs only on the `worker` executor (like a `gowe:Service` step): a server `--force-executor` other than `worker`, or a `gowe:Execution.executor` other than `worker` / `container`, fails the step. The dispatch preflight does not defer or fail it: the task waits `QUEUED`.
 
-**Checkout.** The task (`RuntimeHints.Image`: host, node id, sha256, size) goes only to a worker that registered `artifact_fetch: true` and lists the image's host in `shock_hosts`; a worker that reported neither (every current worker) never gets it. `cwl-runner` refuses such a tool with a clear message.
+**Checkout.** The task (`RuntimeHints.Image`: host, node id, sha256, size) goes only to a worker that registered `artifact_fetch: true` and lists the image's host in `shock_hosts`; a worker that reported neither never gets it. The image counts as a Shock location of the task: the scheduler attaches the submitter's token (1-hour lifetime rule) or, for a service identity's batch task, the storage credential, whose `storage_host` must be the image's host. `cwl-runner` refuses such a tool with a clear message.
 
 ---
 

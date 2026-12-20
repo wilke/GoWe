@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -209,9 +208,10 @@ func (c *digestCache) digest(path string) (string, error) {
 // run matches a blessed digest. runtime is "docker" or "apptainer"; anything
 // else (local execution, no image) cannot carry a token. It returns the exact
 // image reference the caller must launch ("" for docker, which pulls the
-// digest-pinned ref as given; the symlink-resolved, hashed path for local .sif
-// files). Errors never contain the token.
-func verifyImageForToken(runtime, imageRef, imageDir string, allowed []string, cache *digestCache) (string, error) {
+// digest-pinned ref as given; for local .sif files the real path
+// toolexec.ResolveLocalImage returns under roots and writable, which is the
+// path hashed). Errors never contain the token.
+func verifyImageForToken(runtime, imageRef, imageDir string, roots, writable []string, ids toolexec.RootIDs, allowed []string, cache *digestCache) (string, error) {
 	if runtime != "docker" && runtime != "apptainer" {
 		return "", fmt.Errorf("token injection requires container execution with a blessed image (runtime %q, image %q)", runtime, imageRef)
 	}
@@ -243,9 +243,9 @@ func verifyImageForToken(runtime, imageRef, imageDir string, allowed []string, c
 	if err != nil {
 		return "", fmt.Errorf("token injection refused: %w", err)
 	}
-	real, err := filepath.EvalSymlinks(resolved)
+	real, err := toolexec.ResolveLocalImage(resolved, imageRef, imageDir, roots, writable, ids)
 	if err != nil {
-		return "", fmt.Errorf("token injection refused: resolve image %q: %w", resolved, err)
+		return "", fmt.Errorf("token injection refused: %w", err)
 	}
 	digest, err := cache.digest(real)
 	if err != nil {
@@ -269,7 +269,7 @@ func prepareTokenImage(cfg *cwltool.Config, tool *cwl.CommandLineTool, hints *mo
 			rt = cwltool.DetectContainerRuntime()
 		}
 	}
-	resolved, err := verifyImageForToken(rt, cwltool.GetDockerImage(tool), cfg.ImageDir, hints.ImageSHA256s, cache)
+	resolved, err := verifyImageForToken(rt, cwltool.GetDockerImage(tool), cfg.ImageDir, cfg.InputRoots, cfg.WritableDirs, cfg.ImageRootIDs, hints.ImageSHA256s, cache)
 	if err != nil {
 		return err
 	}

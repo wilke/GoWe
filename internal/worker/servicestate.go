@@ -94,6 +94,7 @@ type serviceState struct {
 	GPUDevices       []string           `json:"gpu_devices,omitempty"` // ledger device ids the service holds
 	GPUs             []model.ServiceGPU `json:"gpus,omitempty"`        // as reported in its status
 	ImageSHA256      string             `json:"image_sha256,omitempty"`
+	ImagePath        string             `json:"image_path,omitempty"` // a Shock image's file in the artifact cache
 	Scheme           string             `json:"scheme,omitempty"`
 	StopGraceSeconds int                `json:"stop_grace_seconds,omitempty"`
 	ReadyAt          *time.Time         `json:"ready_at,omitempty"` // first ready; written again when it becomes ready
@@ -111,6 +112,7 @@ type serviceStateInfo struct {
 	gpuDevices       []string
 	gpus             []model.ServiceGPU
 	imageSHA256      string
+	imagePath        string // a Shock image's file in the artifact cache ("" = none)
 	scheme           string
 	stopGraceSeconds int
 }
@@ -345,6 +347,7 @@ func (w *Worker) recordServiceState(taskID string, pid int, launched time.Time, 
 		GPUDevices:       append([]string(nil), info.gpuDevices...),
 		GPUs:             append([]model.ServiceGPU(nil), info.gpus...),
 		ImageSHA256:      info.imageSHA256,
+		ImagePath:        info.imagePath,
 		Scheme:           info.scheme,
 		StopGraceSeconds: info.stopGraceSeconds,
 	}

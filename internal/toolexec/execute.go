@@ -945,6 +945,21 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 			return nil, err
 		}
 	}
+	// Only the artifact cache launches its own images (fetched and
+	// authorised for this task). Any other local image is resolved once,
+	// refused in the cache or in a directory a task can write, and launched
+	// by its real path, so check, digest and launch name one file. A path
+	// the worker already resolved (and hashed) must resolve to itself.
+	if !opts.ResolvedImageCached && !opts.TrustPaths {
+		real, err := ResolveLocalImage(resolvedImage, dockerImage, opts.ImageDir, opts.InputRoots, opts.WritableDirs, opts.ImageRootIDs)
+		if err != nil {
+			return nil, err
+		}
+		if opts.ResolvedImage != "" && real != opts.ResolvedImage {
+			return nil, fmt.Errorf("container image %s changed after it was checked (it now resolves to %s)", opts.ResolvedImage, real)
+		}
+		resolvedImage = real
+	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
 	// The submitted reference passed runtimearg.Image in the resolution; the
 	// resolved path may hold the operator's --image-dir (white space

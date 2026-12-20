@@ -57,10 +57,15 @@ type Worker struct {
 	extraBinds        []toolexec.ExtraBind     // Extra bind mounts for containers
 	datasets          map[string]string        // Merged dataset map: ID → host path
 	inputRoots        []string                 // Allow-list for local job inputs (workerInputRoots); nil = none
+	writableDirs      []string                 // Directories a task can write; no local image may lie in one (taskWritableDirs)
+	imageRootIDs      toolexec.RootIDs         // Identities of the cache and writableDirs, taken at start-up
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
 	shock             *staging.ShockStager     // Shock stager for shock:// URIs, no credential (nil without --shock-host)
+	artifacts         *artifactCache           // Container images from Shock (--artifact-cache-dir; artifactcache.go); nil = none fetched
+	artifactFetch     bool                     // Advertised at registration: Apptainer, a usable cache and a --shock-host (artifactconfig.go)
+	artifactHosts     []string                 // Normalised --shock-host list advertised with artifactFetch
 	active            *activeTaskSet           // In-flight tasks → per-task cancel funcs
 	concurrency       int                      // Max tasks run at once (--concurrency; 0 or 1 = one)
 	shareCores        int                      // Registered charge for a task requesting no cores (0 = not sent)
@@ -226,6 +231,22 @@ type Config struct {
 	// the server confirms it, follows the server's device and share
 	// assignment. Only with ServiceMode and GPU.Enabled.
 	GPUShare bool
+
+	// ArtifactCacheDir is the artifact cache for container images stored as
+	// Shock nodes (--artifact-cache-dir; artifactcache.go). Empty: no image
+	// is fetched from Shock. It must lie outside every path a tool can
+	// reach (checkArtifactCacheLocation).
+	ArtifactCacheDir string
+
+	// ArtifactCacheSize limits the bytes of the cached entries
+	// (--artifact-cache-size; 0 = no limit), ArtifactCacheMinFree is the
+	// free space kept on the cache's file system (--artifact-cache-min-free),
+	// ArtifactCacheMaxAge removes entries unused for longer
+	// (--artifact-cache-max-age; 0 = never, else at least 1h). Applied before
+	// a fetch and at start-up.
+	ArtifactCacheSize    int64
+	ArtifactCacheMinFree int64
+	ArtifactCacheMaxAge  time.Duration
 }
 
 // GPUWorkerConfig holds GPU settings for the worker.
@@ -501,10 +522,27 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		return nil, err
 	}
 
-	return &Worker{
+	// The artifact cache (--artifact-cache-dir): no local job input, IWDR
+	// source, input mount or output scope may lie in it, with or without
+	// --input-root.
+	containerRuntime := model.PreferredContainerRuntime(model.ContainerRuntime(cfg.Runtime))
+	artifacts, artifactFetch, artifactHosts, err := setupArtifactCache(cfg, containerRuntime, extraBinds, datasets, logger)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ArtifactCacheDir != "" {
+		inputRoots = append(inputRoots, toolexec.DenyRoots(cfg.ArtifactCacheDir)...)
+	}
+	writableDirs := taskWritableDirs(cfg, extraBinds, datasets)
+	imageRootIDs := toolexec.NewRootIDs(inputRoots, writableDirs)
+	if containerRuntime == "apptainer" && cfg.ImageDir != "" {
+		warnImageDirPlacement(logger, cfg.ImageDir, inputRoots, writableDirs, imageRootIDs)
+	}
+
+	w := &Worker{
 		client:            client,
 		runtime:           rt,
-		containerRuntime:  model.PreferredContainerRuntime(model.ContainerRuntime(cfg.Runtime)),
+		containerRuntime:  containerRuntime,
 		stager:            stager,
 		httpStager:        httpStager,
 		wsStager:          wsStager,
@@ -528,6 +566,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		extraBinds:        extraBinds,
 		datasets:          datasets,
 		inputRoots:        inputRoots,
+		writableDirs:      writableDirs,
+		imageRootIDs:      imageRootIDs,
 		secrets:           cfg.Secrets,
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
@@ -545,8 +585,16 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		keepServices:      cfg.ServiceMode && cfg.KeepServices,
 		gpuShareFlag:      cfg.ServiceMode && cfg.GPU.Enabled && cfg.GPUShare,
 		gpuMemory:         readGPUMemory,
+		artifacts:         artifacts,
+		artifactFetch:     artifactFetch,
+		artifactHosts:     artifactHosts,
 		logger:            logger.With("component", "worker"),
-	}, nil
+	}
+	if artifacts != nil {
+		// Hashed once per process, also by the downloads that prime it.
+		artifacts.digests = &w.imageDigests
+	}
+	return w, nil
 }
 
 // ValidateConcurrency checks --concurrency on its own: at least 1. Above 1
@@ -763,6 +811,12 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
 	regOpts.HostTools = w.allowHostTools
+	// Advertised last: only a worker that can fetch container images from
+	// Shock (Apptainer, a usable artifact cache, --shock-host) gets them.
+	regOpts.ArtifactFetch = w.artifactFetch
+	if w.artifactFetch {
+		regOpts.ShockHosts = w.artifactHosts
+	}
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
 		regOpts.Resumable = true
@@ -824,6 +878,14 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 				return nil // shut down during the start-up (logged)
 			}
 			return err
+		}
+	}
+	// Artifact cache: interrupted downloads removed and the age and size
+	// limits applied, after the services were taken up (their images are in
+	// use again) and before the first checkout.
+	if w.artifacts != nil {
+		if err := w.artifacts.startup(); err != nil {
+			w.logger.Warn("artifact cache start-up eviction", "error", err)
 		}
 	}
 
@@ -1196,6 +1258,13 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// --shock-host, a legacy task that could only upload without the task's
 	// credential).
 	if err := w.shockRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
+	// A container image stored as a Shock node: the image the tool declares
+	// must be the one the scheduler routed, and this worker must be able to
+	// fetch and run it (artifactimage.go).
+	if err := w.shockImageRefusal(task); err != nil {
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
@@ -1742,6 +1811,24 @@ func (w *Worker) handleExecCancellation(runCtx context.Context, task *model.Task
 func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig, releaseGPU func()) error {
 	w.logger.Debug("executing with cwltool", "task_id", task.ID, "has_tool", true)
 
+	// A container image stored as a Shock node is fetched (or found in the
+	// artifact cache and authorised) before anything is staged; the task
+	// holds its use until the tool has exited.
+	var image *artifactUse
+	if hasTaskShockImage(task) {
+		var err error
+		if image, err = w.fetchTaskImage(ctx, task); err != nil {
+			if ctx.Err() != nil {
+				if handled, cerr := w.handleExecCancellation(ctx, task); handled {
+					return cerr
+				}
+			}
+			w.logger.Warn("task not started: container image", "task_id", task.ID, "error", err)
+			return w.reportFailure(ctx, task, err)
+		}
+		defer image.release()
+	}
+
 	prep, err := w.prepareCWLJob(ctx, task, taskDir, gpu)
 	if err != nil {
 		var sie *stageInError
@@ -1758,10 +1845,17 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageToken, tokenMask, stageInMs := prep.stageToken, prep.tokenMask, prep.stageInMs
 	storageCred := prep.storageCred
 	prep = nil
+	if image != nil {
+		// The cached file, never the shock:// reference.
+		cfg.ContainerRuntime = "apptainer"
+		cfg.ResolvedImage = image.path
+		cfg.ResolvedImageCached = true
+	}
 
 	// Execute the tool.
 	result, err := cwltool.ExecuteTool(ctx, cfg, tool, job, taskDir)
 	releaseGPU()
+	image.release()
 
 	// Build the redaction mask now, then drop the config's references to the
 	// secret maps. Go strings cannot be zeroed; this releases the last
@@ -1980,6 +2074,8 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		RemoveDefaultListings: true,
 		ExtraBinds:            w.extraBinds,
 		InputRoots:            w.inputRoots,
+		WritableDirs:          w.writableDirs,
+		ImageRootIDs:          w.imageRootIDs,
 		SecretEnvVars:         w.secrets,
 		EnvVars:               w.envVars,
 		InheritHostEnv:        w.inheritHostEnv,
@@ -2055,7 +2151,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	// Local inputs must lie below the worker's input roots (when set)
 	// before stage-in reads or links any of them.
 	for k, v := range job {
-		if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+		if err := toolexec.CheckJobInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 			return nil, err
 		}
 	}
@@ -2080,7 +2176,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		}
 		// The companions just resolved, before loadContents reads any file.
 		for k, v := range job {
-			if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+			if err := toolexec.CheckJobInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 				return nil, err
 			}
 		}

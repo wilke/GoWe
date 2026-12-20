@@ -435,6 +435,22 @@ list the image's normalised host (both nullable; `NULL` = not reported = cannot 
 detection and the services list's wait reasons apply the same rule. `cwl-runner` refuses
 such a tool.
 
+The image counts as a Shock location of its task wherever the scheduler decides that a task
+touches Shock (staging token and its 1-hour lifetime rule, storage credential of a service
+identity's batch task, whose `storage_host` MUST be the image's host). A worker registers
+`artifact_fetch: true` and its normalised `--shock-host` list only with the Apptainer runtime,
+an `--artifact-cache-dir` that passed its start-up checks (location outside every path a tool
+can reach, `flock(2)` enforced) and at least one `--shock-host`. Before launch the worker
+MUST re-derive the image from the task's tool and find it equal to `RuntimeHints.Image`,
+MUST read the node with the task's own Shock credential through a handler bound to the image
+host on every use (cache hits included: 200, expected size, expected sha256 or recorded MD5;
+401/403/404 and an unreachable Shock fail the task), MUST verify size and sha256 of a
+download before placing it in the cache, and MUST give the runtime only the cached file's
+path. A task it cannot serve FAILS before launch. No other image path (an absolute or
+`--image-dir` path, or a link's target, in the cache) and no job input, mount or output in
+the cache or containing it is accepted. A worker with another runtime keeps its cache but
+does not register `artifact_fetch`.
+
 ---
 
 ## 9. Worker protocol (normative)

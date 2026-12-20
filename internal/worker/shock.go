@@ -152,6 +152,22 @@ func (w *Worker) shockRefusal(task *model.Task) error {
 		}
 	}
 
+	// A container image stored as a Shock node is fetched with the task's
+	// credential: a Shock location like an input.
+	if task.RuntimeHints != nil && task.RuntimeHints.Image != nil {
+		usesShock = true
+		host := task.RuntimeHints.Image.Host
+		if w.shock == nil {
+			return fmt.Errorf("container image on Shock host %q: this worker has no Shock staging (start it with --shock-host %s)", host, host)
+		}
+		if !w.shock.HostAllowed(host) {
+			return fmt.Errorf("container image: Shock host %q is not on this worker's --shock-host list", host)
+		}
+		if otherHost(host) {
+			return fmt.Errorf("container image: Shock host %q is not the Shock host %q the task's storage credential is bound to", host, storageHost)
+		}
+	}
+
 	var refusal error
 	walkJobLocations(task.Job, func(loc string) {
 		if refusal != nil || !staging.IsShockLocation(loc) {
@@ -187,7 +203,7 @@ func (w *Worker) shockRefusal(task *model.Task) error {
 		return refusal
 	}
 	if usesShock && taskShockToken(task.RuntimeHints) == "" {
-		return errors.New("the task has a shock:// output destination or input but no credential: Shock is never used anonymously (the submission needs the submitter's token, or a service identity's storage_token)")
+		return errors.New("the task has a shock:// output destination, input or container image but no credential: Shock is never used anonymously (the submission needs the submitter's token, or a service identity's storage_token)")
 	}
 	return nil
 }

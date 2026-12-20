@@ -130,6 +130,23 @@ type Options struct {
 	// against the blessed digests, so verification and launch use the same file.
 	ResolvedImage string
 
+	// ResolvedImageCached marks ResolvedImage as set by the worker's
+	// artifact cache (a Shock image fetched and authorised for this task).
+	// Any other local image, resolved here or given in ResolvedImage, is
+	// resolved once by ResolveLocalImage (InputRoots' DenyRoots entries,
+	// WritableDirs) and launched by its real path, unless TrustPaths.
+	ResolvedImageCached bool
+
+	// WritableDirs are the directories a task on this worker can write
+	// (NewInputRoots form: work dir, stage-out dirs, extra binds, datasets,
+	// pre-stage dir). No local image may lie in one (ResolveLocalImage).
+	WritableDirs []string
+
+	// ImageRootIDs are the identities of the cache and of WritableDirs
+	// (NewRootIDs, taken at start-up): an image reached under another path
+	// to one of them is refused as well (ResolveLocalImage).
+	ImageRootIDs RootIDs
+
 	// GPU configuration for container execution.
 	GPU GPUConfig
 

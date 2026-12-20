@@ -413,8 +413,10 @@ func (l *Loop) inheritedHint(wf *model.Workflow, task *model.Task, sub *model.Su
 
 // taskNeedsStagingToken reports whether a worker task needs the user's token
 // ONLY so the worker can stage data: it has ws:// or shock:// inputs in its
-// job, or the submission names an output destination the worker uploads to.
-// The answer is independent of the staging mode.
+// job, its tool's container image is a Shock node (RuntimeHints.Image, which
+// the worker fetches with the task's credential), or the submission names an
+// output destination the worker uploads to. The answer is independent of the
+// staging mode.
 //
 // Who uploads what:
 //   - passthrough mode (--workspace-staging unset): the worker stages
@@ -434,7 +436,7 @@ func taskNeedsStagingToken(task *model.Task, sub *model.Submission) bool {
 	if sub != nil && sub.OutputDestination != "" {
 		return true
 	}
-	return jobHasRemoteLocation(task.Job)
+	return hasShockImage(task) || jobHasRemoteLocation(task.Job)
 }
 
 func jobHasRemoteLocation(job map[string]any) bool {
@@ -503,8 +505,9 @@ func (l *Loop) addUserToken(task *model.Task, sub *model.Submission) {
 
 // taskNeedsStorageCredential reports whether a task gets the submission's
 // storage credential: a worker task that stages through Shock (a shock://
-// location in its job, scheme in lower case as for the user token, or a
-// shock:// output destination), of a submission by a service identity that
+// location in its job, scheme in lower case as for the user token, a
+// shock:// output destination, or a container image stored as a Shock node,
+// RuntimeHints.Image), of a submission by a service identity that
 // carries a storage token. Never a BV-BRC (or any non-worker) task, never a
 // gowe:Service task. The decision does not depend on the token grant or a
 // blessing, and the credential is never injected into a tool's environment.
@@ -515,7 +518,7 @@ func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
 		!model.IsServiceUsername(sub.SubmittedBy) {
 		return false
 	}
-	if isShockLocation(sub.OutputDestination) {
+	if isShockLocation(sub.OutputDestination) || hasShockImage(task) {
 		return true
 	}
 	found := false
@@ -535,15 +538,17 @@ func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
 //     (model.ServiceStorageCredentialRefused): a service never gets it; the
 //     API refuses such a submission, this is the defence behind it;
 //   - a worker task of a service identity's submission that stages through
-//     Shock (a shock:// location or destination, any letter case) while the
+//     Shock (a shock:// location or destination, any letter case, or a Shock
+//     container image) while the
 //     submission carries no storage token, never sent or purged
 //     (model.StorageCredentialMissing): it could only fail on the worker;
-//     a gowe:Service task in that case gets model.ServiceShockStagingRefused
-//     instead, as a storage token would not help it;
+//     a gowe:Service task in that case gets model.ServiceShockImageRefused
+//     when its tool runs a Shock container image, else
+//     model.ServiceShockStagingRefused, as a storage token would not help it;
 //   - a task that gets the credential (taskNeedsStorageCredential) while a
-//     shock:// location of its job or the shock:// destination names no
-//     host or another host than the submission's storage host: the
-//     credential is bound to that one host.
+//     shock:// location of its job, the shock:// destination or its Shock
+//     container image names no host or another host than the submission's
+//     storage host: the credential is bound to that one host.
 func storageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 	if sub == nil {
 		return nil
@@ -554,6 +559,9 @@ func storageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 	if task.ExecutorType == model.ExecutorTypeWorker && model.IsServiceUsername(sub.SubmittedBy) &&
 		sub.StorageToken == "" && taskUsesShock(task, sub) {
 		if isServiceTask(task) {
+			if hasShockImage(task) {
+				return errors.New(model.ServiceShockImageRefused)
+			}
 			return errors.New(model.ServiceShockStagingRefused)
 		}
 		return errors.New(model.StorageCredentialMissing)
@@ -565,10 +573,14 @@ func storageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 }
 
 // storageHostMismatch returns an error naming the first shock:// location of
-// the task's job (any letter case) or shock:// output destination that does
-// not name the submission's storage host, or nil when all of them do.
+// the task's job (any letter case), shock:// output destination or Shock
+// container image (RuntimeHints.Image) that does not name the submission's
+// storage host, or nil when all of them do.
 func storageHostMismatch(task *model.Task, sub *model.Submission) error {
-	const rule = "a task gets the storage credential only when every shock:// location of its job and the shock:// output destination name that host"
+	const rule = "a task gets the storage credential only when every shock:// location of its job, the shock:// output destination and a Shock container image name that host"
+	if hasShockImage(task) && !staging.SameShockHost(task.RuntimeHints.Image.Host, sub.StorageHost) {
+		return fmt.Errorf("the tool's container image is on Shock host %q, but the submission's storage credential is bound to %q (storage_host): %s", task.RuntimeHints.Image.Host, sub.StorageHost, rule)
+	}
 	if isShockLocation(sub.OutputDestination) {
 		host, err := staging.ShockDestinationHost(sub.OutputDestination)
 		if err != nil {

@@ -126,12 +126,12 @@ type RegisterOptions struct {
 	// on its host (--allow-host-tools); always sent.
 	HostTools bool
 	// ArtifactFetch declares that the worker can fetch a container image
-	// stored as a Shock node; false is not sent. No worker sets it yet: the
-	// fetch itself comes in a later release.
+	// stored as a Shock node (the Apptainer runtime, a usable
+	// --artifact-cache-dir and a --shock-host); false is not sent.
 	ArtifactFetch bool
-	// ShockHosts are the Shock hosts the worker may fetch from (its
-	// --shock-host list); nil or empty is not sent. Unset, like
-	// ArtifactFetch.
+	// ShockHosts are the Shock hosts the worker fetches images from (its
+	// normalised --shock-host list), sent with ArtifactFetch; nil or empty
+	// is not sent.
 	ShockHosts []string
 }
 
