@@ -136,6 +136,41 @@ func TestCheckoutTask_ShockImageHeadDoesNotStarve(t *testing.T) {
 	}
 }
 
+// A worker that cannot fetch (not reported, false, or no hosts) is not
+// starved by Shock image tasks ahead of a plain one: the SQL candidate
+// query (LIMIT 10) leaves them out, so it gets the plain task, then nothing.
+func TestCheckoutTask_ShockImageHeadDoesNotStarveNonFetcher(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		fetch *bool
+		hosts []string
+	}{
+		{"not reported", nil, nil},
+		{"false", boolP(false), []string{testImageHost}},
+		{"no hosts", boolP(true), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			mustCreateWorker(t, st, fetchWorker(tt.fetch, tt.hosts))
+			for i := 0; i < 12; i++ {
+				mustCreateTask(t, st, shockImageTask(fmt.Sprintf("img_%02d", i), testImageHost, time.Hour+time.Duration(12-i)*time.Minute))
+			}
+			mustCreateTask(t, st, shockImageTask("plain", "", time.Minute))
+			got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.ID != "plain" {
+				t.Fatalf("checked out %v, want plain", got)
+			}
+			if got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer); err != nil || got != nil {
+				t.Fatalf("second checkout = %v, %v; want nothing (only Shock image tasks left)", got, err)
+			}
+		})
+	}
+}
+
 // A resume writes host_tools, artifact_fetch and shock_hosts from the
 // registration, in both directions (set, then cleared to not reported).
 func TestResumeServiceWorker_CapabilityColumns(t *testing.T) {

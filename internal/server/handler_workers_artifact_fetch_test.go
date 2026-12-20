@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,6 +45,27 @@ func TestRegisterWorker_ArtifactFetch(t *testing.T) {
 			if !reflect.DeepEqual(stored.ArtifactFetch, tt.wantFetch) || !reflect.DeepEqual(stored.ShockHosts, tt.wantHosts) {
 				t.Errorf("stored artifact_fetch %v shock_hosts %#v, want %v %#v",
 					stored.ArtifactFetch, stored.ShockHosts, tt.wantFetch, tt.wantHosts)
+			}
+			// Never echoed: the answer is no confirmation of the capability.
+			var raw map[string]any
+			if err := json.Unmarshal(env.Data, &raw); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"artifact_fetch", "shock_hosts"} {
+				if v, ok := raw[k]; ok {
+					t.Errorf("registration answer echoes %s = %v", k, v)
+				}
+			}
+			// The worker list still shows them.
+			lenv := doGet(t, srv, "/api/v1/workers/")
+			var listed []model.Worker
+			if err := json.Unmarshal(lenv.Data, &listed); err != nil {
+				t.Fatal(err)
+			}
+			// An empty list is omitted from the JSON: compare by content.
+			if len(listed) != 1 || !reflect.DeepEqual(listed[0].ArtifactFetch, tt.wantFetch) ||
+				!slices.Equal(listed[0].ShockHosts, tt.wantHosts) {
+				t.Errorf("worker list = %+v, want artifact_fetch %v shock_hosts %#v", listed, tt.wantFetch, tt.wantHosts)
 			}
 		})
 	}

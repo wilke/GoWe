@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -79,6 +80,118 @@ func TestShockImageStep_WorkerTaskWithImage(t *testing.T) {
 	}
 }
 
+// shockImageToolDoc is the Shock image tool with one string input, as a
+// $graph entry.
+const shockImageToolDoc = `  - id: tool
+    class: CommandLineTool
+    baseCommand: ["true"]
+    requirements:
+      DockerRequirement:
+        dockerPull: "` + shockImgRef + `"
+    hints:
+      gowe:Image:
+        sha256: ` + shockImgSHA + `
+    inputs:
+      x: string
+    outputs: []
+`
+
+// Scatter tasks and a sub-workflow's child step of a Shock image tool get
+// QUEUED worker tasks carrying the image, also with the default executor
+// local and no worker online.
+func TestShockImageStep_ScatterAndChildSteps(t *testing.T) {
+	head := "cwlVersion: v1.2\n$namespaces:\n  gowe: https://github.com/wilke/GoWe#\n$graph:\n" + shockImageToolDoc
+	scatterCWL := head + `  - id: main
+    class: Workflow
+    requirements:
+      ScatterFeatureRequirement: {}
+    inputs:
+      xs: string[]
+    outputs: []
+    steps:
+      s:
+        run: "#tool"
+        scatter: x
+        in:
+          x: xs
+        out: []
+`
+	subwfCWL := head + `  - id: sub
+    class: Workflow
+    inputs:
+      x: string
+    outputs: []
+    steps:
+      inner:
+        run: "#tool"
+        in:
+          x: x
+        out: []
+  - id: main
+    class: Workflow
+    requirements:
+      SubworkflowFeatureRequirement: {}
+    inputs:
+      x: string
+    outputs: []
+    steps:
+      s:
+        run: "#sub"
+        in:
+          x: x
+        out: []
+`
+	want := model.ImageSpec{Host: shockImgHost, NodeID: shockImgNode, SHA256: shockImgSHA}
+	checkTasks := func(t *testing.T, tasks []*model.Task, n int) {
+		t.Helper()
+		if len(tasks) != n {
+			t.Fatalf("tasks = %d (%+v), want %d", len(tasks), tasks, n)
+		}
+		for _, task := range tasks {
+			if task.ExecutorType != model.ExecutorTypeWorker || task.State != model.TaskStateQueued {
+				t.Errorf("task %s = %s %s, want a QUEUED worker task", task.ID, task.ExecutorType, task.State)
+			}
+			if task.RuntimeHints == nil || task.RuntimeHints.Image == nil || *task.RuntimeHints.Image != want {
+				t.Errorf("task %s image = %+v, want %+v", task.ID, task.RuntimeHints, want)
+			}
+		}
+	}
+	newSched := func(t *testing.T) (*Loop, store.Store) {
+		sched, st := newServiceSched(t)
+		sched.config.DefaultExecutor = "local"
+		sched.config.PreflightDeferralTicks = 1
+		return sched, st
+	}
+	tick := func(t *testing.T, sched *Loop, n int) {
+		for i := 0; i < n; i++ {
+			if err := sched.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("scatter", func(t *testing.T) {
+		sched, st := newSched(t)
+		subID := registerGraphWorkflowInputsAs(t, st, scatterCWL, map[string]any{"xs": []any{"a", "b", "c"}}, nil, "alice")
+		tick(t, sched, 3)
+		checkTasks(t, hintsByStep(t, sched, subID)["s"], 3)
+	})
+	t.Run("sub-workflow child step", func(t *testing.T) {
+		sched, st := newSched(t)
+		subID := registerGraphWorkflowInputsAs(t, st, subwfCWL, map[string]any{"x": "a"}, nil, "alice")
+		tick(t, sched, 5)
+		proxies := hintsByStep(t, sched, subID)["s"]
+		if len(proxies) != 1 || proxies[0].ExecutorType != model.ExecutorTypeSubworkflow {
+			t.Fatalf("proxy tasks = %+v, want one subworkflow proxy", proxies)
+		}
+		children, err := st.GetChildSubmissions(context.Background(), proxies[0].ID)
+		if err != nil || len(children) != 1 {
+			t.Fatalf("child submissions = %v, %v; want one", children, err)
+		}
+		checkTasks(t, hintsByStep(t, sched, children[0].ID)["inner"], 1)
+	})
+}
+
 // The image is read from the final merged tool: job cwl:requirements that
 // replace the Shock DockerRequirement leave gowe:Image without its image,
 // and the step fails before a task exists.
@@ -132,47 +245,39 @@ func TestShockImageStep_NonWorkerExecutorFails(t *testing.T) {
 }
 
 // A tool that requests the user's token never runs a Shock image (no
-// blessing support): the registration refuses it, and a merged tool that
-// gets there through job cwl:requirements fails before dispatch.
+// blessing support): the registration refuses it, and the token grant
+// refuses a merged tool that has both.
 func TestShockImageStep_TokenInjectionDenied(t *testing.T) {
-	const tokenTool = `cwlVersion: v1.2
-$namespaces:
-  gowe: https://github.com/wilke/GoWe#
-$graph:
-  - id: tool
-    class: CommandLineTool
-    baseCommand: ["true"]
-    requirements:
-      DockerRequirement:
-        dockerPull: alpine:3
-    hints:
-      gowe:Execution:
-        inject_bvbrc_token: true
-    inputs: []
-    outputs: []
-  - id: main
-    class: Workflow
-    inputs: []
-    outputs: []
-    steps:
-      s:
-        run: "#tool"
-        in: []
-        out: []
-`
-	sched, st := newServiceSched(t)
-	inputs := map[string]any{"cwl:requirements": []any{
-		map[string]any{"class": "DockerRequirement", "dockerPull": shockImgRef},
-		map[string]any{"class": "gowe:Image", "sha256": shockImgSHA},
-	}}
-	subID := registerGraphWorkflowInputsAs(t, st, tokenTool, inputs, nil, "alice")
-	final := runToTerminal(t, sched, st, subID, 5)
-	if final.State != model.SubmissionStateFailed {
-		t.Fatalf("submission = %s, want FAILED", final.State)
+	// Registration refuses the combination and a job may not carry
+	// gowe:Image, so the merged tool is built here directly: the grant
+	// itself is the backstop.
+	sched, _ := newServiceSched(t)
+	task := &model.Task{
+		ID:           "task_1",
+		ExecutorType: model.ExecutorTypeWorker,
+		Tool: map[string]any{
+			"class":       "CommandLineTool",
+			"baseCommand": []any{"true"},
+			"requirements": map[string]any{
+				"DockerRequirement": map[string]any{"dockerPull": shockImgRef},
+			},
+			"hints": map[string]any{
+				"gowe:Image":     map[string]any{"sha256": shockImgSHA},
+				"gowe:Execution": map[string]any{"inject_bvbrc_token": true},
+			},
+			"inputs":  []any{},
+			"outputs": []any{},
+		},
+		RuntimeHints: &model.RuntimeHints{Image: &model.ImageSpec{Host: "shock.example.org", SHA256: shockImgSHA}},
 	}
-	si := getStepInstancesByStep(t, st, subID)["s"]
-	if si.State != model.StepStateFailed || !strings.Contains(si.Error, "image is a Shock node") {
-		t.Errorf("step = %s %q, want FAILED naming the Shock image", si.State, si.Error)
+	step := &model.Step{ID: "s"}
+	sub := &model.Submission{ID: "sub_1", WorkflowName: "w", SubmittedBy: "alice"}
+	err := sched.applyTokenGrant(context.Background(), task, step, &model.Workflow{ID: "wf_1"}, sub)
+	if err == nil || !strings.Contains(err.Error(), "image is a Shock node") {
+		t.Fatalf("applyTokenGrant = %v, want the Shock image denial", err)
+	}
+	if task.RuntimeHints.TokenBlessingID != "" {
+		t.Errorf("TokenBlessingID = %q, want none", task.RuntimeHints.TokenBlessingID)
 	}
 }
 

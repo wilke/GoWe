@@ -358,6 +358,9 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	// peer address is not shown to it.
 	resp := *worker
 	resp.PeerAddr = ""
+	// Not echoed: the answer is no confirmation that the server will hand
+	// out Shock image tasks (the worker routes still show the columns).
+	resp.ArtifactFetch, resp.ShockHosts = nil, nil
 	if resume != nil || worker.Incarnation != "" {
 		respondCreated(w, reqID, &registeredWorkerResponse{
 			Worker: resp, Resumed: resume != nil, IssuedIncarnation: worker.Incarnation,

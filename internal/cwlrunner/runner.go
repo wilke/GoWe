@@ -2274,8 +2274,6 @@ func hasDockerRequirement(tool *cwl.CommandLineTool, wf *cwl.Workflow) bool {
 	return false
 }
 
-// getDockerImage extracts the Docker image from requirements or hints.
-// It checks tool first, then workflow-level hints if present.
 // shockImageRefusal is cwl-runner's answer to a tool whose image is a Shock
 // node (shock://...): only a GoWe worker fetches such an image; cwl-runner
 // never passes the reference to a container runtime.
@@ -2283,6 +2281,8 @@ func shockImageRefusal(ref string) error {
 	return fmt.Errorf("container image %q is a Shock node: only a GoWe worker can fetch and run it, cwl-runner cannot", ref)
 }
 
+// getDockerImage extracts the Docker image from requirements or hints.
+// It checks tool first, then workflow-level hints if present.
 func getDockerImage(tool *cwl.CommandLineTool, wf *cwl.Workflow) string {
 	// Check tool requirements first.
 	if tool.Requirements != nil {

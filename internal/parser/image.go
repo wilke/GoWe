@@ -152,8 +152,13 @@ func parseImageHint(hints, requirements map[string]any) (*model.ImageSpec, error
 	return &spec, nil
 }
 
-// positiveInt64Value returns v as an integer >= 1: an integer type, or a
-// float64 holding an exact integer (a JSON number) up to 2^53.
+// maxExactJSONInt is 2^53, the largest integer a JSON number (float64)
+// holds exactly: the scheduler reads the merged tool after a JSON round
+// trip, so registration refuses anything larger too.
+const maxExactJSONInt = 1 << 53
+
+// positiveInt64Value returns v as an integer from 1 to 2^53: an integer
+// type, or a float64 holding an exact integer (a JSON number).
 func positiveInt64Value(v any) (int64, error) {
 	var n int64
 	switch x := v.(type) {
@@ -162,20 +167,20 @@ func positiveInt64Value(v any) (int64, error) {
 	case int64:
 		n = x
 	case uint64:
-		if x > math.MaxInt64 {
-			return 0, fmt.Errorf("%v is too large", x)
+		if x > maxExactJSONInt {
+			return 0, fmt.Errorf("%v is larger than 2^53", x)
 		}
 		n = int64(x)
 	case float64:
-		if x != math.Trunc(x) || math.Abs(x) > 1<<53 {
+		if x != math.Trunc(x) || math.Abs(x) > maxExactJSONInt {
 			return 0, fmt.Errorf("%v is not an exact integer", x)
 		}
 		n = int64(x)
 	default:
 		return 0, fmt.Errorf("%v (%T) is not an integer", v, v)
 	}
-	if n < 1 {
-		return 0, fmt.Errorf("%d is out of range (must be >= 1)", n)
+	if n < 1 || n > maxExactJSONInt {
+		return 0, fmt.Errorf("%d is out of range (1 to 2^53)", n)
 	}
 	return n, nil
 }
@@ -207,10 +212,25 @@ func hasImageHint(hints, requirements map[string]any) bool {
 	return inHints || inReqs
 }
 
-// checkImagePlacement refuses gowe:Image declared anywhere but on a
-// CommandLineTool: on a workflow (it would be merged into every tool), on
-// a workflow step, or on an ExpressionTool, at any depth. The image pin is
-// part of the tool document only.
+// shockPullIn returns the Shock image reference of a hints or requirements
+// map's DockerRequirement.dockerPull ("" when it names none).
+func shockPullIn(m map[string]any) string {
+	dr, _ := m["DockerRequirement"].(map[string]any)
+	pull, _ := dr["dockerPull"].(string)
+	if staging.IsShockImageRef(pull) {
+		return pull
+	}
+	return ""
+}
+
+// checkImagePlacement checks every Shock image of a document at any depth
+// (the sub-workflows included), so registration gives the early 400
+// wherever one appears. A Shock image is named only in a CommandLineTool's
+// own document, together with gowe:Image: gowe:Image or a Shock
+// DockerRequirement.dockerPull on a workflow (it would be merged into every
+// tool), on a workflow step or on an ExpressionTool is refused, and every
+// CommandLineTool of the document (also one only a sub-workflow runs, which
+// convertTool never sees) must pass ImageSpecFromDocument.
 func checkImagePlacement(graph *cwl.GraphDocument) error {
 	if graph == nil {
 		return nil
@@ -219,16 +239,42 @@ func checkImagePlacement(graph *cwl.GraphDocument) error {
 		if hasImageHint(wf.Hints, wf.Requirements) {
 			return imageErr("%s is declared on workflow %s; declare it on the CommandLineTool", imageHintClass, wf.ID)
 		}
+		for _, m := range []map[string]any{wf.Hints, wf.Requirements} {
+			if ref := shockPullIn(m); ref != "" {
+				return imageErr("DockerRequirement.dockerPull %q on workflow %s: a Shock image is named only in the tool document, with %s", ref, wf.ID, imageHintClass)
+			}
+		}
 		for _, id := range slices.Sorted(maps.Keys(wf.Steps)) {
 			st := wf.Steps[id]
 			if hasImageHint(st.Hints, st.Requirements) {
 				return imageErr("%s is declared on step %s; declare it on the CommandLineTool", imageHintClass, id)
 			}
+			for _, m := range []map[string]any{st.Hints, st.Requirements} {
+				if ref := shockPullIn(m); ref != "" {
+					return imageErr("DockerRequirement.dockerPull %q on step %s: a Shock image is named only in the tool document, with %s", ref, id, imageHintClass)
+				}
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(graph.Tools)) {
+		if t := graph.Tools[id]; t != nil {
+			if _, err := ImageSpecFromDocument(t.Hints, t.Requirements); err != nil {
+				return fmt.Errorf("tool %s: %w", id, err)
+			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(graph.ExpressionTools)) {
-		if et := graph.ExpressionTools[id]; et != nil && hasImageHint(et.Hints, et.Requirements) {
+		et := graph.ExpressionTools[id]
+		if et == nil {
+			continue
+		}
+		if hasImageHint(et.Hints, et.Requirements) {
 			return imageErr("%s is declared on ExpressionTool %s; only a CommandLineTool runs an image", imageHintClass, id)
+		}
+		for _, m := range []map[string]any{et.Hints, et.Requirements} {
+			if ref := shockPullIn(m); ref != "" {
+				return imageErr("DockerRequirement.dockerPull %q on ExpressionTool %s: only a CommandLineTool runs a Shock image", ref, id)
+			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(graph.SubWorkflows)) {

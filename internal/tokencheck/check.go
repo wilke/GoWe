@@ -77,7 +77,9 @@ func (f tokenFinding) detail() model.FieldError {
 //
 // Before any of that, a service workflow (model.ValidateServiceWorkflow)
 // whose inputs hold the key cwl:requirements at all is refused (see
-// ServiceJobRequirements). A workflow whose image reference the parser
+// ServiceJobRequirements), and so is a cwl:requirements entry of class
+// gowe:Image for any workflow (see JobImageRequirement). A workflow whose
+// image reference the parser
 // refuses (parser.ErrInvalidContainerImage, e.g. stored before that rule)
 // is refused with that reason (a validation error, HTTP 400).
 //
@@ -85,6 +87,9 @@ func (f tokenFinding) detail() model.FieldError {
 // attach to the accepted response.
 func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[string]any, labels map[string]string, hasUserToken bool) (*model.APIError, []model.FieldError) {
 	if apiErr := ServiceJobRequirements(wf, inputs); apiErr != nil {
+		return apiErr, nil
+	}
+	if apiErr := JobImageRequirement(inputs); apiErr != nil {
 		return apiErr, nil
 	}
 	if wf == nil || wf.RawCWL == "" {
@@ -274,6 +279,26 @@ func ServiceJobRequirements(wf *model.Workflow, inputs map[string]any) *model.AP
 	}
 	return model.NewValidationError(ServiceJobRequirementsRefused,
 		model.FieldError{Field: "inputs.cwl:requirements", Message: ServiceJobRequirementsRefused})
+}
+
+// JobImageRequirementRefused is the message of JobImageRequirement.
+const JobImageRequirementRefused = "cwl:requirements may not contain gowe:Image: a Shock image is pinned only by the tool document"
+
+// JobImageRequirement refuses (a validation error, HTTP 400) a submission
+// whose cwl:requirements list holds an entry of class gowe:Image (the
+// literal class, the only one the job merge and the parser match): the pin
+// of a Shock image is part of the registered tool, never of a job. The
+// scheduler's check of the merged tool at dispatch stays the backstop. nil
+// otherwise.
+func JobImageRequirement(inputs map[string]any) *model.APIError {
+	reqs, _ := inputs["cwl:requirements"].([]any)
+	for _, r := range reqs {
+		if m, ok := r.(map[string]any); ok && m["class"] == "gowe:Image" {
+			return model.NewValidationError(JobImageRequirementRefused,
+				model.FieldError{Field: "inputs.cwl:requirements", Message: JobImageRequirementRefused})
+		}
+	}
+	return nil
 }
 
 // ServiceStorageToken refuses (a validation error, HTTP 400,

@@ -170,11 +170,14 @@ No image reference may contain `://`, start with `-` or contain white space or c
 characters (`runtimearg.Image`, at registration and before launch), except a Shock
 `dockerPull`: exactly `shock://<host>/node/<uuid>` (lower-case scheme, host required and
 normalised, lower-case UUID, nothing else), with the tool's `gowe:Image: {sha256,
-size_bytes}` (strict keys; read from the tool document only, never from a step or
-workflow). It must be the tool's only image (no other `dockerPull`, no `dockerImageId`, no
+size_bytes}` (strict keys, `size_bytes` 1 to 2^53; read from the tool document only). It
+must be the tool's only image (no other `dockerPull`, no `dockerImageId`, no
 `gowe:Execution.docker_image`) and cannot request token injection. Registration refuses any
-violation (400); the scheduler re-derives `RuntimeHints.Image` from the final merged tool at
-dispatch and fails the step on any inconsistency. Such a task runs only on the `worker`
+violation (400) in every CommandLineTool of the document, sub-workflows at any depth
+included, and refuses `gowe:Image` or a Shock `dockerPull` on a workflow, a step or an
+ExpressionTool at any depth; submission refuses a job `cwl:requirements` entry of class
+`gowe:Image` (400, REST and UI). The scheduler re-derives `RuntimeHints.Image` from the final
+merged tool at dispatch and fails the step on any inconsistency (the backstop). Such a task runs only on the `worker`
 executor and is checked out only by a worker that registered `artifact_fetch: true` with the
 image's host in `shock_hosts` (§8.3). No released worker registers that capability yet: the
 task waits `QUEUED`. See [docs/cwl-hints.md](docs/cwl-hints.md#goweimage--container-image-stored-in-shock).

@@ -337,7 +337,7 @@ hints:
 | Field | Required | Value |
 |-------|----------|-------|
 | `sha256` | yes | the image file's SHA-256, 64 lower-case hex digits |
-| `size_bytes` | no | the file's size, an integer ≥ 1 |
+| `size_bytes` | no | the file's size, an integer from 1 to 2^53 |
 
 Any other key is an error.
 
@@ -345,12 +345,16 @@ Any other key is an error.
 - a Shock `dockerPull` without `gowe:Image`, `gowe:Image` without a Shock `dockerPull`, a malformed reference or `gowe:Image` value;
 - a Shock reference in `dockerImageId` or `gowe:Execution.docker_image`;
 - a second image next to a Shock image: another `dockerPull` (hints vs requirements), a `dockerImageId`, or `gowe:Execution.docker_image`;
-- `gowe:Image` anywhere but on a `CommandLineTool` (on a workflow, a step, or an ExpressionTool);
+- `gowe:Image`, or a `DockerRequirement` whose `dockerPull` is a Shock reference, anywhere but in a `CommandLineTool`'s own document: on a workflow (requirements or hints), on a step, or on an ExpressionTool, at any depth;
 - `gowe:Execution.inject_bvbrc_token` together with a Shock image (no token blessing for Shock images yet).
+
+These rules apply to every `CommandLineTool` of the document, also one run only inside a (nested) sub-workflow.
+
+**Submission** refuses (400) a job whose `cwl:requirements` list holds an entry of class `gowe:Image` (REST and web UI): the pin belongs to the registered tool. A job's `DockerRequirement` is still merged as before (see Dispatch).
 
 `gowe:Image` is part of the tool's content hash (tool blessings): changing the checksum changes the hash.
 
-**Dispatch.** The scheduler reads the image from the final tool, after workflow, step and job (`cwl:requirements`) requirements are merged into it, by the same rules; any inconsistency fails the step before a task exists. Such a step runs only on the `worker` executor (like a `gowe:Service` step): a server `--force-executor` other than `worker`, or a `gowe:Execution.executor` other than `worker` / `container`, fails the step. The dispatch preflight does not defer or fail it: the task waits `QUEUED`.
+**Dispatch.** The scheduler reads the image from the final tool, after workflow, step and job (`cwl:requirements`) requirements are merged into it, by the same rules; any inconsistency (e.g. a job `DockerRequirement` replacing the Shock image of a tool with `gowe:Image`) fails the step before a task exists. This check stays the backstop for every path into the merged tool. Such a step runs only on the `worker` executor (like a `gowe:Service` step): a server `--force-executor` other than `worker`, or a `gowe:Execution.executor` other than `worker` / `container`, fails the step. The dispatch preflight does not defer or fail it: the task waits `QUEUED`.
 
 **Checkout.** The task (`RuntimeHints.Image`: host, node id, sha256, size) goes only to a worker that registered `artifact_fetch: true` and lists the image's host in `shock_hosts`; a worker that reported neither (every current worker) never gets it. `cwl-runner` refuses such a tool with a clear message.
 
