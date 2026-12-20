@@ -21,10 +21,15 @@ func isShockLocation(loc string) bool {
 	return strings.HasPrefix(strings.ToLower(loc), "shock://")
 }
 
-// taskUsesShock reports whether a task has a shock:// location in its job or
-// its submission a shock:// output destination.
+// taskUsesShock reports whether a task has a shock:// location in its job,
+// its submission a shock:// output destination, or its tool a container
+// image stored as a Shock node (RuntimeHints.Image, fetched by the worker
+// with the task's credential).
 func taskUsesShock(task *model.Task, sub *model.Submission) bool {
 	if sub != nil && isShockLocation(sub.OutputDestination) {
+		return true
+	}
+	if hasShockImage(task) {
 		return true
 	}
 	found := false
