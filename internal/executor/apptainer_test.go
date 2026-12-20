@@ -140,6 +140,27 @@ func TestApptainerExecutor_MissingImage(t *testing.T) {
 	}
 }
 
+// A legacy _docker_image is checked with runtimearg.Image before anything
+// runs: a Shock reference, a transport or an option never reaches apptainer.
+func TestApptainerExecutor_InvalidImageRefused(t *testing.T) {
+	for _, image := range []string{"shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f", "docker://alpine", "--privileged"} {
+		t.Run(image, func(t *testing.T) {
+			runner := &mockRunner{}
+			e := newApptainerExecutorWithRunner(t.TempDir(), newTestLogger(), runner)
+			task := &model.Task{
+				ID:     "task_bad_image",
+				Inputs: map[string]any{"_base_command": []any{"echo"}, "_docker_image": image},
+			}
+			if _, err := e.Submit(context.Background(), task); err == nil || !strings.Contains(err.Error(), "container image") {
+				t.Fatalf("Submit err = %v, want a container image refusal", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Errorf("apptainer was run: %v", runner.calls)
+			}
+		})
+	}
+}
+
 func TestApptainerExecutor_MissingCommand(t *testing.T) {
 	runner := &mockRunner{}
 	e := newApptainerExecutorWithRunner(t.TempDir(), newTestLogger(), runner)

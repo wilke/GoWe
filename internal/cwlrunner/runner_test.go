@@ -604,3 +604,42 @@ name: "World"
 		t.Errorf("Output file has wrong content: got %q, want to contain 'Hello World'", string(content))
 	}
 }
+
+// A tool whose image is a Shock node is refused by cwl-runner with a clear
+// message, before any container runtime is called.
+func TestRunner_Execute_ShockImageRefused(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	runner := NewRunner(logger)
+	runner.ContainerRuntime = "apptainer"
+	tmpDir := t.TempDir()
+	runner.OutDir = filepath.Join(tmpDir, "output")
+
+	cwlContent := `
+cwlVersion: v1.2
+class: CommandLineTool
+$namespaces:
+  gowe: https://github.com/wilke/GoWe#
+baseCommand: echo
+requirements:
+  DockerRequirement:
+    dockerPull: "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"
+hints:
+  gowe:Image:
+    sha256: 4c3f1d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f
+inputs: []
+outputs: []
+`
+	cwlPath := filepath.Join(tmpDir, "tool.cwl")
+	jobPath := filepath.Join(tmpDir, "job.yml")
+	if err := os.WriteFile(cwlPath, []byte(cwlContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jobPath, []byte("{}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := runner.Execute(context.Background(), cwlPath, jobPath, &buf)
+	if err == nil || !strings.Contains(err.Error(), "is a Shock node") {
+		t.Fatalf("Execute() error = %v, want the Shock image refusal", err)
+	}
+}

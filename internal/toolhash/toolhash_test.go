@@ -333,6 +333,29 @@ func TestDefaultDeny_UnknownClassIsContent(t *testing.T) {
 	}
 }
 
+// gowe:Image pins the content of a Shock image: it is never benign, so a
+// changed sha256 (or adding the hint) changes the hash.
+func TestShockImagePinIsContent(t *testing.T) {
+	tool := func(sha string) map[string]any {
+		tk := map[string]any{"class": "CommandLineTool", "baseCommand": "x",
+			"requirements": map[string]any{"DockerRequirement": map[string]any{
+				"dockerPull": "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"}}}
+		if sha != "" {
+			tk["hints"] = map[string]any{"gowe:Image": map[string]any{"sha256": sha}}
+		}
+		return tk
+	}
+	if isBenign("gowe:Image", map[string]any{"sha256": "x"}) {
+		t.Fatal("gowe:Image must not be benign")
+	}
+	h0, _ := Digest(tool(""))
+	h1, _ := Digest(tool(strings.Repeat("a", 64)))
+	h2, _ := Digest(tool(strings.Repeat("b", 64)))
+	if h0 == h1 || h1 == h2 {
+		t.Errorf("gowe:Image must change the hash: none %s, a %s, b %s", h0, h1, h2)
+	}
+}
+
 const nestedCWL = `cwlVersion: v1.2
 $graph:
   - id: helper

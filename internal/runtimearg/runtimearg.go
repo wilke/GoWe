@@ -39,9 +39,12 @@ func BindValue(p string) error {
 // Image checks an image reference placed as a positional argument: it must
 // not be empty, must not start with "-", which the runtime would parse as
 // an option, and must not contain white space or a control character, which
-// no registry reference or image file name GoWe resolves has. A relative
-// ".sif" name (resolved below the worker's --image-dir) must stay below that
-// directory: no ".." leaving it.
+// no registry reference or image file name GoWe resolves has. It must not
+// contain "://": the runtimes read such a reference as a transport
+// ("docker://", "shock://", ...), and GoWe adds the transport itself (a
+// Shock image is fetched by the worker and only its local file path is
+// launched). A relative ".sif" name (resolved below the worker's
+// --image-dir) must stay below that directory: no ".." leaving it.
 func Image(ref string) error {
 	if ref == "" {
 		return fmt.Errorf("empty container image")
@@ -51,6 +54,9 @@ func Image(ref string) error {
 	}
 	if strings.IndexFunc(ref, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("container image %q contains white space or a control character", ref)
+	}
+	if strings.Contains(ref, "://") {
+		return fmt.Errorf("container image %q contains \"://\": a transport or URL is never passed to the container runtime", ref)
 	}
 	if strings.HasSuffix(ref, ".sif") && !filepath.IsAbs(ref) && !filepath.IsLocal(ref) {
 		return fmt.Errorf("container image %q leaves the image directory", ref)

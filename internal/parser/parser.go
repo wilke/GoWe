@@ -16,6 +16,7 @@ import (
 	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 	"gopkg.in/yaml.v3"
 )
 
@@ -704,13 +705,15 @@ func (p *Parser) wrapToolAsWorkflow(toolRaw map[string]any, version string) (*cw
 		},
 	}
 
-	// Copy hints from tool to step if present.
+	// Copy hints from tool to step if present. A Shock image (its
+	// DockerRequirement and gowe:Image) stays the tool's own: a step never
+	// declares one (checkImagePlacement), and the tool is checked itself.
 	if toolHints != nil {
 		wf.Steps["run_tool"] = cwl.Step{
 			Run:   "#" + toolID,
 			In:    stepIn,
 			Out:   stepOutIDs,
-			Hints: toolHints,
+			Hints: withoutShockImage(toolHints),
 		}
 	}
 
@@ -1792,6 +1795,9 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 	if err := checkGPUMemoryPlacement(graph); err != nil {
 		return nil, err
 	}
+	if err := checkImagePlacement(graph); err != nil {
+		return nil, err
+	}
 
 	// Convert inputs.
 	for id, inp := range wf.Inputs {
@@ -2524,8 +2530,14 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		}
 	}
 
-	if err := checkContainerImages(hints, requirements); err != nil {
+	image, err := checkContainerImages(hints, requirements)
+	if err != nil {
 		return nil, err
+	}
+	// The token is injected only into a tool whose image digest the
+	// blessing pins (a .sif); a Shock image has no such support yet.
+	if image != nil && h.InjectBVBRCToken {
+		return nil, imageErr("gowe:Execution.inject_bvbrc_token is not supported for a tool whose image is a Shock node (%s)", imageHintClass)
 	}
 
 	// CWL standard DockerRequirement — check hints first, then requirements.
@@ -2600,16 +2612,25 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 
 // ErrInvalidContainerImage is wrapped by the registration error of an image
 // reference (DockerRequirement dockerPull / dockerImageId,
-// gowe:Execution.docker_image) that runtimearg.Image refuses.
+// gowe:Execution.docker_image) that runtimearg.Image refuses, and of a Shock
+// image or gowe:Image that ImageSpecFromDocument refuses.
 var ErrInvalidContainerImage = errors.New("invalid container image")
 
 // checkContainerImages checks every image reference of hints and
-// requirements with runtimearg.Image (the worker checks again before launch).
-func checkContainerImages(hints, requirements map[string]any) error {
+// requirements (the worker checks again before launch) and returns the
+// tool's Shock image, if any. A dockerPull starting with "shock://" is a
+// Shock image and is checked by ImageSpecFromDocument (strict reference,
+// gowe:Image), never by runtimearg.Image, which refuses every "://"; every
+// other reference goes through runtimearg.Image.
+func checkContainerImages(hints, requirements map[string]any) (*model.ImageSpec, error) {
+	image, err := ImageSpecFromDocument(hints, requirements)
+	if err != nil {
+		return nil, err
+	}
 	if goweMap, ok := executionHintMap(hints); ok {
 		if ref, ok := goweMap["docker_image"].(string); ok && ref != "" {
 			if err := runtimearg.Image(ref); err != nil {
-				return fmt.Errorf("%w: gowe:Execution.docker_image: %w", ErrInvalidContainerImage, err)
+				return nil, fmt.Errorf("%w: gowe:Execution.docker_image: %w", ErrInvalidContainerImage, err)
 			}
 		}
 	}
@@ -2620,13 +2641,16 @@ func checkContainerImages(hints, requirements map[string]any) error {
 		}
 		for _, key := range []string{"dockerPull", "dockerImageId"} {
 			if ref, ok := dr[key].(string); ok && ref != "" {
+				if key == "dockerPull" && image != nil && staging.IsShockImageRef(ref) {
+					continue // checked by ImageSpecFromDocument
+				}
 				if err := runtimearg.Image(ref); err != nil {
-					return fmt.Errorf("%w: DockerRequirement.%s: %w", ErrInvalidContainerImage, key, err)
+					return nil, fmt.Errorf("%w: DockerRequirement.%s: %w", ErrInvalidContainerImage, key, err)
 				}
 			}
 		}
 	}
-	return nil
+	return image, nil
 }
 
 // gpuMemoryKey is the gowe:Execution key that declares a service's GPU

@@ -25,6 +25,15 @@ func TestListServices_WaitReason(t *testing.T) {
 		return tk
 	}
 	grp := fmt.Sprintf("online service-mode worker of group %q", svcGroup)
+	const imgHost = "shock.example.org"
+	needsImage := func(tk *model.Task) *model.Task {
+		tk.RuntimeHints.Image = &model.ImageSpec{Host: imgHost, NodeID: "0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f",
+			SHA256: "4c3f1d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f"}
+		return tk
+	}
+	fetches := func(hosts ...string) func(w *model.Worker) {
+		return func(w *model.Worker) { w.ArtifactFetch, w.ShockHosts = boolP(true), hosts }
+	}
 	tests := []struct {
 		name string
 		seed func(t *testing.T, st *SQLStore)
@@ -55,6 +64,43 @@ func TestListServices_WaitReason(t *testing.T) {
 			},
 			task: func() *model.Task { return needsDataset(svcQueued("svc", true, 0, 0, time.Minute)) },
 			want: fmt.Sprintf(waitNoDataset, svcGroup, "weights"),
+		},
+		{
+			name: "Shock image: no worker can fetch from its host",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_old", true, nil))
+				mustCreateWorker(t, st, svcWorker("wrk_other", true, fetches("other.example.org")))
+			},
+			task: func() *model.Task { return needsImage(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoFetch, grp, imgHost),
+		},
+		{
+			name: "Shock image: the fetching worker lacks the dataset",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_ds", true, withDataset))
+				mustCreateWorker(t, st, svcWorker("wrk_fetch", true, fetches(imgHost)))
+			},
+			task: func() *model.Task { return needsImage(needsDataset(svcQueued("svc", true, 0, 0, time.Minute))) },
+			want: fmt.Sprintf(waitNoFetch, grp+" with dataset(s) weights", imgHost),
+		},
+		{
+			name: "Shock image: the fetching worker has no free slot",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_fetch", true, func(w *model.Worker) { fetches(imgHost)(w); w.Slots = intP(1) }))
+				seedRunningOn(t, st, "run1", "wrk_fetch", true, 0, 0)
+				mustCreateWorker(t, st, svcWorker("wrk_free", true, func(w *model.Worker) { w.Slots = intP(4) }))
+			},
+			task: func() *model.Task { return needsImage(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoSlot, grp+fmt.Sprintf(" with Shock host %q", imgHost)),
+		},
+		{
+			name: "neutral: a worker can fetch from the image's host",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_old", true, nil))
+				mustCreateWorker(t, st, svcWorker("wrk_fetch", true, fetches("other.example.org", imgHost)))
+			},
+			task: func() *model.Task { return needsImage(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: waitNeutral,
 		},
 		{
 			name: "gpu_memory but no sharing worker",

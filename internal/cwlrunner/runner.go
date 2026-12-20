@@ -423,6 +423,9 @@ func (r *Runner) executeToolWithStepID(ctx context.Context, graph *cwl.GraphDocu
 		}
 		// Auto-detect is handled by cwltool.ExecuteTool when containerRuntime is empty.
 	}
+	if img := getDockerImage(tool, graph.Workflow); !r.NoContainer && staging.IsShockImageRef(img) {
+		return nil, shockImageRefusal(img)
+	}
 
 	// Get the work directory for this execution (increments stepCount).
 	r.stepMu.Lock()
@@ -778,6 +781,9 @@ func (r *Runner) executeToolInternal(ctx context.Context, graph *cwl.GraphDocume
 	switch containerRuntime {
 	case "docker":
 		dockerImage := getDockerImage(tool, graph.Workflow)
+		if staging.IsShockImageRef(dockerImage) {
+			return nil, shockImageRefusal(dockerImage)
+		}
 		if dockerImage == "" {
 			return nil, fmt.Errorf("Docker execution requested but no docker image specified")
 		}
@@ -800,6 +806,9 @@ func (r *Runner) executeToolInternal(ctx context.Context, graph *cwl.GraphDocume
 		return r.executeInDockerWithWorkDir(ctx, tool, cmdResult, mergedInputs, dockerImage, workDir, containerMounts, dockerOutputDir, res, runtime)
 	case "apptainer":
 		dockerImage := getDockerImage(tool, graph.Workflow)
+		if staging.IsShockImageRef(dockerImage) {
+			return nil, shockImageRefusal(dockerImage)
+		}
 		if dockerImage == "" {
 			return nil, fmt.Errorf("Apptainer execution requested but no docker image specified")
 		}
@@ -2267,6 +2276,13 @@ func hasDockerRequirement(tool *cwl.CommandLineTool, wf *cwl.Workflow) bool {
 
 // getDockerImage extracts the Docker image from requirements or hints.
 // It checks tool first, then workflow-level hints if present.
+// shockImageRefusal is cwl-runner's answer to a tool whose image is a Shock
+// node (shock://...): only a GoWe worker fetches such an image; cwl-runner
+// never passes the reference to a container runtime.
+func shockImageRefusal(ref string) error {
+	return fmt.Errorf("container image %q is a Shock node: only a GoWe worker can fetch and run it, cwl-runner cannot", ref)
+}
+
 func getDockerImage(tool *cwl.CommandLineTool, wf *cwl.Workflow) string {
 	// Check tool requirements first.
 	if tool.Requirements != nil {

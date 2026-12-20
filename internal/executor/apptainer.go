@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 )
@@ -59,6 +60,9 @@ func (e *ApptainerExecutor) Submit(ctx context.Context, task *model.Task) (strin
 	image, ok := task.Inputs["_docker_image"].(string)
 	if !ok || image == "" {
 		return "", fmt.Errorf("task %s: _docker_image is missing or empty", task.ID)
+	}
+	if err := runtimearg.Image(image); err != nil {
+		return "", fmt.Errorf("task %s: %w", task.ID, err)
 	}
 
 	parts := extractBaseCommand(task.Inputs)

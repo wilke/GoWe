@@ -702,6 +702,22 @@ var alterStatements = []struct {
 		column:   "host_tools",
 		alterSQL: "ALTER TABLE workers ADD COLUMN host_tools INTEGER",
 	},
+	// artifact_fetch: whether the worker can fetch a container image stored
+	// as a Shock node (1/0); NULL = not reported (an older worker), which
+	// cannot. shock_hosts: the JSON list of the normalised Shock hosts it may
+	// fetch from; NULL = not reported. CheckoutTask offers a task with a
+	// Shock image (runtime_hints.image) only to a worker with
+	// artifact_fetch = 1 whose shock_hosts list the image's host.
+	{
+		table:    "workers",
+		column:   "artifact_fetch",
+		alterSQL: "ALTER TABLE workers ADD COLUMN artifact_fetch INTEGER",
+	},
+	{
+		table:    "workers",
+		column:   "shock_hosts",
+		alterSQL: "ALTER TABLE workers ADD COLUMN shock_hosts TEXT",
+	},
 	// Queue order (#419). submissions.priority: the admin-set queue priority
 	// of a top-level submission (-100..100), copied to every submission of
 	// its tree. root_submission_id: the top-level ancestor (the row's own id

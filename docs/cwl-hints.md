@@ -290,8 +290,9 @@ GoWe resolves `dockerPull` values as follows:
 | Ends with `.sif` | Local SIF file, resolved from `--image-dir` | `boltz.sif` → `/scout/containers/boltz.sif` |
 | Absolute `.sif` path | Used as-is | `/scout/containers/boltz.sif` |
 | Registry name | Pulled via `docker://` or `apptainer pull` | `dxkb/boltz:latest` |
+| `shock://<host>/node/<uuid>` | Image stored as a Shock node, see [`gowe:Image`](#goweimage--container-image-stored-in-shock) | `shock://shock.example.org/node/0f6c8c1e-…` |
 
-Every image reference (`dockerPull`, `dockerImageId`, `gowe:Execution.docker_image`) must not start with `-` and must not contain white space or control characters, and a relative `.sif` name must not leave the image directory (`..`). Registration refuses such a reference (400), and the worker checks again before launch. On the worker a relative `.sif` name needs `--image-dir`; otherwise the task fails before launch. `--image-dir` confines only relative `.sif` names, by their text: symlinks inside it are followed wherever they point, and an absolute `.sif` path is accepted as before.
+Every image reference (`dockerPull`, `dockerImageId`, `gowe:Execution.docker_image`) must not start with `-`, must not contain white space or control characters, and must not contain `://` (GoWe adds the transport itself; write `dxkb/boltz:latest`, not `docker://dxkb/boltz:latest`), and a relative `.sif` name must not leave the image directory (`..`). The one exception is a Shock image reference in `dockerPull`, checked by its own strict rules (next section). Registration refuses such a reference (400), and the worker checks again before launch. On the worker a relative `.sif` name needs `--image-dir`; otherwise the task fails before launch. `--image-dir` confines only relative `.sif` names, by their text: symlinks inside it are followed wherever they point, and an absolute `.sif` path is accepted as before.
 
 ### Interaction with `gowe:Execution.docker_image`
 
@@ -307,6 +308,51 @@ hints:
   DockerRequirement:
     dockerPull: "default.sif"        # ← ignored
 ```
+
+---
+
+## `gowe:Image` — Container Image Stored in Shock
+
+A tool's image may be a file stored as a Shock node. The tool names the node in `DockerRequirement.dockerPull` and pins its content with `gowe:Image`:
+
+```yaml
+$namespaces:
+  gowe: https://github.com/wilke/GoWe#
+
+requirements:
+  DockerRequirement:
+    dockerPull: "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"
+hints:
+  gowe:Image:
+    sha256: 4c3f1d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f
+    size_bytes: 5094096896      # optional
+```
+
+> **Not runnable yet.** This release accepts, checks and routes such a tool, but no released worker can fetch an image from Shock: no worker registers the capability, so a task with a Shock image waits `QUEUED` (the services list shows `no online service-mode worker of group … can fetch a container image from Shock host "…"` for a service). The fetch comes with a later release.
+
+**Reference** (`dockerPull`): exactly `shock://<host>/node/<uuid>`: the scheme in lower case, the host required (`host` or `host:port`, ASCII names or `[IPv6]`; compared in lower case, `:443` dropped), the node id a lower-case UUID, and nothing else (no query, fragment, user info, escapes or further path). The host is part of the reference so it names the same node on every worker. An IP-literal or loopback host is accepted, but it means the Shock server on whichever host the worker runs: use one only for a worker on the same host.
+
+**`gowe:Image`** (literal key, under `hints` or `requirements`, not both):
+
+| Field | Required | Value |
+|-------|----------|-------|
+| `sha256` | yes | the image file's SHA-256, 64 lower-case hex digits |
+| `size_bytes` | no | the file's size, an integer ≥ 1 |
+
+Any other key is an error.
+
+**Registration** refuses (400, invalid container image):
+- a Shock `dockerPull` without `gowe:Image`, `gowe:Image` without a Shock `dockerPull`, a malformed reference or `gowe:Image` value;
+- a Shock reference in `dockerImageId` or `gowe:Execution.docker_image`;
+- a second image next to a Shock image: another `dockerPull` (hints vs requirements), a `dockerImageId`, or `gowe:Execution.docker_image`;
+- `gowe:Image` anywhere but on a `CommandLineTool` (on a workflow, a step, or an ExpressionTool);
+- `gowe:Execution.inject_bvbrc_token` together with a Shock image (no token blessing for Shock images yet).
+
+`gowe:Image` is part of the tool's content hash (tool blessings): changing the checksum changes the hash.
+
+**Dispatch.** The scheduler reads the image from the final tool, after workflow, step and job (`cwl:requirements`) requirements are merged into it, by the same rules; any inconsistency fails the step before a task exists. Such a step runs only on the `worker` executor (like a `gowe:Service` step): a server `--force-executor` other than `worker`, or a `gowe:Execution.executor` other than `worker` / `container`, fails the step. The dispatch preflight does not defer or fail it: the task waits `QUEUED`.
+
+**Checkout.** The task (`RuntimeHints.Image`: host, node id, sha256, size) goes only to a worker that registered `artifact_fetch: true` and lists the image's host in `shock_hosts`; a worker that reported neither (every current worker) never gets it. `cwl-runner` refuses such a tool with a clear message.
 
 ---
 

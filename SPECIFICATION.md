@@ -160,10 +160,24 @@ pattern:
 |-------|------------|
 | ends with `.sif` (relative) | local Apptainer image, resolved against `--image-dir` |
 | absolute `.sif` path | used as-is |
+| `shock://<host>/node/<uuid>` | a Shock node, pinned by `gowe:Image` (below) |
 | anything else | pulled as `docker://<value>` |
 
 If both `gowe:Execution.docker_image` and `DockerRequirement.dockerPull` are set, the
 former wins.
+
+No image reference may contain `://`, start with `-` or contain white space or control
+characters (`runtimearg.Image`, at registration and before launch), except a Shock
+`dockerPull`: exactly `shock://<host>/node/<uuid>` (lower-case scheme, host required and
+normalised, lower-case UUID, nothing else), with the tool's `gowe:Image: {sha256,
+size_bytes}` (strict keys; read from the tool document only, never from a step or
+workflow). It must be the tool's only image (no other `dockerPull`, no `dockerImageId`, no
+`gowe:Execution.docker_image`) and cannot request token injection. Registration refuses any
+violation (400); the scheduler re-derives `RuntimeHints.Image` from the final merged tool at
+dispatch and fails the step on any inconsistency. Such a task runs only on the `worker`
+executor and is checked out only by a worker that registered `artifact_fetch: true` with the
+image's host in `shock_hosts` (§8.3). No released worker registers that capability yet: the
+task waits `QUEUED`. See [docs/cwl-hints.md](docs/cwl-hints.md#goweimage--container-image-stored-in-shock).
 
 ---
 
@@ -409,6 +423,14 @@ Both `docker` and `apptainer` backends consume a single image string (from
 `gowe:Execution.docker_image` or `DockerRequirement.dockerPull`), resolved per §5.3. The
 field name `docker_image` is historical; it governs whichever container runtime executes the
 task.
+
+A Shock image (§5.3) is never given to a runtime as a reference: a step with one is pinned to
+the `worker` executor (a forced or hinted other executor fails the step before any task
+exists; the dispatch preflight does not apply, the task waits `QUEUED`), and `CheckoutTask`
+offers its task only to a worker with `workers.artifact_fetch = 1` whose `workers.shock_hosts`
+list the image's normalised host (both nullable; `NULL` = not reported = cannot fetch). Stuck
+detection and the services list's wait reasons apply the same rule. `cwl-runner` refuses
+such a tool.
 
 ---
 

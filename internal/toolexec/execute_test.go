@@ -45,6 +45,16 @@ func TestResolveApptainerImage(t *testing.T) {
 			want:     "/scout/containers/all.sif",
 		},
 		{
+			name:    "Shock reference never becomes docker://shock://",
+			image:   "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f",
+			wantErr: true,
+		},
+		{
+			name:    "a transport is never doubled",
+			image:   "docker://alpine",
+			wantErr: true,
+		},
+		{
 			name:     "relative sif resolved against imageDir",
 			image:    "all.sif",
 			imageDir: "/scout/containers",
