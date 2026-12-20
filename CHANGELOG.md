@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.42.0](https://github.com/wilke/GoWe/compare/v0.41.0...v0.42.0) (2026-12-20)
+
+
+### Features
+
+* guards and routing for container images stored in Shock ([#435](https://github.com/wilke/GoWe/issues/435)) ([6c23912](https://github.com/wilke/GoWe/commit/6c239125559125e1a30bf454de0ae60cae351ae6)), closes [#433](https://github.com/wilke/GoWe/issues/433)
+* worker artifact cache and fetch for container images stored in Shock ([#438](https://github.com/wilke/GoWe/issues/438)) ([16c2e9f](https://github.com/wilke/GoWe/commit/16c2e9fb8292ea8931ae4fd77d6ed1ef2fa2d7e4)), closes [#433](https://github.com/wilke/GoWe/issues/433)
+
 ## [0.41.0](https://github.com/wilke/GoWe/compare/v0.40.2...v0.41.0) (2026-12-15)
 
 
