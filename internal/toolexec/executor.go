@@ -142,6 +142,11 @@ type Options struct {
 	// pre-stage dir). No local image may lie in one (ResolveLocalImage).
 	WritableDirs []string
 
+	// ImageRootIDs are the identities of the cache and of WritableDirs
+	// (NewRootIDs, taken at start-up): an image reached under another path
+	// to one of them is refused as well (ResolveLocalImage).
+	ImageRootIDs RootIDs
+
 	// GPU configuration for container execution.
 	GPU GPUConfig
 

@@ -211,7 +211,7 @@ func (c *digestCache) digest(path string) (string, error) {
 // digest-pinned ref as given; for local .sif files the real path
 // toolexec.ResolveLocalImage returns under roots and writable, which is the
 // path hashed). Errors never contain the token.
-func verifyImageForToken(runtime, imageRef, imageDir string, roots, writable, allowed []string, cache *digestCache) (string, error) {
+func verifyImageForToken(runtime, imageRef, imageDir string, roots, writable []string, ids toolexec.RootIDs, allowed []string, cache *digestCache) (string, error) {
 	if runtime != "docker" && runtime != "apptainer" {
 		return "", fmt.Errorf("token injection requires container execution with a blessed image (runtime %q, image %q)", runtime, imageRef)
 	}
@@ -243,7 +243,7 @@ func verifyImageForToken(runtime, imageRef, imageDir string, roots, writable, al
 	if err != nil {
 		return "", fmt.Errorf("token injection refused: %w", err)
 	}
-	real, err := toolexec.ResolveLocalImage(resolved, imageRef, imageDir, roots, writable)
+	real, err := toolexec.ResolveLocalImage(resolved, imageRef, imageDir, roots, writable, ids)
 	if err != nil {
 		return "", fmt.Errorf("token injection refused: %w", err)
 	}
@@ -269,7 +269,7 @@ func prepareTokenImage(cfg *cwltool.Config, tool *cwl.CommandLineTool, hints *mo
 			rt = cwltool.DetectContainerRuntime()
 		}
 	}
-	resolved, err := verifyImageForToken(rt, cwltool.GetDockerImage(tool), cfg.ImageDir, cfg.InputRoots, cfg.WritableDirs, hints.ImageSHA256s, cache)
+	resolved, err := verifyImageForToken(rt, cwltool.GetDockerImage(tool), cfg.ImageDir, cfg.InputRoots, cfg.WritableDirs, cfg.ImageRootIDs, hints.ImageSHA256s, cache)
 	if err != nil {
 		return err
 	}

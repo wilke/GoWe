@@ -21,6 +21,7 @@ import (
 	"github.com/me/gowe/internal/cwltool"
 	"github.com/me/gowe/internal/execution"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -110,7 +111,7 @@ func TestVerifyImageForToken(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := verifyImageForToken(tt.runtime, tt.ref, dir, nil, nil, tt.allowed, nil)
+			got, err := verifyImageForToken(tt.runtime, tt.ref, dir, nil, nil, toolexec.RootIDs{}, tt.allowed, nil)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

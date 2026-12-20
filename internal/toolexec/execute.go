@@ -951,7 +951,7 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 	// by its real path, so check, digest and launch name one file. A path
 	// the worker already resolved (and hashed) must resolve to itself.
 	if !opts.ResolvedImageCached && !opts.TrustPaths {
-		real, err := ResolveLocalImage(resolvedImage, dockerImage, opts.ImageDir, opts.InputRoots, opts.WritableDirs)
+		real, err := ResolveLocalImage(resolvedImage, dockerImage, opts.ImageDir, opts.InputRoots, opts.WritableDirs, opts.ImageRootIDs)
 		if err != nil {
 			return nil, err
 		}

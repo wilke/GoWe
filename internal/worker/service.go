@@ -590,7 +590,7 @@ func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest,
 	// Resolved once: not in the cache (a cached Shock image only through its
 	// Shock reference, fetchTaskImage) nor in a directory a task can write;
 	// the real path is hashed and launched.
-	real, err := toolexec.ResolveLocalImage(path, ref, w.imageDir, w.inputRoots, w.writableDirs)
+	real, err := toolexec.ResolveLocalImage(path, ref, w.imageDir, w.inputRoots, w.writableDirs, w.imageRootIDs)
 	if err != nil {
 		return "", "", fmt.Errorf("service image: %w", err)
 	}

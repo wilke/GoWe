@@ -90,6 +90,7 @@ type Config struct {
 	ExtraBinds            []toolexec.ExtraBind // Extra bind mounts for containers (pre-staged datasets, admin paths)
 	InputRoots            []string             // Allow-list for local inputs and input mounts (toolexec.NewInputRoots); empty = none
 	WritableDirs          []string             // Directories a task can write; no local image may lie in one (toolexec.Options.WritableDirs)
+	ImageRootIDs          toolexec.RootIDs     // Identities of the cache and WritableDirs (toolexec.Options.ImageRootIDs)
 	SecretEnvVars         map[string]string    // Secret env vars injected into containers (never logged, delivered via cmd.Env not argv)
 	EnvVars               map[string]string    // Non-secret env vars injected into containers
 	PreserveEnv           []string             // Host env var names local tools may inherit besides the allow-list
@@ -444,6 +445,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			ResolvedImage:       cfg.ResolvedImage,
 			ResolvedImageCached: cfg.ResolvedImageCached,
 			WritableDirs:        cfg.WritableDirs,
+			ImageRootIDs:        cfg.ImageRootIDs,
 			ContainerMounts:     containerMounts,
 			DockerOutputDir:     dockerOutputDir,
 			Namespaces:          cfg.Namespaces,

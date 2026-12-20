@@ -225,7 +225,7 @@ func TestResolveLocalImage(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ResolveLocalImage(tc.image, "ref.sif", imageDir, roots, writable)
+			got, err := ResolveLocalImage(tc.image, "ref.sif", imageDir, roots, writable, NewRootIDs(roots, writable))
 			if tc.want == "" {
 				if err == nil || !strings.Contains(err.Error(), tc.err) {
 					t.Fatalf("err = %v, want one containing %q", err, tc.err)

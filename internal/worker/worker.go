@@ -58,6 +58,7 @@ type Worker struct {
 	datasets          map[string]string        // Merged dataset map: ID → host path
 	inputRoots        []string                 // Allow-list for local job inputs (workerInputRoots); nil = none
 	writableDirs      []string                 // Directories a task can write; no local image may lie in one (taskWritableDirs)
+	imageRootIDs      toolexec.RootIDs         // Identities of the cache and writableDirs, taken at start-up
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
@@ -532,6 +533,11 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 	if cfg.ArtifactCacheDir != "" {
 		inputRoots = append(inputRoots, toolexec.DenyRoots(cfg.ArtifactCacheDir)...)
 	}
+	writableDirs := taskWritableDirs(cfg, extraBinds, datasets)
+	imageRootIDs := toolexec.NewRootIDs(inputRoots, writableDirs)
+	if containerRuntime == "apptainer" && cfg.ImageDir != "" {
+		warnImageDirPlacement(logger, cfg.ImageDir, inputRoots, writableDirs, imageRootIDs)
+	}
 
 	w := &Worker{
 		client:            client,
@@ -560,7 +566,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		extraBinds:        extraBinds,
 		datasets:          datasets,
 		inputRoots:        inputRoots,
-		writableDirs:      taskWritableDirs(cfg, extraBinds, datasets),
+		writableDirs:      writableDirs,
+		imageRootIDs:      imageRootIDs,
 		secrets:           cfg.Secrets,
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
@@ -2068,6 +2075,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		ExtraBinds:            w.extraBinds,
 		InputRoots:            w.inputRoots,
 		WritableDirs:          w.writableDirs,
+		ImageRootIDs:          w.imageRootIDs,
 		SecretEnvVars:         w.secrets,
 		EnvVars:               w.envVars,
 		InheritHostEnv:        w.inheritHostEnv,

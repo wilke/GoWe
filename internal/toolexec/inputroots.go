@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -276,8 +277,11 @@ func touchesRoot(path string, roots []string) bool {
 // the directories a task can write (NewInputRoots form): there the file or
 // a link on its path could be replaced between this check and the moment
 // the runtime opens it. Every element of the returned path lies outside
-// those directories, so the file it names stays the one checked.
-func ResolveLocalImage(image, ref, imageDir string, roots, writable []string) (string, error) {
+// those directories, so the file it names stays the one checked. ids (from
+// NewRootIDs, taken at start-up) also catches such a directory reached
+// under another host path (a bind-mount alias): every ancestor of the real
+// path is compared with the roots' (device, inode).
+func ResolveLocalImage(image, ref, imageDir string, roots, writable []string, ids RootIDs) (string, error) {
 	if strings.Contains(image, "://") {
 		return image, nil
 	}
@@ -300,14 +304,86 @@ func ResolveLocalImage(image, ref, imageDir string, roots, writable []string) (s
 	if !fi.Mode().IsRegular() {
 		return "", fmt.Errorf("container image %s is not a regular file (image %q, worker --image-dir %q)", image, ref, imageDir)
 	}
-	_, deny := splitRoots(roots)
-	if belowRoot(lexical, deny) || belowRoot(real, deny) {
-		return "", fmt.Errorf("container image %s lies in the worker's artifact cache: a tool names a cached image only by its Shock reference", image)
+	inCache, inWritable := imagePlacement(lexical, real, filepath.Dir(real), roots, writable, ids)
+	if inCache {
+		return "", fmt.Errorf("container image %s %w: a tool names a cached image only by its Shock reference", image, ErrImageInCache)
 	}
-	if belowRoot(lexical, writable) || belowRoot(real, writable) {
-		return "", fmt.Errorf("container image %s lies in a directory tasks on this worker can write (--workdir, a file:// --stage-out, --shared-stage-out-dir, --extra-bind, --dataset or --pre-stage-dir): it could be replaced while it starts; keep images in --image-dir or another directory outside them", image)
+	if inWritable {
+		return "", fmt.Errorf("container image %s %w (--workdir, a file:// --stage-out, --shared-stage-out-dir, --extra-bind, --dataset or --pre-stage-dir): it could be replaced while it starts; keep images in --image-dir or another directory outside them", image, ErrImageInWritableDir)
 	}
 	return real, nil
+}
+
+// ErrImageInCache and ErrImageInWritableDir are wrapped by
+// ResolveLocalImage's refusals of an image placed in the artifact cache or
+// in a directory a task can write.
+var (
+	ErrImageInCache       = errors.New("lies in the worker's artifact cache")
+	ErrImageInWritableDir = errors.New("lies in a directory tasks on this worker can write")
+)
+
+// DirID is a directory's (device, inode) identity.
+type DirID struct{ Dev, Ino uint64 }
+
+// RootIDs are the identities of the DenyRoots entries (the artifact cache)
+// and of the task-writable directories, taken once (NewRootIDs).
+type RootIDs struct{ Deny, Writable []DirID }
+
+// NewRootIDs stats the DenyRoots entries of roots and every writable
+// directory; one that cannot be stat'ed is left out (its path checks
+// still apply).
+func NewRootIDs(roots, writable []string) RootIDs {
+	_, deny := splitRoots(roots)
+	ids := func(dirs []string) []DirID {
+		var out []DirID
+		for _, d := range dirs {
+			if id, ok := statDirID(d); ok && !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	return RootIDs{Deny: ids(deny), Writable: ids(writable)}
+}
+
+// imagePlacement reports whether lexical or real lies in the cache (a
+// DenyRoots entry of roots) or in a writable root, by path, or whether dir
+// or one of its ancestors up to / has the identity of such a root.
+func imagePlacement(lexical, real, dir string, roots, writable []string, ids RootIDs) (inCache, inWritable bool) {
+	_, deny := splitRoots(roots)
+	inCache = belowRoot(lexical, deny) || belowRoot(real, deny)
+	inWritable = belowRoot(lexical, writable) || belowRoot(real, writable)
+	if inCache || inWritable || len(ids.Deny)+len(ids.Writable) == 0 {
+		return inCache, inWritable
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		if id, ok := statDirID(d); ok {
+			if slices.Contains(ids.Deny, id) {
+				return true, false
+			}
+			if slices.Contains(ids.Writable, id) {
+				return false, true
+			}
+		}
+		if d == filepath.Dir(d) {
+			return false, false
+		}
+	}
+}
+
+// DirPlacement reports whether the directory dir (made absolute; links
+// resolved when it exists) lies in the cache or in a writable root, by path
+// or by identity (as ResolveLocalImage judges an image in it).
+func DirPlacement(dir string, roots, writable []string, ids RootIDs) (inCache, inWritable bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false, false
+	}
+	real := abs
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		real = r
+	}
+	return imagePlacement(abs, real, real, roots, writable, ids)
 }
 
 // belowRoot reports whether path is a root or lies below one.

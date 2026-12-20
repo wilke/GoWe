@@ -30,6 +30,7 @@ func writableImageWorker(t *testing.T) (*Worker, string, string) {
 	w.writableDirs = taskWritableDirs(Config{WorkDir: w.workDir},
 		[]toolexec.ExtraBind{{HostPath: filepath.Join(base, "bind")}},
 		map[string]string{"boltz": filepath.Join(base, "datasets", "boltz")})
+	w.imageRootIDs = toolexec.NewRootIDs(w.inputRoots, w.writableDirs)
 	if err := os.MkdirAll(filepath.Join(w.workDir, "task_a"), 0o755); err != nil {
 		t.Fatal(err)
 	}
