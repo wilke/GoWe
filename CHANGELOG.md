@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.0](https://github.com/wilke/GoWe/compare/v0.42.0...v0.43.0) (2026-12-20)
+
+
+### Features
+
+* Shock credential of a service identity's service for its container image ([#440](https://github.com/wilke/GoWe/issues/440)) ([96127a6](https://github.com/wilke/GoWe/commit/96127a61e6e00666207791f52357f06dc3860ec0)), closes [#433](https://github.com/wilke/GoWe/issues/433)
+
 ## [0.42.0](https://github.com/wilke/GoWe/compare/v0.41.0...v0.42.0) (2026-12-20)
 
 
