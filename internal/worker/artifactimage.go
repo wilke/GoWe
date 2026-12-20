@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/pkg/model"
@@ -96,8 +97,9 @@ func hasTaskShockImage(task *model.Task) bool {
 // (fetched, verified and authorised with the task's credential, bound to the
 // image's host: the storage credential when the task carries one, else the
 // submitter's token), holding its use until release. shockRefusal and
-// shockImageRefusal passed before. The error is masked with the task's
-// credentials.
+// shockImageRefusal passed before. The whole step (waiting for another
+// task's download included) has artifactImageStepTimeout. The error is
+// masked with the task's credentials.
 func (w *Worker) fetchTaskImage(ctx context.Context, task *model.Task) (*artifactUse, error) {
 	hints := task.RuntimeHints
 	spec := hints.Image
@@ -106,12 +108,21 @@ func (w *Worker) fetchTaskImage(ctx context.Context, task *model.Task) (*artifac
 		return nil, errors.New("container image: the task carries no Shock credential: Shock is never used anonymously")
 	}
 	src := w.shock.WithTokenForHost(cred, spec.Host)
-	use, err := w.artifacts.use(ctx, spec, src)
+	stepCtx, cancel := context.WithTimeout(ctx, artifactImageStepTimeout)
+	defer cancel()
+	use, err := w.artifacts.use(stepCtx, spec, src)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if stepCtx.Err() != nil {
+			err = fmt.Errorf("the image step did not finish within %s", artifactImageStepTimeout)
 		}
 		return nil, newRedactedError(fmt.Errorf("container image shock://%s/node/%s: %w", spec.Host, spec.NodeID, err), taskCredentialMask(hints))
 	}
 	return use, nil
 }
+
+// artifactImageStepTimeout bounds a task's whole image step (lock waits,
+// node read, download); a variable so tests can shrink it.
+var artifactImageStepTimeout = 2 * time.Hour

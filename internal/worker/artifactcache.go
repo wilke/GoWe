@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
 )
@@ -28,12 +30,13 @@ import (
 // within a size limit. One host only: the locks are flock(2) locks, which a
 // start-up probe checks (openArtifactCache).
 //
-// Layout, below the cache dir (0700):
+// Layout, below the cache dir (0700, owned by the worker's user):
 //
 //	<sha256>/image.sif        the image, 0444 once verified
 //	<sha256>/image.md5        the MD5 of the downloaded bytes (hex), 0444
 //	<sha256>/.used            its mtime is the entry's last use
 //	<sha256>/.part-<hex>      a download in progress (preallocated)
+//	<sha256>/.verify-<hex>    a verification download (not counted, never evicted for)
 //	locks/<sha256>.use        shared by every task using the entry, for the task's life
 //	locks/<sha256>.fetch      exclusive while the entry is checked and downloaded
 //	locks/cache.lock          exclusive around scan + evict + reserve
@@ -42,14 +45,17 @@ import (
 // Lock files are never unlinked and no lock is ever converted. Order: shared
 // on use, then exclusive on fetch (then cache.lock for the room); the evictor
 // takes cache.lock, then tries use exclusively without blocking. Only names
-// of the expected form are ever touched or removed; nothing follows a
-// symbolic link.
+// of the expected form are ever touched or removed, and every directory of
+// the cache is opened from the cache's own descriptor without following a
+// symbolic link (openDir); files are created, renamed and removed relative
+// to that descriptor, so nothing outside the cache is ever reached.
 
 const (
 	artifactImageName     = "image.sif"
 	artifactMD5Name       = "image.md5"
 	artifactUsedName      = ".used"
 	artifactPartPrefix    = ".part-"
+	artifactVerifyPrefix  = ".verify-"
 	artifactLocksDir      = "locks"
 	artifactPinsDir       = "pins"
 	artifactCacheLockName = "cache.lock"
@@ -61,6 +67,11 @@ const (
 
 	// artifactPinMaxBytes caps a pin file read.
 	artifactPinMaxBytes = 256
+
+	// artifactStalePinPart is the age after which the start-up sweep
+	// removes a pin's temporary file (a pin being written by another worker
+	// process at that moment is younger).
+	artifactStalePinPart = time.Minute
 )
 
 // artifactLockPoll is how often a blocked lock is tried again; a variable
@@ -72,6 +83,9 @@ var artifactSHAPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // artifactPartPattern is the name of a download in progress.
 var artifactPartPattern = regexp.MustCompile(`^\.part-[0-9a-f]{16}$`)
+
+// artifactVerifyPattern is the name of a verification download.
+var artifactVerifyPattern = regexp.MustCompile(`^\.verify-[0-9a-f]{16}$`)
 
 // artifactSource is the Shock client a use authorises and fetches with: a
 // staging.ShockStager carrying the task's credential bound to the image's
@@ -126,8 +140,9 @@ func (u *artifactUse) release() {
 	})
 }
 
-// openArtifactCache opens (creating when missing) the cache directory: it
-// must not be a symbolic link and is set to 0700; its locks and pins
+// openArtifactCache opens (creating when missing) the cache directory: an
+// existing one must be a directory (not a symbolic link) owned by the
+// worker's user with no group or other permission; its locks and pins
 // directories likewise. A probe checks that flock(2) locks are enforced on
 // its file system (a second, exclusive lock on a file held shared must be
 // refused); without that the cache is refused.
@@ -142,17 +157,12 @@ func openArtifactCache(cfg artifactCacheConfig, digests *digestCache, logger *sl
 	if err != nil {
 		return nil, fmt.Errorf("artifact cache %s: %w", cfg.Dir, err)
 	}
-	if err := makePrivateDir(abs, true); err != nil {
+	if err := makePrivateRoot(abs); err != nil {
 		return nil, fmt.Errorf("artifact cache: %w", err)
 	}
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return nil, fmt.Errorf("artifact cache %s: %w", abs, err)
-	}
-	for _, sub := range []string{artifactLocksDir, artifactPinsDir} {
-		if err := makePrivateDir(filepath.Join(real, sub), false); err != nil {
-			return nil, fmt.Errorf("artifact cache: %w", err)
-		}
 	}
 	c := &artifactCache{
 		dir:       real,
@@ -166,45 +176,135 @@ func openArtifactCache(cfg artifactCacheConfig, digests *digestCache, logger *sl
 		freeSpace: fsFreeBytes,
 		procAlive: pinProcessAlive,
 	}
+	root, err := c.openDir()
+	if err != nil {
+		return nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	defer root.Close()
+	for _, sub := range []string{artifactLocksDir, artifactPinsDir} {
+		if err := mkPrivateAt(root, sub); err != nil {
+			return nil, fmt.Errorf("artifact cache: %w", err)
+		}
+	}
 	if err := c.probeLocks(); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-// makePrivateDir creates dir with mode 0700 (with its parents when parents)
-// or checks an existing one: a directory, not a symbolic link; set to 0700.
-func makePrivateDir(dir string, parents bool) error {
-	var err error
-	if parents {
-		err = os.MkdirAll(filepath.Dir(dir), 0o755)
-		if err == nil {
-			err = os.Mkdir(dir, 0o700)
-		}
-	} else {
-		err = os.Mkdir(dir, 0o700)
+// makePrivateRoot creates dir (its parents 0755, dir itself 0700) or checks
+// an existing one: a directory, not a symbolic link, owned by the worker's
+// user, without group or other permission bits. It is never changed.
+func makePrivateRoot(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(dir), err)
 	}
-	if err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
-	fi, err := os.Lstat(dir)
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return &fs.PathError{Op: "lstat", Path: dir, Err: err}
+	}
+	return checkPrivateDir(dir, &st)
+}
+
+// checkPrivateDir checks st (of path, not followed) is a directory owned by
+// the worker's user with no group or other permission bit.
+func checkPrivateDir(path string, st *unix.Stat_t) error {
+	switch {
+	case uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK:
+		return fmt.Errorf("%s is a symbolic link", path)
+	case uint32(st.Mode)&unix.S_IFMT != unix.S_IFDIR:
+		return fmt.Errorf("%s is not a directory", path)
+	case int(st.Uid) != os.Getuid():
+		return fmt.Errorf("%s is owned by uid %d, not by the worker's user (uid %d)", path, st.Uid, os.Getuid())
+	case uint32(st.Mode)&0o077 != 0:
+		return fmt.Errorf("%s has mode %#o: it must grant no group or other access (chmod 700)", path, uint32(st.Mode)&0o777)
+	}
+	return nil
+}
+
+// dirFlags open a directory without following a symbolic link.
+const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+// openDir opens the cache directory, or its subdirectory elems (one name
+// per level), each level relative to the one above without following a
+// symbolic link.
+func (c *artifactCache) openDir(elems ...string) (*os.File, error) {
+	fd, err := unix.Open(c.dir, dirFlags, 0)
 	if err != nil {
-		return err
+		return nil, &fs.PathError{Op: "open", Path: c.dir, Err: err}
 	}
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("%s is a symbolic link", dir)
+	for i, e := range elems {
+		nfd, err := unix.Openat(fd, e, dirFlags, 0)
+		_ = unix.Close(fd)
+		if err != nil {
+			return nil, &fs.PathError{Op: "open", Path: filepath.Join(append([]string{c.dir}, elems[:i+1]...)...), Err: err}
+		}
+		fd = nfd
 	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
+	return os.NewFile(uintptr(fd), filepath.Join(append([]string{c.dir}, elems...)...)), nil
+}
+
+// dfd is d's descriptor.
+func dfd(d *os.File) int { return int(d.Fd()) }
+
+// mkPrivateAt creates the directory name (0700) in d, or checks the
+// existing one (checkPrivateDir).
+func mkPrivateAt(d *os.File, name string) error {
+	path := filepath.Join(d.Name(), name)
+	if err := unix.Mkdirat(dfd(d), name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return &fs.PathError{Op: "mkdir", Path: path, Err: err}
 	}
-	return os.Chmod(dir, 0o700)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dfd(d), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return &fs.PathError{Op: "lstat", Path: path, Err: err}
+	}
+	return checkPrivateDir(path, &st)
+}
+
+// statAt is name in d, not followed.
+func statAt(d *os.File, name string) (unix.Stat_t, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(dfd(d), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	return st, err
+}
+
+// statMtime is the modification time of st.
+func statMtime(st unix.Stat_t) time.Time { return time.Unix(st.Mtim.Unix()) }
+
+// isDirStat and isRegStat report the type of st.
+func isDirStat(st unix.Stat_t) bool { return uint32(st.Mode)&unix.S_IFMT == unix.S_IFDIR }
+func isRegStat(st unix.Stat_t) bool { return uint32(st.Mode)&unix.S_IFMT == unix.S_IFREG }
+
+// openAt opens name in d (never through a symbolic link).
+func openAt(d *os.File, name string, flags int, mode uint32) (*os.File, error) {
+	fd, err := unix.Openat(dfd(d), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: filepath.Join(d.Name(), name), Err: err}
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(d.Name(), name)), nil
+}
+
+// unlinkAt removes the file (or, with dir, the empty directory) name in d;
+// a symbolic link is removed itself, never its target.
+func unlinkAt(d *os.File, name string, dir bool) error {
+	flags := 0
+	if dir {
+		flags = unix.AT_REMOVEDIR
+	}
+	if err := unix.Unlinkat(dfd(d), name, flags); err != nil {
+		return &fs.PathError{Op: "remove", Path: filepath.Join(d.Name(), name), Err: err}
+	}
+	return nil
 }
 
 // probeLocks checks that flock(2) is enforced on the cache's file system:
 // with a shared lock held on the probe file, an exclusive lock through
 // another descriptor must be refused.
 func (c *artifactCache) probeLocks() error {
-	path := filepath.Join(c.dir, artifactLocksDir, artifactProbeLockName)
+	path := c.lockPath(artifactProbeLockName)
 	shared, err := c.tryLock(path, syscall.LOCK_SH)
 	if err != nil {
 		return fmt.Errorf("artifact cache %s: %w(2) does not work on its file system: %w", c.dir, errArtifactFlock, err)
@@ -221,15 +321,23 @@ func (c *artifactCache) probeLocks() error {
 	return nil
 }
 
-// openCacheFile opens (creating, 0600) a lock or marker file of the cache,
-// never through a symbolic link.
-func openCacheFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+// openLockFile opens (creating, 0600) the lock file path (c.lockPath) in
+// the locks directory, reached without following a symbolic link.
+func (c *artifactCache) openLockFile(path string) (*os.File, error) {
+	if filepath.Dir(path) != filepath.Join(c.dir, artifactLocksDir) {
+		return nil, fmt.Errorf("artifact cache: %s is not a lock file of the cache", path)
+	}
+	d, err := c.openDir(artifactLocksDir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return openAt(d, filepath.Base(path), unix.O_RDWR|unix.O_CREAT, 0o600)
 }
 
-// tryLock locks path (openCacheFile) with how without blocking.
+// tryLock locks the lock file path with how without blocking.
 func (c *artifactCache) tryLock(path string, how int) (*os.File, error) {
-	f, err := openCacheFile(path)
+	f, err := c.openLockFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -240,10 +348,10 @@ func (c *artifactCache) tryLock(path string, how int) (*os.File, error) {
 	return f, nil
 }
 
-// lockWait locks path with how, polling without blocking until it gets the
-// lock or ctx ends.
+// lockWait locks the lock file path with how, polling without blocking
+// until it gets the lock or ctx ends.
 func (c *artifactCache) lockWait(ctx context.Context, path string, how int) (*os.File, error) {
-	f, err := openCacheFile(path)
+	f, err := c.openLockFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +373,7 @@ func (c *artifactCache) lockWait(ctx context.Context, path string, how int) (*os
 	}
 }
 
+// lockPath is the path of the lock file name.
 func (c *artifactCache) lockPath(name string) string {
 	return filepath.Join(c.dir, artifactLocksDir, name)
 }
@@ -283,6 +392,18 @@ type artifactAuthError struct{ msg string }
 
 func (e *artifactAuthError) Error() string { return e.msg }
 
+// imageShockRefusal is the artifactAuthError for a Shock answer with status st
+// (401, 403, 404) to what (reading the node, the download); nil otherwise.
+func imageShockRefusal(spec *model.ImageSpec, what string, st int, err error) error {
+	switch st {
+	case 401, 403:
+		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: Shock refused the task's credential for %s (HTTP %d): %v", spec.NodeID, spec.Host, what, st, err)}
+	case 404:
+		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: not found, or not readable with the task's credential (%s, HTTP 404): %v", spec.NodeID, spec.Host, what, err)}
+	}
+	return nil
+}
+
 // use returns the cached image of spec for one task, holding its shared use
 // lock until the returned use is released. On every use, a hit included,
 // the node is read with src (the task's credential, bound to the image's
@@ -290,9 +411,10 @@ func (e *artifactAuthError) Error() string { return e.msg }
 // size_bytes (when given) and to the entry, and the node's sha256 equal to
 // the expected one, or (without a sha256 on the node) its md5 equal to the
 // MD5 recorded at the entry's download. A node with neither checksum costs a
-// full download (the task's own read of the bytes). A missing, wrong or
-// changed entry is downloaded (verified) after making room. Shock not
-// reachable: refused (fail closed).
+// full download (the task's own read of the bytes, verified in a temporary
+// file and dropped). A missing, wrong or changed entry is downloaded
+// (verified) after making room; that download is the task's proof of access.
+// Shock not reachable: refused (fail closed).
 func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src artifactSource) (_ *artifactUse, retErr error) {
 	if spec == nil || !artifactSHAPattern.MatchString(spec.SHA256) {
 		return nil, errors.New("artifact cache: invalid image sha256")
@@ -313,9 +435,8 @@ func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src arti
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		switch st := staging.ShockHTTPStatus(err); st {
-		case 401, 403, 404:
-			return nil, &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: Shock refused the task's credential (HTTP %d): %v", spec.NodeID, spec.Host, st, err)}
+		if r := imageShockRefusal(spec, "reading the node", staging.ShockHTTPStatus(err), err); r != nil {
+			return nil, r
 		}
 		return nil, fmt.Errorf("image node %s on %s: cannot read the node to authorise the image (not started): %w", spec.NodeID, spec.Host, err)
 	}
@@ -336,19 +457,23 @@ func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src arti
 	for attempt := 0; ; attempt++ {
 		// Checked under the shared use lock only (hashing a large image never
 		// holds up another task's fetch of the same entry).
-		ent, err := c.inspect(path, size, sha)
+		ent, err := c.inspect(sha, size)
 		if err != nil {
 			return nil, err
 		}
-		forceFull := false
 		if ent.ok {
 			if nodeSHA == sha || (nodeSHA == "" && nodeMD5 != "" && ent.md5 == nodeMD5) {
 				c.touchUsed(sha)
 				return &artifactUse{path: path, sha: sha, lock: useLock}, nil
 			}
-			// No checksum to compare: only a full download shows the task
-			// may read these bytes.
-			forceFull = true
+			// No checksum to compare: only the task's own download of the
+			// bytes shows it may read them. Verified in a temporary file
+			// (not counted, nothing evicted for it); the entry stays.
+			if err := c.verifyAccess(ctx, spec, size, src); err != nil {
+				return nil, err
+			}
+			c.touchUsed(sha)
+			return &artifactUse{path: path, sha: sha, lock: useLock}, nil
 		}
 		if attempt >= 2 {
 			return nil, fmt.Errorf("artifact cache: image %s keeps changing while it is checked", sha)
@@ -359,23 +484,21 @@ func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src arti
 		}
 		// Another task may have placed or replaced the entry meanwhile: look
 		// again (under the use lock only).
-		if id, _ := entryIdentity(path); id != ent.identity && !forceFull {
+		if id, _ := entryIdentity(path); id != ent.identity {
 			_ = unlockFile(fetchLock)
 			continue
 		}
 		if ent.bad {
-			c.removeEntryFiles(sha, artifactImageName, artifactMD5Name)
+			c.removeBadEntry(sha)
 		}
-		err = c.download(ctx, spec, size, src, forceFull)
+		err = c.download(ctx, spec, size, src)
 		_ = unlockFile(fetchLock)
 		if err != nil {
 			return nil, err
 		}
-		if forceFull {
-			// Placed earlier and verified now by the task's own download.
-			c.touchUsed(sha)
-			return &artifactUse{path: path, sha: sha, lock: useLock}, nil
-		}
+		// Placed by this task's own verified download: its proof of access.
+		c.touchUsed(sha)
+		return &artifactUse{path: path, sha: sha, lock: useLock}, nil
 	}
 }
 
@@ -388,11 +511,14 @@ type entryState struct {
 }
 
 // entryIdentity is the identity of a regular file at path ("" when missing
-// or not a regular file).
+// or not a regular file, or when its directory is not a real directory).
 func entryIdentity(path string) (string, error) {
+	if dfi, err := os.Lstat(filepath.Dir(path)); err != nil || !dfi.IsDir() {
+		return "", nil
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return "", nil
 		}
 		return "", err
@@ -404,10 +530,22 @@ func entryIdentity(path string) (string, error) {
 	return id, nil
 }
 
-// inspect checks the image at path: a regular file (not a link) of size
+// inspect checks the image of the entry sha: its directory a real
+// directory (not a link), the image a regular file (not a link) of size
 // bytes whose SHA-256 (digest cache: hashed once per worker process and
 // again whenever the file's identity changes) is sha.
-func (c *artifactCache) inspect(path string, size int64, sha string) (entryState, error) {
+func (c *artifactCache) inspect(sha string, size int64) (entryState, error) {
+	dfi, err := os.Lstat(c.entryDir(sha))
+	if errors.Is(err, fs.ErrNotExist) {
+		return entryState{}, nil
+	}
+	if err != nil {
+		return entryState{}, fmt.Errorf("artifact cache: %w", err)
+	}
+	if !dfi.IsDir() {
+		return entryState{bad: true}, nil
+	}
+	path := c.imagePath(sha)
 	fi, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return entryState{}, nil
@@ -440,7 +578,12 @@ func (c *artifactCache) inspect(path string, size int64, sha string) (entryState
 
 // readMD5 returns the recorded md5 of the entry sha ("" when none).
 func (c *artifactCache) readMD5(sha string) string {
-	f, err := os.OpenFile(filepath.Join(c.entryDir(sha), artifactMD5Name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	d, err := c.openDir(sha)
+	if err != nil {
+		return ""
+	}
+	defer d.Close()
+	f, err := openAt(d, artifactMD5Name, unix.O_RDONLY, 0)
 	if err != nil {
 		return ""
 	}
@@ -456,19 +599,32 @@ func (c *artifactCache) readMD5(sha string) string {
 	return strings.ToLower(s)
 }
 
+// fetchError turns a failed FetchVerified into the use's error.
+func (c *artifactCache) fetchError(ctx context.Context, spec *model.ImageSpec, err error) error {
+	if errors.Is(err, staging.ErrShockChecksumMismatch) {
+		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: the downloaded file does not have the expected sha256 %s", spec.NodeID, spec.Host, spec.SHA256)}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if r := imageShockRefusal(spec, "the download", staging.ShockHTTPStatus(err), err); r != nil {
+		return r
+	}
+	return fmt.Errorf("image node %s on %s: download: %w", spec.NodeID, spec.Host, err)
+}
+
 // download fetches spec's image (size bytes) into its entry with src:
 // room is made and the temporary file preallocated under the cache lock,
 // then the verified fetch runs, then the file is made read-only and renamed
-// into place. keepExisting: an image already in place stays (the download
-// only proved the task may read it); the temporary file is removed. Called
-// with the entry's fetch lock held.
-func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource, keepExisting bool) error {
+// into place. Called with the entry's fetch lock held.
+func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource) error {
 	sha := spec.SHA256
-	part, err := c.reserve(ctx, sha, size)
+	part, entry, err := c.reserve(ctx, sha, size)
 	if err != nil {
 		return err
 	}
-	partPath := part.Name()
+	defer entry.Close()
+	partName := filepath.Base(part.Name())
 	got, err := src.FetchVerified(ctx, spec.Host, spec.NodeID, part, staging.VerifiedFetch{
 		Size: size, SHA256: sha, FirstByteTimeout: c.firstByte,
 	}, staging.StageOptions{})
@@ -479,48 +635,58 @@ func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, siz
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(partPath)
-		if errors.Is(err, staging.ErrShockChecksumMismatch) {
-			return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: the downloaded file does not have the expected sha256 %s", spec.NodeID, spec.Host, sha)}
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if st := staging.ShockHTTPStatus(err); st == 401 || st == 403 || st == 404 {
-			return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: Shock refused the download (HTTP %d): %v", spec.NodeID, spec.Host, st, err)}
-		}
-		return fmt.Errorf("image node %s on %s: download: %w", spec.NodeID, spec.Host, err)
+		_ = unlinkAt(entry, partName, false)
+		return c.fetchError(ctx, spec, err)
 	}
 	if c.readMD5(sha) == "" {
-		if err := c.writeMD5(sha, got.MD5); err != nil {
+		if err := c.writeMD5(entry, got.MD5); err != nil {
 			c.logger.Warn("image md5 not recorded; a later use needs the node's sha256 or a full download", "sha256", sha, "error", err)
 		}
 	}
-	path := c.imagePath(sha)
-	if keepExisting {
-		if id, _ := entryIdentity(path); id != "" {
-			_ = os.Remove(partPath)
-			return nil
-		}
-	}
-	if err := os.Rename(partPath, path); err != nil {
-		_ = os.Remove(partPath)
+	if err := unix.Renameat(dfd(entry), partName, dfd(entry), artifactImageName); err != nil {
+		_ = unlinkAt(entry, partName, false)
 		return fmt.Errorf("artifact cache: place image %s: %w", sha, err)
 	}
+	path := c.imagePath(sha)
 	c.digests.remember(path, sha)
 	c.logger.Info("image fetched into the artifact cache", "sha256", sha, "node_id", spec.NodeID, "host", spec.Host, "bytes", got.Size)
 	return nil
 }
 
-// writeMD5 records the md5 of the entry's download (0444, via a temporary
-// file renamed into place).
-func (c *artifactCache) writeMD5(sha, md5 string) error {
-	dir := c.entryDir(sha)
-	f, err := createPart(dir)
+// verifyAccess downloads spec's image with src into a temporary file of its
+// entry (".verify-<hex>", not counted against the limits, nothing evicted
+// for it), checks size and sha256, and removes it: the task's proof that it
+// may read the node's bytes when Shock records no checksum.
+func (c *artifactCache) verifyAccess(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource) error {
+	entry, err := c.openDir(spec.SHA256)
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	defer entry.Close()
+	f, err := createTempAt(entry, artifactVerifyPrefix)
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	name := filepath.Base(f.Name())
+	defer func() { _ = unlinkAt(entry, name, false) }()
+	_, err = src.FetchVerified(ctx, spec.Host, spec.NodeID, f, staging.VerifiedFetch{
+		Size: size, SHA256: spec.SHA256, FirstByteTimeout: c.firstByte,
+	}, staging.StageOptions{})
+	_ = f.Close()
+	if err != nil {
+		return c.fetchError(ctx, spec, err)
+	}
+	return nil
+}
+
+// writeMD5 records the md5 of the entry's download in its directory entry
+// (0444, via a temporary file renamed into place).
+func (c *artifactCache) writeMD5(entry *os.File, md5 string) error {
+	f, err := createTempAt(entry, artifactPartPrefix)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
+	tmp := filepath.Base(f.Name())
 	_, err = f.WriteString(md5 + "\n")
 	if err == nil {
 		err = f.Chmod(0o444)
@@ -529,24 +695,23 @@ func (c *artifactCache) writeMD5(sha, md5 string) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, filepath.Join(dir, artifactMD5Name))
+		err = unix.Renameat(dfd(entry), tmp, dfd(entry), artifactMD5Name)
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
+		_ = unlinkAt(entry, tmp, false)
 	}
 	return err
 }
 
-// createPart creates a new temporary file ".part-<16 hex>" in dir, 0600,
+// createTempAt creates a new temporary file "<prefix><16 hex>" in d, 0600,
 // O_EXCL|O_NOFOLLOW.
-func createPart(dir string) (*os.File, error) {
+func createTempAt(d *os.File, prefix string) (*os.File, error) {
 	for i := 0; i < 10; i++ {
 		var b [8]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return nil, err
 		}
-		p := filepath.Join(dir, artifactPartPrefix+hex.EncodeToString(b[:]))
-		f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		f, err := openAt(d, prefix+hex.EncodeToString(b[:]), unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0o600)
 		if err == nil {
 			return f, nil
 		}
@@ -560,29 +725,41 @@ func createPart(dir string) (*os.File, error) {
 // reserve makes room for size bytes of the entry sha and creates its
 // preallocated temporary file, all under the cache lock, so concurrent
 // fetches (also of other worker processes on this host) see each other's
-// reservations.
-func (c *artifactCache) reserve(ctx context.Context, sha string, size int64) (*os.File, error) {
+// reservations. It returns the file and the entry's open directory.
+func (c *artifactCache) reserve(ctx context.Context, sha string, size int64) (*os.File, *os.File, error) {
 	lock, err := c.lockWait(ctx, c.lockPath(artifactCacheLockName), syscall.LOCK_EX)
 	if err != nil {
-		return nil, fmt.Errorf("artifact cache: lock: %w", err)
+		return nil, nil, fmt.Errorf("artifact cache: lock: %w", err)
 	}
 	defer unlockFile(lock)
 	if err := c.evictLocked(size, sha); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := makePrivateDir(c.entryDir(sha), false); err != nil {
-		return nil, fmt.Errorf("artifact cache: %w", err)
-	}
-	f, err := createPart(c.entryDir(sha))
+	root, err := c.openDir()
 	if err != nil {
-		return nil, fmt.Errorf("artifact cache: %w", err)
+		return nil, nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	err = mkPrivateAt(root, sha)
+	_ = root.Close()
+	if err != nil {
+		return nil, nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	entry, err := c.openDir(sha)
+	if err != nil {
+		return nil, nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	f, err := createTempAt(entry, artifactPartPrefix)
+	if err != nil {
+		_ = entry.Close()
+		return nil, nil, fmt.Errorf("artifact cache: %w", err)
 	}
 	if err := staging.PreallocateFile(f, size); err != nil {
 		_ = f.Close()
-		_ = os.Remove(f.Name())
-		return nil, fmt.Errorf("artifact cache: no room for the image (%d bytes) on the cache's file system: %w", size, err)
+		_ = unlinkAt(entry, filepath.Base(f.Name()), false)
+		_ = entry.Close()
+		return nil, nil, fmt.Errorf("artifact cache: no room for the image (%d bytes) on the cache's file system: %w", size, err)
 	}
-	return f, nil
+	return f, entry, nil
 }
 
 // cacheEntry is an entry found by a scan.
@@ -592,38 +769,58 @@ type cacheEntry struct {
 	lastUsed time.Time
 }
 
+// countedName reports whether a file of an entry counts against the limits.
+func countedName(n string) bool {
+	return n == artifactImageName || n == artifactMD5Name || n == artifactUsedName || artifactPartPattern.MatchString(n)
+}
+
+// removableName reports whether a file of an entry may be removed.
+func removableName(n string) bool {
+	return countedName(n) || artifactVerifyPattern.MatchString(n)
+}
+
 // scan lists the entries (names of the expected form only, directories,
-// not links) with their size and last use.
+// not links) with the size of their counted files and their last use.
 func (c *artifactCache) scan() ([]cacheEntry, error) {
-	des, err := os.ReadDir(c.dir)
+	root, err := c.openDir()
+	if err != nil {
+		return nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	defer root.Close()
+	names, err := root.Readdirnames(-1)
 	if err != nil {
 		return nil, fmt.Errorf("artifact cache: %w", err)
 	}
 	var out []cacheEntry
-	for _, de := range des {
-		if !artifactSHAPattern.MatchString(de.Name()) || de.Type() != fs.ModeDir {
+	for _, name := range names {
+		if !artifactSHAPattern.MatchString(name) {
 			continue
 		}
-		e := cacheEntry{sha: de.Name()}
-		dir := c.entryDir(e.sha)
-		files, err := os.ReadDir(dir)
+		if st, err := statAt(root, name); err != nil || !isDirStat(st) {
+			continue
+		}
+		d, err := c.openDir(name)
 		if err != nil {
 			continue
 		}
+		e := cacheEntry{sha: name}
+		files, _ := d.Readdirnames(-1)
 		var newest time.Time
 		for _, f := range files {
-			fi, err := os.Lstat(filepath.Join(dir, f.Name()))
-			if err != nil || !fi.Mode().IsRegular() {
+			st, err := statAt(d, f)
+			if err != nil || !isRegStat(st) || !countedName(f) {
 				continue
 			}
-			e.bytes += fi.Size()
-			if f.Name() == artifactUsedName {
-				e.lastUsed = fi.ModTime()
+			mtime := statMtime(st)
+			e.bytes += st.Size
+			if f == artifactUsedName {
+				e.lastUsed = mtime
 			}
-			if fi.ModTime().After(newest) {
-				newest = fi.ModTime()
+			if mtime.After(newest) {
+				newest = mtime
 			}
 		}
+		_ = d.Close()
 		if e.lastUsed.IsZero() {
 			e.lastUsed = newest
 		}
@@ -637,9 +834,14 @@ func (c *artifactCache) scan() ([]cacheEntry, error) {
 // until need more bytes fit within the size limit and leave the minimum
 // free space. An entry is removed only when its use lock can be taken
 // exclusively without blocking and no live pin holds it; keep (the entry
-// being fetched) never is. When the room cannot be made, the error names
-// the limits and the entries in use.
+// being fetched) never is. Whether the room can be made is decided first,
+// with the entries that could be removed: when it cannot (need above the
+// size limit, or not enough to remove), nothing is removed and the error
+// names the limits and the entries in use.
 func (c *artifactCache) evictLocked(need int64, keep string) error {
+	if need > 0 && c.maxBytes > 0 && need > c.maxBytes {
+		return fmt.Errorf("artifact cache %s: an image of %d bytes is larger than the cache's limit of %d bytes (--artifact-cache-size); nothing was removed", c.dir, need, c.maxBytes)
+	}
 	entries, err := c.scan()
 	if err != nil {
 		return err
@@ -655,28 +857,44 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 			return fmt.Errorf("artifact cache: cannot read the free space of its file system (--artifact-cache-min-free): %w", err)
 		}
 	}
-	fits := func() bool {
+	fits := func(total, free int64) bool {
 		return (c.maxBytes == 0 || total+need <= c.maxBytes) && (c.minFree == 0 || free-need >= c.minFree)
 	}
+
+	// Plan: lock each entry to remove (held until it is removed or the plan
+	// is dropped), counting the room it frees.
+	type planned struct {
+		e       cacheEntry
+		lock    *os.File
+		expired bool
+	}
+	var plan []planned
+	defer func() {
+		for _, p := range plan {
+			_ = unlockFile(p.lock)
+		}
+	}()
 	now := c.now()
 	var inUse []string
+	planTotal, planFree := total, free
 	for _, e := range entries {
 		expired := c.maxAge > 0 && now.Sub(e.lastUsed) > c.maxAge
-		if e.sha == keep || (!expired && fits()) {
+		if e.sha == keep || (!expired && fits(planTotal, planFree)) {
 			continue
 		}
-		if !c.tryEvict(e.sha) {
+		lock, ok := c.lockEvictable(e.sha)
+		if !ok {
 			inUse = append(inUse, e.sha)
 			continue
 		}
-		total -= e.bytes
-		if free >= 0 {
-			free += e.bytes
+		plan = append(plan, planned{e: e, lock: lock, expired: expired})
+		planTotal -= e.bytes
+		if planFree >= 0 {
+			planFree += e.bytes
 		}
-		c.logger.Info("artifact cache entry removed", "sha256", e.sha, "bytes", e.bytes, "last_used", e.lastUsed.UTC().Format(time.RFC3339), "expired", expired)
 	}
-	if need > 0 && !fits() {
-		msg := fmt.Sprintf("artifact cache %s cannot make room for an image of %d bytes", c.dir, need)
+	if need > 0 && !fits(planTotal, planFree) {
+		msg := fmt.Sprintf("artifact cache %s cannot make room for an image of %d bytes (nothing was removed)", c.dir, need)
 		if c.maxBytes > 0 {
 			msg += fmt.Sprintf("; limit %d bytes (--artifact-cache-size), %d in use by entries", c.maxBytes, total)
 		}
@@ -688,46 +906,98 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 		}
 		return errors.New(msg)
 	}
+	for _, p := range plan {
+		if !c.removeEntry(p.e.sha) {
+			continue
+		}
+		total -= p.e.bytes
+		if free >= 0 {
+			free += p.e.bytes
+		}
+		c.logger.Info("artifact cache entry removed", "sha256", p.e.sha, "bytes", p.e.bytes, "last_used", p.e.lastUsed.UTC().Format(time.RFC3339), "expired", p.expired)
+	}
+	if need > 0 && !fits(total, free) {
+		return fmt.Errorf("artifact cache %s cannot make room for an image of %d bytes: an entry could not be removed completely", c.dir, need)
+	}
 	return nil
 }
 
-// tryEvict removes the entry sha when nothing uses it: its use lock taken
-// exclusively without blocking, and no live pin.
-func (c *artifactCache) tryEvict(sha string) bool {
+// lockEvictable takes the use lock of the entry sha exclusively without
+// blocking and checks that no live pin holds it; the lock is returned held.
+func (c *artifactCache) lockEvictable(sha string) (*os.File, bool) {
 	lock, err := c.tryLock(c.lockPath(sha+".use"), syscall.LOCK_EX)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	defer unlockFile(lock)
 	if c.pinned(sha) {
-		return false
+		_ = unlockFile(lock)
+		return nil, false
 	}
-	dir := c.entryDir(sha)
-	des, err := os.ReadDir(dir)
+	return lock, true
+}
+
+// removeEntry removes the entry sha (called with its use lock held
+// exclusively): its files of an expected name, then its directory, then its
+// pins directory once empty. False when the entry is not gone (unexpected
+// files left).
+func (c *artifactCache) removeEntry(sha string) bool {
+	root, err := c.openDir()
 	if err != nil {
 		return false
 	}
-	var names []string
-	for _, de := range des {
-		names = append(names, de.Name())
+	defer root.Close()
+	if d, err := c.openDir(sha); err == nil {
+		names, _ := d.Readdirnames(-1)
+		for _, n := range names {
+			if removableName(n) {
+				if err := unlinkAt(d, n, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					c.logger.Warn("artifact cache file not removed", "sha256", sha, "file", n, "error", err)
+				}
+			}
+		}
+		_ = d.Close()
 	}
-	c.removeEntryFiles(sha, names...)
-	if err := os.Remove(dir); err != nil {
+	if err := unlinkAt(root, sha, true); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		c.logger.Warn("artifact cache entry not removed completely (unexpected files left)", "sha256", sha, "error", err)
 		return false
 	}
-	_ = os.Remove(filepath.Join(c.dir, artifactPinsDir, sha)) // empty once its dead pins are gone
+	if pins, err := c.openDir(artifactPinsDir); err == nil {
+		_ = unlinkAt(pins, sha, true) // empty once its dead pins are gone
+		_ = pins.Close()
+	}
 	return true
 }
 
-// removeEntryFiles removes the named files of the entry sha that have an
-// expected name (image, md5, last-use marker, temporary files). os.Remove
-// removes a link itself, never its target.
+// removeBadEntry removes what is wrong with the entry sha before it is
+// downloaded again: a link in the entry's place (the link itself), or the
+// image and its md5.
+func (c *artifactCache) removeBadEntry(sha string) {
+	root, err := c.openDir()
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	if st, err := statAt(root, sha); err == nil && !isDirStat(st) {
+		if err := unlinkAt(root, sha, false); err != nil {
+			c.logger.Warn("artifact cache: a non-directory in an entry's place not removed", "sha256", sha, "error", err)
+		}
+		return
+	}
+	c.removeEntryFiles(sha, artifactImageName, artifactMD5Name)
+}
+
+// removeEntryFiles removes the named files of the entry sha that have a
+// removable name (image, md5, last-use marker, temporary files), relative
+// to the entry's directory (a link is removed itself, never its target).
 func (c *artifactCache) removeEntryFiles(sha string, names ...string) {
-	dir := c.entryDir(sha)
+	d, err := c.openDir(sha)
+	if err != nil {
+		return
+	}
+	defer d.Close()
 	for _, n := range names {
-		if n == artifactImageName || n == artifactMD5Name || n == artifactUsedName || artifactPartPattern.MatchString(n) {
-			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if removableName(n) {
+			if err := unlinkAt(d, n, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				c.logger.Warn("artifact cache file not removed", "sha256", sha, "file", n, "error", err)
 			}
 		}
@@ -736,51 +1006,102 @@ func (c *artifactCache) removeEntryFiles(sha string, names ...string) {
 
 // touchUsed records a use of the entry sha (the .used marker's mtime).
 func (c *artifactCache) touchUsed(sha string) {
-	p := filepath.Join(c.entryDir(sha), artifactUsedName)
-	f, err := openCacheFile(p)
+	d, err := c.openDir(sha)
+	if err != nil {
+		c.logger.Debug("artifact cache: last use not recorded", "sha256", sha, "error", err)
+		return
+	}
+	defer d.Close()
+	f, err := openAt(d, artifactUsedName, unix.O_RDWR|unix.O_CREAT, 0o600)
 	if err != nil {
 		c.logger.Debug("artifact cache: last use not recorded", "sha256", sha, "error", err)
 		return
 	}
 	_ = f.Close()
-	now := c.now()
-	_ = os.Chtimes(p, now, now)
+	ts := unix.NsecToTimespec(c.now().UnixNano())
+	_ = unix.UtimesNanoAt(dfd(d), artifactUsedName, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 }
 
 // startup runs at the worker's start (after services were taken up): it
-// removes the temporary files of interrupted downloads (under each entry's
-// fetch lock, skipped while another process downloads it) and evicts what
-// the age and size limits require.
+// removes the temporary files of interrupted downloads and verifications
+// (under each entry's fetch lock, skipped while another process downloads
+// it) and stale temporary files of pins, then evicts what the age and size
+// limits require.
 func (c *artifactCache) startup() error {
-	des, err := os.ReadDir(c.dir)
+	root, err := c.openDir()
 	if err != nil {
 		return fmt.Errorf("artifact cache: %w", err)
 	}
-	for _, de := range des {
-		if !artifactSHAPattern.MatchString(de.Name()) || de.Type() != fs.ModeDir {
+	names, err := root.Readdirnames(-1)
+	if err != nil {
+		_ = root.Close()
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	for _, sha := range names {
+		if !artifactSHAPattern.MatchString(sha) {
 			continue
 		}
-		sha := de.Name()
+		if st, err := statAt(root, sha); err != nil || !isDirStat(st) {
+			continue
+		}
 		lock, err := c.tryLock(c.lockPath(sha+".fetch"), syscall.LOCK_EX)
 		if err != nil {
 			continue
 		}
-		files, _ := os.ReadDir(c.entryDir(sha))
-		var parts []string
-		for _, f := range files {
-			if artifactPartPattern.MatchString(f.Name()) {
-				parts = append(parts, f.Name())
+		if d, err := c.openDir(sha); err == nil {
+			files, _ := d.Readdirnames(-1)
+			var parts []string
+			for _, f := range files {
+				if artifactPartPattern.MatchString(f) || artifactVerifyPattern.MatchString(f) {
+					parts = append(parts, f)
+				}
 			}
+			_ = d.Close()
+			c.removeEntryFiles(sha, parts...)
 		}
-		c.removeEntryFiles(sha, parts...)
 		_ = unlockFile(lock)
 	}
+	_ = root.Close()
+	c.sweepPinParts()
+
 	lock, err := c.lockWait(context.Background(), c.lockPath(artifactCacheLockName), syscall.LOCK_EX)
 	if err != nil {
 		return fmt.Errorf("artifact cache: lock: %w", err)
 	}
 	defer unlockFile(lock)
 	return c.evictLocked(0, "")
+}
+
+// sweepPinParts removes the temporary files of pins (pins/<sha>/.part-*)
+// older than artifactStalePinPart, relative to each pin directory.
+func (c *artifactCache) sweepPinParts() {
+	pins, err := c.openDir(artifactPinsDir)
+	if err != nil {
+		return
+	}
+	defer pins.Close()
+	shas, _ := pins.Readdirnames(-1)
+	for _, sha := range shas {
+		if !artifactSHAPattern.MatchString(sha) {
+			continue
+		}
+		d, err := c.openDir(artifactPinsDir, sha)
+		if err != nil {
+			continue
+		}
+		files, _ := d.Readdirnames(-1)
+		for _, f := range files {
+			if !artifactPartPattern.MatchString(f) {
+				continue
+			}
+			st, err := statAt(d, f)
+			if err != nil || !isRegStat(st) || c.now().Sub(statMtime(st)) < artifactStalePinPart {
+				continue
+			}
+			_ = unlinkAt(d, f, false)
+		}
+		_ = d.Close()
+	}
 }
 
 // Pins: a service's image stays while the service's process lives, also
@@ -793,24 +1114,34 @@ func (c *artifactCache) pin(sha, taskID string, pid int, startTime uint64) error
 	if !artifactSHAPattern.MatchString(sha) || !validServiceTaskID(taskID) {
 		return errors.New("artifact cache: invalid pin")
 	}
-	dir := filepath.Join(c.dir, artifactPinsDir, sha)
-	if err := makePrivateDir(dir, false); err != nil {
+	pins, err := c.openDir(artifactPinsDir)
+	if err != nil {
 		return fmt.Errorf("artifact cache: %w", err)
 	}
-	f, err := createPart(dir)
+	err = mkPrivateAt(pins, sha)
+	_ = pins.Close()
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	d, err := c.openDir(artifactPinsDir, sha)
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	defer d.Close()
+	f, err := createTempAt(d, artifactPartPrefix)
 	if err != nil {
 		return fmt.Errorf("artifact cache: pin: %w", err)
 	}
-	tmp := f.Name()
+	tmp := filepath.Base(f.Name())
 	_, err = fmt.Fprintf(f, "%d %d\n", pid, startTime)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, filepath.Join(dir, taskID))
+		err = unix.Renameat(dfd(d), tmp, dfd(d), taskID)
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
+		_ = unlinkAt(d, tmp, false)
 		return fmt.Errorf("artifact cache: pin: %w", err)
 	}
 	return nil
@@ -821,28 +1152,50 @@ func (c *artifactCache) unpin(sha, taskID string) {
 	if !artifactSHAPattern.MatchString(sha) || !validServiceTaskID(taskID) {
 		return
 	}
-	_ = os.Remove(filepath.Join(c.dir, artifactPinsDir, sha, taskID))
+	d, err := c.openDir(artifactPinsDir, sha)
+	if err != nil {
+		return
+	}
+	defer d.Close()
+	_ = unlinkAt(d, taskID, false)
 }
 
 // pinned reports whether a live pin holds the entry sha; pins of processes
 // that are gone are removed. A pin that cannot be read or parsed holds the
-// entry (WARN: remove it by hand once its service is gone).
+// entry (WARN: remove it by hand once its service is gone); a symbolic link
+// in a pin's place is no pin (removed itself, with a WARN), and a pins
+// directory that is not a directory holds nothing.
 func (c *artifactCache) pinned(sha string) bool {
-	dir := filepath.Join(c.dir, artifactPinsDir, sha)
-	des, err := os.ReadDir(dir)
+	d, err := c.openDir(artifactPinsDir, sha)
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			c.logger.Warn("artifact cache pins of an entry not readable (not a directory?); not counted", "sha256", sha, "error", err)
+		}
 		return false
 	}
+	defer d.Close()
+	names, _ := d.Readdirnames(-1)
 	held := false
-	for _, de := range des {
-		name := de.Name()
+	for _, name := range names {
 		if !validServiceTaskID(name) || artifactPartPattern.MatchString(name) {
 			continue
 		}
-		p := filepath.Join(dir, name)
-		pid, start, err := readPin(p)
+		if st, err := statAt(d, name); err == nil && !isRegStat(st) {
+			c.logger.Warn("artifact cache: not a pin file (removed if a link)", "sha256", sha, "pin", name)
+			if uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
+				_ = unlinkAt(d, name, false)
+			}
+			continue
+		}
+		f, err := openAt(d, name, unix.O_RDONLY, 0)
+		var pid int
+		var start uint64
+		if err == nil {
+			pid, start, err = parsePin(f)
+			_ = f.Close()
+		}
 		if err != nil {
-			c.logger.Warn("artifact cache pin not readable; its entry is kept", "pin", p, "error", err)
+			c.logger.Warn("artifact cache pin not readable; its entry is kept", "sha256", sha, "pin", name, "error", err)
 			held = true
 			continue
 		}
@@ -850,7 +1203,7 @@ func (c *artifactCache) pinned(sha string) bool {
 			held = true
 			continue
 		}
-		_ = os.Remove(p)
+		_ = unlinkAt(d, name, false)
 	}
 	return held
 }
@@ -862,7 +1215,12 @@ func readPin(p string) (int, uint64, error) {
 		return 0, 0, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, artifactPinMaxBytes))
+	return parsePin(f)
+}
+
+// parsePin parses a pin's content "<pid> <start time>".
+func parsePin(r io.Reader) (int, uint64, error) {
+	b, err := io.ReadAll(io.LimitReader(r, artifactPinMaxBytes))
 	if err != nil {
 		return 0, 0, err
 	}

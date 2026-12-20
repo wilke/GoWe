@@ -945,6 +945,14 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 			return nil, err
 		}
 	}
+	// Only the artifact cache launches its own images (fetched and
+	// authorised for this task); a tool naming a cached file by path, or a
+	// link to one, is refused.
+	if !opts.ResolvedImageCached {
+		if err := CheckImageNotDenied(resolvedImage, opts.InputRoots); err != nil {
+			return nil, err
+		}
+	}
 	e.logger.Debug("resolved apptainer image", "original", dockerImage, "resolved", resolvedImage)
 	// The submitted reference passed runtimearg.Image in the resolution; the
 	// resolved path may hold the operator's --image-dir (white space

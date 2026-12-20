@@ -65,8 +65,8 @@ func TestValidateArtifactCacheFlags(t *testing.T) {
 func TestCheckArtifactCacheLocation(t *testing.T) {
 	base := t.TempDir()
 	dir := func(names ...string) string { return filepath.Join(append([]string{base}, names...)...) }
-	work, roots, bind, data, pre, out, shared, home := dir("work"), dir("roots"), dir("bind"), dir("data"), dir("pre"), dir("out"), dir("shared"), dir("home")
-	for _, d := range []string{work, roots, bind, data, pre, out, shared, home} {
+	work, roots, bind, data, pre, out, shared, images := dir("work"), dir("roots"), dir("bind"), dir("data"), dir("pre"), dir("out"), dir("shared"), dir("images")
+	for _, d := range []string{work, roots, bind, data, pre, out, shared, images} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -75,9 +75,8 @@ func TestCheckArtifactCacheLocation(t *testing.T) {
 	if err := os.Symlink(work, link); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", home)
 	cfg := func(cache string, mod func(*Config)) Config {
-		c := Config{ArtifactCacheDir: cache, WorkDir: work, InputRoots: []string{roots}, PreStageDir: pre, StageOut: "file://" + out}
+		c := Config{ArtifactCacheDir: cache, WorkDir: work, InputRoots: []string{roots}, PreStageDir: pre, StageOut: "file://" + out, ImageDir: images}
 		c.Stager.Shared.Enabled = true
 		c.Stager.Shared.StageOutDir = shared
 		if mod != nil {
@@ -102,8 +101,8 @@ func TestCheckArtifactCacheLocation(t *testing.T) {
 		{"under --pre-stage-dir", cfg(filepath.Join(pre, "c"), nil), "--pre-stage-dir"},
 		{"under the file stage-out", cfg(filepath.Join(out, "c"), nil), "--stage-out"},
 		{"under the shared stage-out", cfg(filepath.Join(shared, "c"), nil), "--shared-stage-out-dir"},
-		{"under $HOME with containall", cfg(filepath.Join(home, "c"), nil), ""},
-		{"under $HOME without containall", cfg(filepath.Join(home, "c"), func(c *Config) { c.ApptainerNoContainall = true }), "$HOME"},
+		{"under --image-dir", cfg(filepath.Join(images, "c"), nil), "--image-dir"},
+		{"above --image-dir", cfg(dir("cache2"), func(c *Config) { c.ImageDir = dir("cache2", "images") }), "--image-dir"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,7 +115,9 @@ func TestCheckArtifactCacheLocation(t *testing.T) {
 }
 
 // artifact_fetch is advertised only with the Apptainer runtime, a usable
-// cache and at least one --shock-host; the hosts are normalised.
+// cache and at least one --shock-host; the hosts are normalised. Another
+// runtime keeps the cache without advertising; --apptainer-no-containall
+// stops the start before anything is created.
 func TestSetupArtifactCache_Advertise(t *testing.T) {
 	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
 	work := t.TempDir()
@@ -131,8 +132,9 @@ func TestSetupArtifactCache_Advertise(t *testing.T) {
 	}{
 		{"no cache dir", false, "apptainer", []string{"shock.example.org"}, false, false, nil},
 		{"apptainer and a host", true, "apptainer", []string{"Shock.Example.org:443", "127.0.0.1:7445"}, true, true, []string{"shock.example.org", "127.0.0.1:7445"}},
-		{"docker runtime", true, "docker", []string{"shock.example.org"}, true, false, nil},
 		{"no --shock-host", true, "apptainer", nil, true, false, nil},
+		{"docker runtime: cache kept, not advertised", true, "docker", []string{"shock.example.org"}, true, false, nil},
+		{"no container runtime: cache kept, not advertised", true, "", []string{"shock.example.org"}, true, false, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,6 +156,31 @@ func TestSetupArtifactCache_Advertise(t *testing.T) {
 	cfg := Config{WorkDir: work, ArtifactCacheDir: filepath.Join(work, "cache")}
 	if _, _, _, err := setupArtifactCache(cfg, "apptainer", nil, nil, lg); err == nil {
 		t.Error("cache under --workdir accepted")
+	}
+	refusals := []struct {
+		name    string
+		runtime string
+		mod     func(*Config)
+		want    string
+	}{
+		{"--apptainer-no-containall", "apptainer", func(c *Config) { c.ApptainerNoContainall = true }, "--apptainer-no-containall"},
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "cache")
+			cfg := Config{WorkDir: work, ArtifactCacheDir: dir}
+			cfg.Stager.Shock.Hosts = []string{"shock.example.org"}
+			if tc.mod != nil {
+				tc.mod(&cfg)
+			}
+			_, _, _, err := setupArtifactCache(cfg, tc.runtime, nil, nil, lg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Errorf("the cache dir was created: %v", err)
+			}
+		})
 	}
 }
 

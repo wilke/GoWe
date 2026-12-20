@@ -130,6 +130,12 @@ type Options struct {
 	// against the blessed digests, so verification and launch use the same file.
 	ResolvedImage string
 
+	// ResolvedImageCached marks ResolvedImage as set by the worker's
+	// artifact cache (a Shock image fetched and authorised for this task).
+	// Any other image, resolved here or given in ResolvedImage, must not lie
+	// in the cache (CheckImageNotDenied with InputRoots' DenyRoots entries).
+	ResolvedImageCached bool
+
 	// GPU configuration for container execution.
 	GPU GPUConfig
 

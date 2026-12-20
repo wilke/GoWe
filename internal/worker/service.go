@@ -587,6 +587,10 @@ func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest,
 	if err != nil {
 		return "", "", fmt.Errorf("service image: %w", err)
 	}
+	// A cached Shock image only through its Shock reference (fetchTaskImage).
+	if err := toolexec.CheckImageNotDenied(path, w.inputRoots); err != nil {
+		return "", "", fmt.Errorf("service image: %w", err)
+	}
 	if filepath.IsAbs(path) {
 		fi, serr := os.Stat(path)
 		switch {
@@ -739,6 +743,7 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 
 	if resolvedImage != "" {
 		cfg.ResolvedImage = resolvedImage
+		cfg.ResolvedImageCached = cached != nil
 	}
 	gpus := w.serviceGPUs(gpu, hold)
 	// The declared memory of a shared service (0: whole devices or none).

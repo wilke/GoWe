@@ -72,6 +72,7 @@ type Config struct {
 	NoContainer           bool                 // Force local execution even with DockerRequirement
 	ImageDir              string               // Base directory for resolving relative .sif image paths
 	ResolvedImage         string               // Apptainer: exact verified image path to launch (skips re-resolution)
+	ResolvedImageCached   bool                 // ResolvedImage is the artifact cache's (toolexec.Options.ResolvedImageCached)
 	GPU                   toolexec.GPUConfig   // GPU configuration
 	MaxCPUs               int                  // Worker max CPUs (0 = no limit)
 	MaxMemMB              int64                // Worker max memory in MiB (0 = no limit)
@@ -431,27 +432,28 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 		logger.Debug("built command", "cmd", toolexec.MaskSecretValues(cmdResult.Command, cfg.SecretValues))
 		executor := toolexec.NewExecutor(logger)
 		execResult, execErr = executor.Execute(ctx, &toolexec.Options{
-			Tool:            tool,
-			Command:         cmdResult,
-			Inputs:          mergedInputs,
-			WorkDir:         workDir,
-			OutDir:          outDir,
-			Mode:            toolexec.ModeApptainer,
-			DockerImage:     dockerImage,
-			ImageDir:        cfg.ImageDir,
-			ResolvedImage:   cfg.ResolvedImage,
-			ContainerMounts: containerMounts,
-			DockerOutputDir: dockerOutputDir,
-			Namespaces:      cfg.Namespaces,
-			GPU:             cfg.GPU,
-			Resources:       resources,
-			JobRequirements: cfg.JobRequirements,
-			Runtime:         runtime,
-			ExtraBinds:      cfg.ExtraBinds,
-			InputRoots:      cfg.InputRoots,
-			SecretEnvVars:   cfg.SecretEnvVars,
-			EnvVars:         cfg.EnvVars,
-			MaskSecrets:     cfg.SecretValues,
+			Tool:                tool,
+			Command:             cmdResult,
+			Inputs:              mergedInputs,
+			WorkDir:             workDir,
+			OutDir:              outDir,
+			Mode:                toolexec.ModeApptainer,
+			DockerImage:         dockerImage,
+			ImageDir:            cfg.ImageDir,
+			ResolvedImage:       cfg.ResolvedImage,
+			ResolvedImageCached: cfg.ResolvedImageCached,
+			ContainerMounts:     containerMounts,
+			DockerOutputDir:     dockerOutputDir,
+			Namespaces:          cfg.Namespaces,
+			GPU:                 cfg.GPU,
+			Resources:           resources,
+			JobRequirements:     cfg.JobRequirements,
+			Runtime:             runtime,
+			ExtraBinds:          cfg.ExtraBinds,
+			InputRoots:          cfg.InputRoots,
+			SecretEnvVars:       cfg.SecretEnvVars,
+			EnvVars:             cfg.EnvVars,
+			MaskSecrets:         cfg.SecretValues,
 
 			ApptainerNoContainall: cfg.ApptainerNoContainall,
 			Service:               cfg.Service,

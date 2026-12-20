@@ -317,7 +317,10 @@ func TestArtifactCache_ChangedFileFetchedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.release()
-	// Same size, other bytes.
+	// Same size, other bytes, after a coarse timestamp tick (the kernel
+	// stamps ctime/mtime with a few milliseconds' granularity: a change
+	// within the same tick keeps the file's identity).
+	time.Sleep(20 * time.Millisecond)
 	if err := os.Chmod(u.path, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -587,13 +590,38 @@ func TestOpenArtifactCache_Refusals(t *testing.T) {
 	if _, err := openArtifactCache(artifactCacheConfig{Dir: file}, &digestCache{}, lg); err == nil {
 		t.Error("cache dir that is a file accepted")
 	}
+	// An existing directory with group or other access is refused, not
+	// changed.
+	if _, err := openArtifactCache(artifactCacheConfig{Dir: real}, &digestCache{}, lg); err == nil || !strings.Contains(err.Error(), "mode 0755") {
+		t.Errorf("0755 cache dir: err = %v", err)
+	}
+	if fi, _ := os.Lstat(real); fi.Mode().Perm() != 0o755 {
+		t.Errorf("the refused dir was changed to %v", fi.Mode().Perm())
+	}
+	// A subdirectory likewise.
+	if err := os.Chmod(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(real, artifactLocksDir), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openArtifactCache(artifactCacheConfig{Dir: real}, &digestCache{}, lg); err == nil || !strings.Contains(err.Error(), "mode 0750") {
+		t.Errorf("0750 locks dir: err = %v", err)
+	}
+	if err := os.Chmod(filepath.Join(real, artifactLocksDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	c, err := openArtifactCache(artifactCacheConfig{Dir: real}, &digestCache{}, lg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fi, _ := os.Lstat(real)
-	if fi.Mode().Perm() != 0o700 {
-		t.Errorf("existing dir mode %v, want 0700", fi.Mode().Perm())
+	// A missing one is created 0700.
+	created := filepath.Join(base, "new", "cache")
+	if _, err := openArtifactCache(artifactCacheConfig{Dir: created}, &digestCache{}, lg); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(created); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("created dir: %v, %v; want mode 0700", fi, err)
 	}
 	if _, ok := c.shaOfImage(filepath.Join(c.dir, strings.Repeat("e", 64), artifactImageName)); !ok {
 		t.Error("shaOfImage")

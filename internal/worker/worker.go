@@ -1840,6 +1840,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 		// The cached file, never the shock:// reference.
 		cfg.ContainerRuntime = "apptainer"
 		cfg.ResolvedImage = image.path
+		cfg.ResolvedImageCached = true
 	}
 
 	// Execute the tool.
@@ -2139,7 +2140,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 	// Local inputs must lie below the worker's input roots (when set)
 	// before stage-in reads or links any of them.
 	for k, v := range job {
-		if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+		if err := toolexec.CheckJobInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 			return nil, err
 		}
 	}
@@ -2164,7 +2165,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		}
 		// The companions just resolved, before loadContents reads any file.
 		for k, v := range job {
-			if err := toolexec.CheckJobInputs(k, v, w.inputRoots); err != nil {
+			if err := toolexec.CheckJobInputs(k, v, w.inputRoots, cfg.CWLDir); err != nil {
 				return nil, err
 			}
 		}

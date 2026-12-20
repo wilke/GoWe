@@ -87,8 +87,9 @@ func splitRoots(roots []string) (allow, deny []string) {
 // such.
 //
 // Entries made by DenyRoots refuse every path whose lexical form or real
-// path lies below their directory, whatever the other roots; with deny
-// entries only, any other path passes (also one that cannot be resolved).
+// path is their directory, lies below it or is an ancestor of it (a
+// directory containing it), whatever the other roots; with deny entries
+// only, any other path passes (also one that cannot be resolved).
 func CheckInputPath(path string, roots []string) error {
 	if len(roots) == 0 {
 		return nil
@@ -110,8 +111,8 @@ func CheckInputPath(path string, roots []string) error {
 	if err == nil {
 		real, missing, err = resolveInputPath(abs)
 	}
-	if len(deny) > 0 && (belowRoot(lexical, deny) || (err == nil && belowRoot(real, deny))) {
-		return fmt.Errorf("local path %s is %w: it lies in the worker's artifact cache, which no job may read", path, ErrInputOutsideRoots)
+	if len(deny) > 0 && (touchesRoot(lexical, deny) || (err == nil && touchesRoot(real, deny))) {
+		return fmt.Errorf("local path %s is %w: it lies in or contains the worker's artifact cache, which no job may read", path, ErrInputOutsideRoots)
 	}
 	if len(roots) == 0 {
 		return nil
@@ -250,6 +251,50 @@ func resolveInputPath(p string) (string, bool, error) {
 	}
 }
 
+// touchesRoot reports whether path is a root, lies below one or is an
+// ancestor of one.
+func touchesRoot(path string, roots []string) bool {
+	if belowRoot(path, roots) {
+		return true
+	}
+	for _, r := range roots {
+		if rel, err := filepath.Rel(path, r); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckImageNotDenied refuses a resolved Apptainer image (a local path; a
+// reference with a scheme such as docker://... passes) whose lexical form
+// or real path lies below a DenyRoots entry of roots: only the artifact
+// cache itself launches its images (Options.ResolvedImageCached). No deny
+// entries: nothing is checked.
+func CheckImageNotDenied(image string, roots []string) error {
+	_, deny := splitRoots(roots)
+	if len(deny) == 0 || strings.Contains(image, "://") {
+		return nil
+	}
+	refused := fmt.Errorf("container image %s lies in the worker's artifact cache: a tool names a cached image only by its Shock reference", image)
+	abs, err := filepath.Abs(image)
+	if err != nil {
+		return fmt.Errorf("container image %s cannot be checked: %w", image, err)
+	}
+	if belowRoot(abs, deny) {
+		return refused
+	}
+	real, _, err := resolveInputPath(abs)
+	switch {
+	case errors.Is(err, errDangling):
+		// Apptainer cannot open it either.
+	case err != nil:
+		return fmt.Errorf("container image %s cannot be checked: %w", image, err)
+	case belowRoot(real, deny):
+		return refused
+	}
+	return nil
+}
+
 // belowRoot reports whether path is a root or lies below one.
 func belowRoot(path string, roots []string) bool {
 	for _, r := range roots {
@@ -272,27 +317,38 @@ func CheckLocalInputs(inputID string, v any, roots []string, baseDir string) err
 	if len(roots) == 0 {
 		return nil
 	}
-	return checkLocalValue(inputID, v, roots, baseDir, false, false)
+	return checkLocalValue(inputID, v, roots, []string{baseDir}, false, false)
 }
 
 // CheckJobInputs is CheckLocalInputs for the job of a worker task, whose
 // local paths the server always sends absolute: with roots, a local path or
 // location that is not absolute is refused as well, instead of being
 // resolved against a directory other than the one later code opens it in.
-// No roots: nothing is checked.
-func CheckJobInputs(inputID string, v any, roots []string) error {
+// With DenyRoots entries alone a relative path is accepted, and checked as
+// taken in the current directory and below each of baseDirs (the
+// directories readers resolve it in, such as the tool's directory). No
+// roots: nothing is checked.
+func CheckJobInputs(inputID string, v any, roots []string, baseDirs ...string) error {
 	if len(roots) == 0 {
 		return nil
 	}
 	// Absolute paths are required with an allow-list only (not for DenyRoots
 	// entries alone).
 	allow, _ := splitRoots(roots)
-	return checkLocalValue(inputID, v, roots, "", false, len(allow) > 0)
+	bases := []string{""}
+	for _, b := range baseDirs {
+		if b != "" {
+			bases = append(bases, b)
+		}
+	}
+	return checkLocalValue(inputID, v, roots, bases, false, len(allow) > 0)
 }
 
-// checkLocalValue is CheckLocalInputs; fileEntry marks v as an entry of a
-// listing or secondaryFiles; requireAbs refuses a relative local path.
-func checkLocalValue(inputID string, v any, roots []string, baseDir string, fileEntry, requireAbs bool) error {
+// checkLocalValue is CheckLocalInputs; bases are the directories a relative
+// path is taken in ("" = the current directory), each checked; fileEntry
+// marks v as an entry of a listing or secondaryFiles; requireAbs refuses a
+// relative local path.
+func checkLocalValue(inputID string, v any, roots []string, bases []string, fileEntry, requireAbs bool) error {
 	switch val := v.(type) {
 	case map[string]any:
 		class, _ := val["class"].(string)
@@ -325,33 +381,41 @@ func checkLocalValue(inputID string, v any, roots []string, baseDir string, file
 					if p == "" {
 						continue
 					}
+					candidates := []string{p}
 					if !filepath.IsAbs(p) {
 						if requireAbs {
 							return fmt.Errorf("input %s: local %s %q is not absolute (a worker with --input-root accepts only absolute local paths)", inputID, key, s)
 						}
-						// Joined as the readers join it: below baseDir
+						// Joined as the readers join it: below a base
 						// with filepath.Join (loadContents, defaults),
 						// else opened in the current directory, which
 						// CheckInputPath takes without cleaning.
-						if baseDir != "" {
-							p = filepath.Join(baseDir, p)
+						candidates = candidates[:0]
+						for _, b := range bases {
+							if b == "" {
+								candidates = append(candidates, p)
+							} else {
+								candidates = append(candidates, filepath.Join(b, p))
+							}
 						}
 					}
-					if err := CheckInputPath(p, roots); err != nil {
-						return fmt.Errorf("input %s: %w", inputID, err)
+					for _, c := range candidates {
+						if err := CheckInputPath(c, roots); err != nil {
+							return fmt.Errorf("input %s: %w", inputID, err)
+						}
 					}
 				}
 			}
 		}
 		for k, nested := range val {
 			entries := fileObj && (k == "listing" || k == "secondaryFiles")
-			if err := checkLocalValue(inputID+"."+k, nested, roots, baseDir, entries, requireAbs); err != nil {
+			if err := checkLocalValue(inputID+"."+k, nested, roots, bases, entries, requireAbs); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for i, item := range val {
-			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, baseDir, fileEntry, requireAbs); err != nil {
+			if err := checkLocalValue(fmt.Sprintf("%s[%d]", inputID, i), item, roots, bases, fileEntry, requireAbs); err != nil {
 				return err
 			}
 		}

@@ -446,7 +446,10 @@ MUST read the node with the task's own Shock credential through a handler bound 
 host on every use (cache hits included: 200, expected size, expected sha256 or recorded MD5;
 401/403/404 and an unreachable Shock fail the task), MUST verify size and sha256 of a
 download before placing it in the cache, and MUST give the runtime only the cached file's
-path. A task it cannot serve FAILS before launch.
+path. A task it cannot serve FAILS before launch. No other image path (an absolute or
+`--image-dir` path, or a link's target, in the cache) and no job input, mount or output in
+the cache or containing it is accepted. A worker with another runtime keeps its cache but
+does not register `artifact_fetch`.
 
 ---
 

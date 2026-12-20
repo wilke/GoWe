@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -102,14 +101,13 @@ func overlaps(a, b string) bool {
 // checkArtifactCacheLocation refuses a cache directory that tools can reach
 // (they could change cached images): at, under or above --workdir, an
 // --input-root, an --extra-bind, a --dataset, --pre-stage-dir, a file://
-// --stage-out or the shared stage-out directory (extraBinds and datasets as
-// hostres.ResolveBinds returned them); with --apptainer-no-containall, under
-// $HOME (bound into every container then). Paths are compared with their
-// symlinks resolved.
+// --stage-out, the shared stage-out directory (extraBinds and datasets as
+// hostres.ResolveBinds returned them) or --image-dir (a relative .sif name
+// resolves below it). Paths are compared with their symlinks resolved.
 func checkArtifactCacheLocation(cfg Config, extraBinds []toolexec.ExtraBind, datasets map[string]string) error {
 	cache := canonicalDir(cfg.ArtifactCacheDir)
 	type named struct{ flag, path string }
-	bound := []named{{"--workdir", cfg.WorkDir}, {"--pre-stage-dir", cfg.PreStageDir}}
+	bound := []named{{"--workdir", cfg.WorkDir}, {"--pre-stage-dir", cfg.PreStageDir}, {"--image-dir", cfg.ImageDir}}
 	for _, r := range cfg.InputRoots {
 		bound = append(bound, named{"--input-root", r})
 	}
@@ -130,30 +128,32 @@ func checkArtifactCacheLocation(cfg Config, extraBinds []toolexec.ExtraBind, dat
 			continue
 		}
 		if overlaps(cache, canonicalDir(b.path)) {
-			return fmt.Errorf("--artifact-cache-dir %s overlaps %s %s, which tools can read or write: use a directory of its own outside every path a task can reach", cfg.ArtifactCacheDir, b.flag, b.path)
-		}
-	}
-	if cfg.ApptainerNoContainall {
-		if home, err := os.UserHomeDir(); err == nil && home != "" && overlaps(cache, canonicalDir(home)) {
-			return fmt.Errorf("--artifact-cache-dir %s is under $HOME (%s), which Apptainer binds into every container without --containall (--apptainer-no-containall): use a directory outside $HOME", cfg.ArtifactCacheDir, home)
+			return fmt.Errorf("--artifact-cache-dir %s overlaps %s %s, which tools can reach: use a directory of its own outside every path a task can reach", cfg.ArtifactCacheDir, b.flag, b.path)
 		}
 	}
 	return nil
 }
 
-// setupArtifactCache applies --artifact-cache-dir at start-up (New): the
-// location rules (an error stops the start), then the cache itself
-// (openArtifactCache; a file system on which flock is not enforced leaves
-// the worker without a cache, with a WARN). It returns the cache (nil
-// without one), whether the worker advertises artifact_fetch, and the
-// normalised Shock hosts it advertises: only with the Apptainer runtime, a
-// cache and at least one --shock-host.
+// setupArtifactCache applies --artifact-cache-dir at start-up (New): no
+// --apptainer-no-containall (Apptainer then binds $HOME, /tmp, /var/tmp
+// and the working directory into every container) and the location rules,
+// each an error that stops the start before anything is created; then the
+// cache itself (openArtifactCache; a file system on which flock is not
+// enforced leaves the worker without a cache, with a WARN). It returns the
+// cache (nil without one), whether the worker advertises artifact_fetch,
+// and the normalised Shock hosts it advertises: only with the Apptainer
+// runtime (a Shock image is a .sif), a usable cache and at least one
+// --shock-host. Another runtime keeps the cache but advertises nothing
+// (INFO): the cache is not an Apptainer feature.
 func setupArtifactCache(cfg Config, containerRuntime string, extraBinds []toolexec.ExtraBind, datasets map[string]string, logger *slog.Logger) (cache *artifactCache, fetch bool, hosts []string, err error) {
 	if err := validateArtifactCacheFlags(cfg); err != nil {
 		return nil, false, nil, err
 	}
 	if cfg.ArtifactCacheDir == "" {
 		return nil, false, nil, nil
+	}
+	if cfg.ApptainerNoContainall {
+		return nil, false, nil, errors.New("--artifact-cache-dir cannot be used with --apptainer-no-containall: without --containall Apptainer binds $HOME, /tmp, /var/tmp and the working directory into every container")
 	}
 	if err := checkArtifactCacheLocation(cfg, extraBinds, datasets); err != nil {
 		return nil, false, nil, err
@@ -187,7 +187,7 @@ func setupArtifactCache(cfg Config, containerRuntime string, extraBinds []toolex
 	}
 	switch {
 	case containerRuntime != "apptainer":
-		logger.Warn("artifact cache set, but container images from Shock run only with the Apptainer runtime: not advertised", "runtime", containerRuntime)
+		logger.Info("artifact cache open, but container images from Shock are not fetched: they are .sif images, which need --runtime apptainer", "dir", cache.dir, "runtime", containerRuntime)
 		return cache, false, nil, nil
 	case len(hosts) == 0:
 		logger.Warn("artifact cache set, but no --shock-host: no container image is fetched from Shock")
