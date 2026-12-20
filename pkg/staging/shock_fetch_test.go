@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -275,5 +277,64 @@ func TestGetNodeRetry(t *testing.T) {
 	node, err := st.GetNodeRetry(context.Background(), host, testNodeID, StageOptions{})
 	if err != nil || node.File.Size != 3 || calls != 2 {
 		t.Fatalf("node=%+v err=%v calls=%d", node, err, calls)
+	}
+}
+
+// A local write error (a full disk) is final: the download is not repeated
+// as if the network had failed.
+func TestFetchVerified_LocalWriteErrorFinal(t *testing.T) {
+	old := shockRetryDelay
+	shockRetryDelay = time.Millisecond
+	t.Cleanup(func() { shockRetryDelay = old })
+	oldDest := fetchDest
+	fetchDest = func(*os.File) io.Writer { return failingWriter{} }
+	t.Cleanup(func() { fetchDest = oldDest })
+
+	content := []byte(strings.Repeat("x", 4096))
+	fake, host := newFetchFake(t, content)
+	st := newFetchStager(host, time.Second).WithTokenForHost("tok-123456789", host)
+	_, err := st.FetchVerified(context.Background(), host, testNodeID, tempFetchFile(t), VerifiedFetch{Size: int64(len(content)), SHA256: sha256Hex(content)}, StageOptions{})
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("err = %v, want ENOSPC", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.downloads != 1 {
+		t.Errorf("downloads = %d, want 1 (a local write error is final)", fake.downloads)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// A redirect to another host is refused by FetchVerified itself, and the
+// other host never sees the credential, even when it is on the allow-list.
+func TestFetchVerified_CrossHostRedirectRefused(t *testing.T) {
+	var mu sync.Mutex
+	var otherAuth []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		otherAuth = append(otherAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = w.Write([]byte("image"))
+	}))
+	t.Cleanup(other.Close)
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(first.Close)
+	host := strings.TrimPrefix(first.URL, "http://")
+	otherHost := strings.TrimPrefix(other.URL, "http://")
+	st := NewShockStager(ShockConfig{DefaultHost: host, Hosts: []string{host, otherHost}, UseHTTP: true, Timeout: time.Second, MaxRetries: 1}).
+		WithTokenForHost("tok-123456789", host)
+	_, err := st.FetchVerified(context.Background(), host, testNodeID, tempFetchFile(t), VerifiedFetch{Size: 5, SHA256: sha256Hex([]byte("image"))}, StageOptions{})
+	if !errors.Is(err, errShockRedirect) {
+		t.Fatalf("err = %v, want a refused redirect", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(otherAuth) != 0 {
+		t.Errorf("the other host was contacted (authorization %q)", otherAuth)
 	}
 }

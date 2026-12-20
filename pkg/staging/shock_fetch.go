@@ -149,9 +149,13 @@ func (s *ShockStager) fetchOnce(ctx context.Context, url string, f *os.File, wan
 	}
 	sh, mh := sha256.New(), md5.New()
 	r := &fetchReader{r: resp.Body, watch: watch, stall: s.config.Timeout}
-	written, err := io.Copy(io.MultiWriter(f, sh, mh), io.LimitReader(r, want.Size+1))
+	dst := &localWriter{w: fetchDest(f)}
+	written, err := io.Copy(io.MultiWriter(dst, sh, mh), io.LimitReader(r, want.Size+1))
 	if err != nil {
 		switch {
+		case dst.err != nil:
+			// The local file (a full disk): final, not a network failure.
+			return FetchedFile{}, fmt.Errorf("write file: %w", dst.err)
 		case watch.stalled() && !r.started:
 			return FetchedFile{}, fmt.Errorf("%w: no first byte within %s", errShockStalled, first)
 		case watch.stalled():
@@ -180,6 +184,25 @@ func (s *ShockStager) fetchOnce(ctx context.Context, url string, f *os.File, wan
 		SHA256: hex.EncodeToString(sh.Sum(nil)),
 		MD5:    hex.EncodeToString(mh.Sum(nil)),
 	}, nil
+}
+
+// fetchDest is where fetchOnce writes the bytes of f; a variable so tests
+// can make the local write fail.
+var fetchDest = func(f *os.File) io.Writer { return f }
+
+// localWriter records the error of a write to the local file, so that it is
+// told apart from a failed read of the answer.
+type localWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (l *localWriter) Write(b []byte) (int, error) {
+	n, err := l.w.Write(b)
+	if err != nil && l.err == nil {
+		l.err = err
+	}
+	return n, err
 }
 
 // fetchReader reports reads to its watch: the first byte switches the watch
