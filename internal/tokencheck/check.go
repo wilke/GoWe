@@ -17,6 +17,7 @@ import (
 	"github.com/me/gowe/internal/toolmerge"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // Error codes of the check.
@@ -303,19 +304,72 @@ func JobImageRequirement(inputs map[string]any) *model.APIError {
 
 // ServiceStorageToken refuses (a validation error, HTTP 400,
 // model.ServiceStorageCredentialRefused) the submission of a service
-// workflow (model.ValidateServiceWorkflow) with a storage_token: a service
-// never gets the storage credential (the scheduler fails such a step before
-// dispatch, the worker refuses it). nil without a storage token or for any
-// other workflow.
-func ServiceStorageToken(wf *model.Workflow, hasStorageToken bool) *model.APIError {
+// workflow (model.ValidateServiceWorkflow) with a storage_token unless the
+// service step's tool (as the scheduler merges it, without job
+// requirements: a service accepts none) runs a container image stored as a
+// Shock node whose host is storageHost (normalised by the caller): a
+// service's storage credential only fetches that image. The scheduler and
+// the worker check it again. nil without a storage token or for any other
+// workflow.
+func ServiceStorageToken(wf *model.Workflow, hasStorageToken bool, storageHost string) *model.APIError {
 	if !hasStorageToken {
 		return nil
 	}
 	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
 		return nil
 	}
+	if host := serviceImageHost(wf); host != "" && staging.SameShockHost(host, storageHost) {
+		return nil
+	}
 	return model.NewValidationError(model.ServiceStorageCredentialRefused,
 		model.FieldError{Field: "storage_token", Message: model.ServiceStorageCredentialRefused})
+}
+
+// serviceImageHost returns the Shock host of the container image of the
+// one step of a service workflow, from its stored CWL (the tool as the
+// scheduler builds it at dispatch), or "" when there is none or it cannot
+// be read.
+func serviceImageHost(wf *model.Workflow) string {
+	if wf == nil || wf.RawCWL == "" || len(wf.Steps) != 1 {
+		return ""
+	}
+	res, err := toolhash.DigestForStep(wf.RawCWL, wf.Steps[0].ID, nil)
+	if err != nil || res == nil {
+		return ""
+	}
+	spec, err := parser.ImageSpecFromTool(res.Tool)
+	if err != nil || spec == nil {
+		return ""
+	}
+	return spec.Host
+}
+
+// ServiceShockStaging refuses (a validation error, HTTP 400,
+// model.ServiceShockStagingRefused) the submission of a service workflow by
+// a service identity (serviceIdentity) whose inputs hold a shock://
+// location or path (any letter case, at any depth) or whose output
+// destination is shock://, with or without a storage_token: a service
+// never stages through Shock with a service identity's credential (it
+// fetches only its Shock image with it). The scheduler and the worker check
+// it again. nil for any other submission.
+func ServiceShockStaging(wf *model.Workflow, inputs map[string]any, outputDestination string, serviceIdentity bool) *model.APIError {
+	if !serviceIdentity {
+		return nil
+	}
+	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
+		return nil
+	}
+	field := ""
+	switch {
+	case staging.IsShockLocation(outputDestination):
+		field = "output_destination"
+	case model.JobHasShockLocation(map[string]any(inputs)):
+		field = "inputs"
+	default:
+		return nil
+	}
+	return model.NewValidationError(model.ServiceShockStagingRefused,
+		model.FieldError{Field: field, Message: model.ServiceShockStagingRefused})
 }
 
 func hasCommandLineTool(graph *cwl.GraphDocument, id string) bool {

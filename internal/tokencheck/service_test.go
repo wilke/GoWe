@@ -38,7 +38,8 @@ func TestServiceJobRequirements(t *testing.T) {
 		})
 	}
 
-	// A storage_token is refused for a service workflow only.
+	// A storage_token is refused for a service workflow only (one without a
+	// Shock image: see TestServiceStorageToken_ShockImage).
 	for _, tt := range []struct {
 		name    string
 		wf      *model.Workflow
@@ -50,7 +51,7 @@ func TestServiceJobRequirements(t *testing.T) {
 		{"ordinary, storage token", ordinary, true, false},
 		{"no workflow, storage token", nil, true, false},
 	} {
-		got := ServiceStorageToken(tt.wf, tt.has)
+		got := ServiceStorageToken(tt.wf, tt.has, "shock.example.org")
 		if (got != nil) != tt.refused {
 			t.Errorf("%s: ServiceStorageToken = %+v, want refused %v", tt.name, got, tt.refused)
 		}

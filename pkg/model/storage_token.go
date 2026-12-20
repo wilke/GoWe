@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/me/gowe/internal/tokencrypt"
 )
@@ -14,7 +15,10 @@ import (
 // (Submission.StorageToken, Submission.StorageHost) and hands them to the
 // worker tasks that stage through Shock on that host only
 // (StagerOverrides.StorageCredential, StagerOverrides.StorageCredentialHost);
-// nothing else ever sees the token.
+// nothing else ever sees the token. A service (gowe:Service) gets it only to
+// fetch its Shock container image on that host, once: the store removes it
+// from the task row and the submission at checkout, and the worker drops it
+// right after the image step.
 
 const (
 	// MinStorageTokenLen and MaxStorageTokenLen bound a storage token, in
@@ -36,8 +40,11 @@ const (
 
 	// ServiceStorageCredentialRefused is the reason a service workflow
 	// (gowe:Service) is refused a storage_token at submission (400), and a
-	// service step whose submission carries one fails before dispatch.
-	ServiceStorageCredentialRefused = "a service workflow (gowe:Service) does not accept a storage_token: a service never gets the storage credential; stage its shock:// data in a batch workflow instead"
+	// service step whose submission carries one fails before dispatch,
+	// unless the service's tool runs a container image stored as a Shock
+	// node on the storage host (the only use of a service's storage
+	// credential).
+	ServiceStorageCredentialRefused = "a service workflow (gowe:Service) accepts a storage_token only when its tool's container image is a Shock node (DockerRequirement shock://<host>/node/<id> with gowe:Image) on storage_host: a service's storage credential only fetches that image; stage shock:// data in a batch workflow instead"
 
 	// StorageCredentialMissing is the reason a worker task of a service
 	// identity's submission that stages through Shock fails before dispatch
@@ -45,18 +52,47 @@ const (
 	// purged by the secrets retention or DELETE .../secrets).
 	StorageCredentialMissing = "the task stages through Shock (shock:// location or output destination), but the service identity's submission has no storage credential: it was never sent or was purged (secrets retention or DELETE /api/v1/submissions/{id}/secrets); submit the job again with storage_token and storage_host"
 
-	// ServiceShockStagingRefused is the reason a service step (gowe:Service)
-	// of a service identity's submission that stages through Shock fails
-	// before dispatch: submitting again with a storage_token would not help
-	// (ServiceStorageCredentialRefused).
-	ServiceShockStagingRefused = "a service workflow (gowe:Service) cannot stage through Shock (shock:// location or output destination) with a service identity: a service never gets the storage credential; stage its shock:// data in a batch workflow instead"
+	// ServiceShockStagingRefused is the reason a service workflow
+	// (gowe:Service) of a service identity with a shock:// location in its
+	// job or a shock:// output destination is refused at submission (400)
+	// and its service step fails before dispatch, with or without a
+	// storage_token.
+	ServiceShockStagingRefused = "a service workflow (gowe:Service) of a service identity cannot stage through Shock (shock:// location or output destination): its storage credential only fetches the service's Shock container image; stage its shock:// data in a batch workflow instead"
 
 	// ServiceShockImageRefused is the reason a service step (gowe:Service)
 	// of a service identity's submission whose tool runs a container image
-	// stored in Shock fails before dispatch (no storage token; with one:
-	// ServiceStorageCredentialRefused).
-	ServiceShockImageRefused = "a service identity's gowe:Service cannot yet run a container image stored in Shock: a service never gets the storage credential"
+	// stored in Shock fails before dispatch when the submission carries no
+	// storage token (never sent, or purged).
+	ServiceShockImageRefused = "a service identity's gowe:Service whose container image is stored in Shock needs the submission's storage_token and storage_host (the image's Shock host) to fetch it; submit the job again with both"
 )
+
+// JobHasShockLocation reports whether v (a job, or any value in it) holds a
+// File or Directory whose location or path has the shock scheme, in any
+// letter case, at any depth (records, arrays, listings, secondaryFiles).
+func JobHasShockLocation(v any) bool {
+	switch val := v.(type) {
+	case map[string]any:
+		if class, _ := val["class"].(string); class == "File" || class == "Directory" {
+			for _, key := range []string{"location", "path"} {
+				if s, ok := val[key].(string); ok && len(s) >= len("shock://") && strings.EqualFold(s[:len("shock://")], "shock://") {
+					return true
+				}
+			}
+		}
+		for _, item := range val {
+			if JobHasShockLocation(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if JobHasShockLocation(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // ValidateStorageToken checks the form of a storage token: 8-4096 bytes of
 // printable ASCII without white space (0x21-0x7E), not a GoWe service token,

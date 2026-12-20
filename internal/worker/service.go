@@ -21,6 +21,7 @@ import (
 	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
+	"github.com/me/gowe/pkg/staging"
 )
 
 // Service mode (gowe-worker --service-mode).
@@ -90,6 +91,9 @@ var (
 	// testHookAfterServiceLaunch runs right after the handle of a launched
 	// service is obtained (and its stop deferred), with the task.
 	testHookAfterServiceLaunch func(task *model.Task)
+	// testHookBeforeServicePrepare runs right before prepareCWLJob (the
+	// stage-in) of a service, after its image step, with the task.
+	testHookBeforeServicePrepare func(task *model.Task)
 	// testHookAbandonService, when it returns true at the worker's shutdown,
 	// leaves the service running without stopping or reporting it and keeps
 	// its state file, as if the worker had died.
@@ -615,8 +619,18 @@ func serviceRefusal(task *model.Task) error {
 	if hints.InjectBVBRCToken {
 		return errors.New("a service cannot receive the submitter's token (token injection is not supported for services)")
 	}
+	// A storage credential (a service identity's storage_token) only fetches
+	// the service's Shock container image on the credential's host; shockRefusal
+	// checks that host against --shock-host.
 	if taskStorageCredential(hints) != "" {
-		return errors.New("a service does not accept a storage credential (storage_token): stage its shock:// inputs in a batch step instead")
+		switch {
+		case hints.Image == nil:
+			return errors.New("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock, and its tool's image is not one")
+		case !staging.SameShockHost(hints.Image.Host, taskStorageCredentialHost(hints)):
+			return fmt.Errorf("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock on the credential's host, and the image is on Shock host %q, not %q", hints.Image.Host, taskStorageCredentialHost(hints))
+		case hasShockDestination(task) || model.JobHasShockLocation(task.Job):
+			return errors.New("a service with a storage credential (storage_token) cannot stage through Shock (shock:// location or output destination): the credential only fetches its container image; stage its shock:// data in a batch step instead")
+		}
 	}
 	return nil
 }
@@ -691,8 +705,16 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	// for its whole life (a pin keeps it past this worker, see below).
 	var imageSHA, resolvedImage string
 	var cached *artifactUse
+	// A storage credential (a service identity's storage_token, accepted by
+	// serviceRefusal only for a Shock image on its host) serves this image
+	// step only: dropped right after it, whatever its outcome, so the
+	// stage-in, the tool, the state file and every report never see it. It
+	// stays in the redaction mask (storageMask) for the service's life.
+	storageMask := taskCredentialMask(task.RuntimeHints)
 	if hasTaskShockImage(task) {
-		if cached, err = w.fetchTaskImage(ctx, task); err != nil {
+		cached, err = w.fetchTaskImage(ctx, task)
+		task.RuntimeHints.ScrubStorageCredential()
+		if err != nil {
 			if ctx.Err() != nil {
 				return w.endServiceBeforeLaunch(ctx, task, err)
 			}
@@ -708,8 +730,16 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 
 	// The batch preparation: file literals, configuration, secrets (env
 	// only, secret inputs were refused above), remapping, stage-in.
+	if testHookBeforeServicePrepare != nil {
+		testHookBeforeServicePrepare(task)
+	}
 	prep, err := w.prepareCWLJob(ctx, task, taskDir, gpu)
 	if err != nil {
+		if sie, ok := err.(*stageInError); ok && storageMask != nil {
+			err = &stageInError{err: newRedactedError(sie.err, storageMask)}
+		} else if storageMask != nil {
+			err = newRedactedError(err, storageMask)
+		}
 		var sie *stageInError
 		if errors.As(err, &sie) {
 			return w.endServiceBeforeLaunch(ctx, task, err)
@@ -721,7 +751,7 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	// (tokenMask, in prep) still holds the token, so log tails stay masked.
 	// runTask's deferred scrub stays for every other path.
 	scrubTaskCredentials(task)
-	cfg, tokenMask := prep.cfg, prep.tokenMask
+	cfg, tokenMask := prep.cfg, mergeSecretsForRedaction(prep.tokenMask, storageMask)
 	tool = prep.tool
 	// The port goes into a copy: the prepared job may be task.Job itself.
 	job := make(map[string]any, len(prep.job)+1)

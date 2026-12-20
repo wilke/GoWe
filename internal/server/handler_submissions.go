@@ -297,10 +297,18 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// A service workflow (gowe:Service) never gets the storage credential:
-	// refuse a storage_token for one up front (dispatch re-checks).
-	if apiErr := tokencheck.ServiceStorageToken(wf, storageToken != ""); apiErr != nil {
+	// A service workflow (gowe:Service) gets the storage credential only to
+	// fetch its Shock container image on storage_host: refuse a storage_token
+	// for any other one up front, and a service identity's service that
+	// would stage through Shock, with or without one (dispatch re-checks).
+	if apiErr := tokencheck.ServiceStorageToken(wf, storageToken != "", storageHost); apiErr != nil {
 		s.logger.Warn("submission refused: storage_token for a service workflow",
+			"user", userCtx.User.Username, "workflow_id", wf.ID)
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
+		return
+	}
+	if apiErr := tokencheck.ServiceShockStaging(wf, req.Inputs, req.OutputDestination, isServiceCaller(userCtx)); apiErr != nil {
+		s.logger.Warn("submission refused: a service identity's service workflow stages through Shock",
 			"user", userCtx.User.Username, "workflow_id", wf.ID)
 		respondError(w, reqID, http.StatusBadRequest, apiErr)
 		return

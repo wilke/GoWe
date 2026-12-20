@@ -23,8 +23,8 @@ func imageTask(exec model.ExecutorType, host string, service bool) *model.Task {
 // A Shock container image counts as a Shock location of the task wherever
 // the scheduler decides whether a task touches Shock: the submitter's token
 // is attached for the worker's fetch and its lifetime checked, a service
-// identity's batch task gets the storage credential, and the image's host
-// must be the storage host.
+// identity's batch or service task gets the storage credential, and the
+// image's host must be the storage host.
 func TestShockImage_CountsAsShockLocation(t *testing.T) {
 	t.Run("user token attached to a worker task with a Shock image", func(t *testing.T) {
 		for _, exec := range []model.ExecutorType{model.ExecutorTypeWorker, model.ExecutorTypeLocal} {
@@ -84,7 +84,8 @@ func TestShockImage_CountsAsShockLocation(t *testing.T) {
 			{name: "batch task, image on the storage host with :443", task: imageTask(model.ExecutorTypeWorker, storageTestHost+":443", false), storageTok: storageTestToken, wantCred: true},
 			{name: "batch task, image on another host", task: imageTask(model.ExecutorTypeWorker, "other.example.org", false), storageTok: storageTestToken, wantErr: "container image is on Shock host \"other.example.org\""},
 			{name: "batch task, no storage token", task: imageTask(model.ExecutorTypeWorker, storageTestHost, false), wantErr: model.StorageCredentialMissing},
-			{name: "service task, storage token: refused as before", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), storageTok: storageTestToken, wantErr: model.ServiceStorageCredentialRefused},
+			{name: "service task, image on the storage host: the image credential", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), storageTok: storageTestToken, wantCred: true},
+			{name: "service task, image on another host", task: imageTask(model.ExecutorTypeWorker, "other.example.org", true), storageTok: storageTestToken, wantErr: model.ServiceStorageCredentialRefused},
 			{name: "service task, no storage token", task: imageTask(model.ExecutorTypeWorker, storageTestHost, true), wantErr: model.ServiceShockImageRefused},
 		}
 		for _, tc := range tests {

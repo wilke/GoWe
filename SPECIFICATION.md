@@ -437,7 +437,7 @@ such a tool.
 
 The image counts as a Shock location of its task wherever the scheduler decides that a task
 touches Shock (staging token and its 1-hour lifetime rule, storage credential of a service
-identity's batch task, whose `storage_host` MUST be the image's host). A worker registers
+identity's task, whose `storage_host` MUST be the image's host). A worker registers
 `artifact_fetch: true` and its normalised `--shock-host` list only with the Apptainer runtime,
 an `--artifact-cache-dir` that passed its start-up checks (location outside every path a tool
 can reach, `flock(2)` enforced) and at least one `--shock-host`. Before launch the worker
@@ -450,6 +450,16 @@ path. A task it cannot serve FAILS before launch. No other image path (an absolu
 `--image-dir` path, or a link's target, in the cache) and no job input, mount or output in
 the cache or containing it is accepted. A worker with another runtime keeps its cache but
 does not register `artifact_fetch`.
+
+A `gowe:Service` of a service identity fetches its Shock image with the submission's storage
+credential, its only use for one: a service workflow with a `storage_token` MUST be refused
+(400) unless its tool's Shock image is on `storage_host`, and a service identity's service
+workflow with a `shock://` input or output destination MUST be refused (400) with or without
+one; the scheduler attaches the credential to the service task only under the same
+conditions and fails the step otherwise. The store MUST remove it from the task row and
+clear the submission's storage token and host in the transaction of the service's checkout
+(the checkout answer is its only copy), and the worker MUST drop it right after the image
+step, before any stage-in. See [docs/security/authentication.md](docs/security/authentication.md#the-service-image-credential).
 
 ---
 
