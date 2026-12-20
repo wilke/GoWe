@@ -691,9 +691,24 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	}
 	// The image is checked before the stage-in: prepareCWLJob parses the
 	// same task.Tool, so its image ref is this one, and a missing image
-	// should not cost staging large inputs first.
-	imageSHA, resolvedImage, err := w.serviceImage(task.ID, tool)
-	if err != nil {
+	// should not cost staging large inputs first. A container image stored
+	// as a Shock node is fetched (or found in the artifact cache and
+	// authorised) here, with the task's credential, before the credential
+	// scrub below and before a port is reserved; the service holds its use
+	// for its whole life (a pin keeps it past this worker, see below).
+	var imageSHA, resolvedImage string
+	var cached *artifactUse
+	if hasTaskShockImage(task) {
+		if cached, err = w.fetchTaskImage(ctx, task); err != nil {
+			if ctx.Err() != nil {
+				return w.endServiceBeforeLaunch(ctx, task, err)
+			}
+			w.logger.Warn("service not started: container image", "task_id", task.ID, "error", err)
+			return w.reportFailure(ctx, task, err)
+		}
+		defer cached.release()
+		imageSHA, resolvedImage = cached.sha, cached.path
+	} else if imageSHA, resolvedImage, err = w.serviceImage(task.ID, tool); err != nil {
 		w.logger.Warn("service not started: image not found", "task_id", task.ID, "error", err)
 		return w.reportFailure(ctx, task, err)
 	}
@@ -824,6 +839,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	defer func() {
 		if !abandoned {
 			h.Stop()
+			if cached != nil {
+				w.unpinServiceImage(cached.path, task.ID)
+			}
 			if stateWritten {
 				if err := removeServiceState(w.svcStateDir, task.ID); err != nil {
 					w.logger.Warn("service state file not removed", "task_id", task.ID, "error", err)
@@ -850,6 +868,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		// The ledger devices this service holds (none: no GPU access).
 		info.gpuDevices = gpu.Devices
 	}
+	if cached != nil {
+		info.imagePath = cached.path
+	}
 	st, err := w.recordServiceState(task.ID, h.PID(), launched, h.Done(), info)
 	if err != nil {
 		if isClosed(h.Done()) {
@@ -860,6 +881,13 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	} else {
 		stateWritten = true
 		w.services.update(task.ID, func(e *serviceEntry) { e.stateFile = true })
+		// The cached image stays while the process lives, also when this
+		// worker leaves it running (--keep-services) and its use ends.
+		if cached != nil {
+			if err := w.artifacts.pin(cached.sha, task.ID, st.PID, st.StartTime); err != nil {
+				w.logger.Warn("service image not pinned in the artifact cache: if this worker leaves the service running, its image may be evicted", "task_id", task.ID, "error", err)
+			}
+		}
 	}
 	image := cfg.ResolvedImage
 	if image == "" {

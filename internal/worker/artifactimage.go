@@ -55,6 +55,38 @@ func (w *Worker) shockImageRefusal(task *model.Task) error {
 	return nil
 }
 
+// unpinServiceImage removes the artifact-cache pin a service (taskID) holds
+// on its image path (its state file's image_path), once its process has
+// ended. A path outside this worker's cache is left alone.
+func (w *Worker) unpinServiceImage(path, taskID string) {
+	if w.artifacts == nil || path == "" {
+		return
+	}
+	if sha, ok := w.artifacts.shaOfImage(path); ok {
+		w.artifacts.unpin(sha, taskID)
+	}
+}
+
+// adoptServiceImage takes up the use of the cached image an adopted service
+// runs (its state file's image_path; "" = none): no Shock request and no
+// fetch, the process is already running. A failure is logged (WARN) and
+// changes nothing else: the service's pin keeps the entry while it runs.
+func (w *Worker) adoptServiceImage(ctx context.Context, taskID, path string) *artifactUse {
+	if path == "" {
+		return nil
+	}
+	if w.artifacts == nil {
+		w.logger.Warn("the adopted service runs an image of an artifact cache this worker does not use (no --artifact-cache-dir); its pin keeps it", "task_id", taskID, "image", path)
+		return nil
+	}
+	use, err := w.artifacts.adoptUse(ctx, path)
+	if err != nil {
+		w.logger.Warn("the adopted service's cached image is not taken up again; its pin keeps it", "task_id", taskID, "image", path, "error", err)
+		return nil
+	}
+	return use
+}
+
 // hasTaskShockImage reports whether the task runs a Shock image.
 func hasTaskShockImage(task *model.Task) bool {
 	return task.RuntimeHints != nil && task.RuntimeHints.Image != nil

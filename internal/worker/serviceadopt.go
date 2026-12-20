@@ -696,6 +696,10 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		return fmt.Errorf("its state file cannot be rewritten for this worker process: %w", err)
 	}
 
+	// A Shock image's cached file: its use again (no Shock request, no
+	// fetch), held until the service ends; its pin keeps it meanwhile anyway.
+	image := w.adoptServiceImage(ctx, task.ID, st.ImagePath)
+
 	runCtx, cancel := context.WithCancel(ctx)
 	w.active.add(task.ID, cancel)
 	if fi, err := os.Stat(filepath.Join(w.workDir, task.ID)); err == nil && os.SameFile(fi, dirInfo) {
@@ -717,6 +721,7 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		// a launched task: GPU devices, then the slot. A process that could
 		// not be killed keeps its devices held for the rest of this worker
 		// process, so no other task of this worker gets them.
+		defer image.release()
 		defer func() {
 			if h.stuck.Load() && len(hold.claims) > 0 {
 				w.logger.Warn("GPU devices of a service that could not be killed stay held", "task_id", task.ID, "devices", claimsString(hold.claims))
@@ -770,6 +775,7 @@ func (w *Worker) superviseAdopted(ctx context.Context, cancel context.CancelFunc
 		if !abandoned {
 			h.Stop()
 			if !h.stuck.Load() {
+				w.unpinServiceImage(st.ImagePath, task.ID)
 				if err := removeServiceState(w.svcStateDir, task.ID); err != nil {
 					w.logger.Warn("service state file not removed", "task_id", task.ID, "error", err)
 				}
