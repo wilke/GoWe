@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
@@ -203,4 +204,141 @@ func TestService_StorageCredentialRefusedBeforeAnything(t *testing.T) {
 			_ = run.stop()
 		})
 	}
+}
+
+// imageStepProbe records, through the test hooks, what a service's image
+// step left on the task and whether the stage-in or the launch was reached.
+type imageStepProbe struct {
+	stepped  atomic.Int32
+	failed   atomic.Int32
+	prepared atomic.Int32
+	launched atomic.Int32
+	leaked   atomic.Bool // a task still held the storage credential after the image step
+}
+
+func probeImageStep(t *testing.T) *imageStepProbe {
+	p := &imageStepProbe{}
+	setHook(t, &testHookAfterServiceImage, func(tk *model.Task, err error) {
+		p.stepped.Add(1)
+		if err != nil {
+			p.failed.Add(1)
+		}
+		if so := tk.RuntimeHints.StagerOverrides; so != nil && (so.StorageCredential != "" || so.StorageCredentialHost != "") {
+			p.leaked.Store(true)
+		}
+	})
+	setHook(t, &testHookBeforeServicePrepare, func(*model.Task) { p.prepared.Add(1) })
+	setHook(t, &testHookAfterServiceLaunch, func(*model.Task) { p.launched.Add(1) })
+	return p
+}
+
+// The image step fails (Shock answers 401, 404 or 500, quoting the
+// Authorization header, or the service is cancelled during the download):
+// the storage credential is gone from the task right after it, the report
+// does not name it, and nothing is staged or launched.
+func TestService_ImageStepFailureDropsStorageCredential(t *testing.T) {
+	shrinkServiceTimers(t)
+	installCachedImageApptainer(t)
+	tests := []struct {
+		name      string
+		status    int
+		cancel    bool // cancel the service from the server during a slow download
+		wantState model.TaskState
+	}{
+		{"401", 401, false, model.TaskStateFailed},
+		{"404", 404, false, model.TaskStateFailed},
+		{"500", 500, false, model.TaskStateFailed},
+		{"cancelled during the download", 0, true, model.TaskStateSkipped},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probe := probeImageStep(t)
+			shock, _, host := newArtifactShock(t)
+			spec := shock.addImage(host, 1, []byte(strings.Repeat("model", 1000)))
+			shock.mu.Lock()
+			shock.status, shock.echoAuth = tt.status, true
+			if tt.cancel {
+				shock.dlDelay = 3 * time.Second
+			}
+			shock.mu.Unlock()
+			id := "svc_imgfail_" + string(rune('a'+i))
+			task := shockImageServiceTask(id, spec)
+			fs := newFakeServer(t, regRespService, task)
+			w := serviceTestWorker(t, fs, 1, &syncBuffer{})
+			w.shock = staging.NewShockStager(staging.ShockConfig{DefaultHost: host, Hosts: []string{host}, UseHTTP: true})
+			w.artifacts = newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
+			run := startWorker(t, w)
+			if tt.cancel {
+				waitLong(t, "download started", func() bool { _, d := shock.counts(); return d > 0 })
+				fs.setCancelTasks(id)
+			}
+			waitLong(t, "report", func() bool { _, ok := fs.result(id); return ok })
+			res, _ := fs.result(id)
+			if res.State != tt.wantState {
+				t.Errorf("result %s %q, want %s", res.State, res.Stderr, tt.wantState)
+			}
+			if strings.Contains(res.Stderr, storageTestCred) {
+				t.Errorf("the report names the storage credential: %q", res.Stderr)
+			}
+			if probe.stepped.Load() != 1 || probe.failed.Load() != 1 {
+				t.Errorf("image steps %d (failed %d), want 1 failed", probe.stepped.Load(), probe.failed.Load())
+			}
+			if probe.leaked.Load() {
+				t.Error("the storage credential is still on the task after the image step")
+			}
+			if probe.prepared.Load() != 0 || probe.launched.Load() != 0 {
+				t.Errorf("stage-in reached %d times, launch %d times; want neither", probe.prepared.Load(), probe.launched.Load())
+			}
+			if entries, err := os.ReadDir(filepath.Join(w.workDir, id+"_staging")); err == nil && len(entries) > 0 {
+				t.Errorf("something was staged: %v", entries)
+			}
+			_ = run.stop()
+		})
+	}
+}
+
+// A second service of the same image is a cache hit: authorised with its
+// own storage credential (one node read, no download), which is dropped
+// afterwards like the first one's.
+func TestService_ImageCacheHitStorageCredential(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+	shrinkServiceTimers(t)
+	installCachedImageApptainer(t)
+	probe := probeImageStep(t)
+	shock, _, host := newArtifactShock(t)
+	spec := shock.addImage(host, 1, []byte(strings.Repeat("model", 1000)))
+	first, second := shockImageServiceTask("svc_hit_a", spec), shockImageServiceTask("svc_hit_b", spec)
+	fs := newFakeServer(t, regRespService, first, second)
+	w := serviceTestWorker(t, fs, 2, &syncBuffer{})
+	w.shock = staging.NewShockStager(staging.ShockConfig{DefaultHost: host, Hosts: []string{host}, UseHTTP: true})
+	w.artifacts = newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
+	run := startWorker(t, w)
+
+	for _, id := range []string{"svc_hit_a", "svc_hit_b"} {
+		waitLong(t, id+" ready", func() bool { s, _ := registryState(w, id); return s == model.ServiceStateReady })
+	}
+	if r, d := shock.counts(); r != 2 || d != 1 {
+		t.Errorf("node reads %d, downloads %d; want 2 (one per service), 1 (the second is a hit)", r, d)
+	}
+	shock.mu.Lock()
+	auths := append([]string(nil), shock.auth...)
+	shock.mu.Unlock()
+	for i, a := range auths {
+		if a != "OAuth "+storageTestCred {
+			t.Errorf("Shock request %d without the storage credential: %q", i, a)
+		}
+	}
+	if probe.stepped.Load() != 2 || probe.failed.Load() != 0 || probe.leaked.Load() {
+		t.Errorf("image steps %d (failed %d, credential left %v), want 2 clean", probe.stepped.Load(), probe.failed.Load(), probe.leaked.Load())
+	}
+	fs.setCancelTasks("svc_hit_a", "svc_hit_b")
+	for _, id := range []string{"svc_hit_a", "svc_hit_b"} {
+		waitLong(t, id+" report", func() bool { _, ok := fs.result(id); return ok })
+		if res, _ := fs.result(id); strings.Contains(res.Stderr, storageTestCred) {
+			t.Errorf("%s: the report names the storage credential", id)
+		}
+	}
+	_ = run.stop()
 }

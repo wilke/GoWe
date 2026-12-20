@@ -150,3 +150,36 @@ func TestServiceShockStaging(t *testing.T) {
 		})
 	}
 }
+
+// A service identity's service workflow with a Shock image and no
+// storage_token is refused; with one, a user's service, a non-Shock image
+// and a batch workflow are not.
+func TestServiceShockImage(t *testing.T) {
+	shockSvc := serviceWorkflow(t, "shock://shock.example.org/node/"+svcImgNode)
+	sifSvc := serviceWorkflow(t, "vllm.sif")
+	batch := &model.Workflow{Steps: []model.Step{{ID: "s", Hints: &model.StepHints{WorkerGroup: "llm"}}}}
+	tests := []struct {
+		name            string
+		wf              *model.Workflow
+		hasStorageToken bool
+		serviceIdentity bool
+		refused         bool
+	}{
+		{"service identity, Shock image, no storage token", shockSvc, false, true, true},
+		{"service identity, Shock image, storage token", shockSvc, true, true, false},
+		{"user, Shock image, no storage token", shockSvc, false, false, false},
+		{"service identity, sif image", sifSvc, false, true, false},
+		{"service identity, batch workflow", batch, false, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ServiceShockImage(tt.wf, tt.hasStorageToken, tt.serviceIdentity)
+			if (got != nil) != tt.refused {
+				t.Fatalf("ServiceShockImage = %+v, want refused %v", got, tt.refused)
+			}
+			if got != nil && (got.Code != model.ErrValidation || got.Message != model.ServiceShockImageRefused) {
+				t.Errorf("error = %+v", got)
+			}
+		})
+	}
+}

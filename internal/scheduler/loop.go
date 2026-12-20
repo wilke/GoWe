@@ -1188,6 +1188,13 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 				"si_id", si.ID, "submission_id", si.SubmissionID, "error", err)
 			return nil
 		}
+		// The store's storage-credential guard disagrees with attachCredentials
+		// (or the submission's storage token changed meanwhile): it would refuse
+		// the task on every tick, so the step fails now.
+		if errors.Is(err, store.ErrStorageCredentialNotServiceImage) || errors.Is(err, store.ErrStorageCredentialNotService) ||
+			errors.Is(err, store.ErrStorageCredentialNotSubmissions) {
+			return l.failStepStorageCredential(ctx, si, sub, err)
+		}
 		return fmt.Errorf("create task: %w", err)
 	}
 
@@ -1381,6 +1388,19 @@ func (l *Loop) failStepServiceExecutor(ctx context.Context, si *model.StepInstan
 	si.CompletedAt = &now
 	l.logger.Warn("step failed: a service step runs only on the worker executor",
 		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID, "reason", reason)
+	return l.updateStepInstance(ctx, si)
+}
+
+// failStepStorageCredential fails step si because the store refused its
+// task's storage credential (err names no credential value).
+func (l *Loop) failStepStorageCredential(ctx context.Context, si *model.StepInstance, sub *model.Submission, err error) error {
+	delete(l.deferredSteps, si.ID)
+	now := time.Now().UTC()
+	si.State = model.StepStateFailed
+	si.Error = "the task's storage credential was refused: " + err.Error()
+	si.CompletedAt = &now
+	l.logger.Warn("step failed: the store refused the task's storage credential",
+		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID, "error", err)
 	return l.updateStepInstance(ctx, si)
 }
 

@@ -18,7 +18,10 @@ func TestJobHasShockLocation(t *testing.T) {
 		{"secondaryFiles", map[string]any{"in": map[string]any{"class": "File", "location": "file:///x", "secondaryFiles": []any{file("location", "shock://h/node/y")}}}, true},
 		{"listing", map[string]any{"in": map[string]any{"class": "Directory", "listing": []any{file("path", "shock://h/node/y")}}}, true},
 		{"no class", map[string]any{"in": map[string]any{"location": "shock://h/node/x"}}, false},
-		{"other schemes", map[string]any{"a": file("location", "ws:///x"), "b": file("location", "https://h/x"), "c": file("location", "shock:/x")}, false},
+		{"shock:/ single slash", map[string]any{"in": file("location", "shock:/h/node/x")}, true},
+		{"shock: without slashes, mixed case", map[string]any{"in": file("path", "ShOcK:h/node/x")}, true},
+		{"other schemes", map[string]any{"a": file("location", "ws:///x"), "b": file("location", "https://h/x"), "c": file("location", "file:///shock:x"), "d": file("location", "shockx://h")}, false},
+		{"plain names with a colon", map[string]any{"a": file("path", "data/shock:1.txt"), "b": file("location", "sample:shock.fa"), "c": file("path", "shock")}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

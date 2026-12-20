@@ -548,8 +548,8 @@ func serviceImageCredential(task *model.Task, sub *model.Submission) bool {
 // serviceStorageCredentialRefusal is storageCredentialRefusal for a
 // gowe:Service task:
 //   - a submission of anyone but a service identity that carries a storage
-//     token: model.ServiceStorageCredentialRefused (the API accepts one only
-//     from a service identity);
+//     token: model.StorageTokenServiceOnly (the API accepts one only from a
+//     service identity);
 //   - a service identity's service with a shock:// location or path in its
 //     job or a shock:// output destination, with or without a storage
 //     token: model.ServiceShockStagingRefused;
@@ -562,7 +562,7 @@ func serviceImageCredential(task *model.Task, sub *model.Submission) bool {
 func serviceStorageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 	if !model.IsServiceUsername(sub.SubmittedBy) {
 		if sub.StorageToken != "" {
-			return errors.New(model.ServiceStorageCredentialRefused)
+			return errors.New(model.StorageTokenServiceOnly)
 		}
 		return nil
 	}

@@ -94,6 +94,9 @@ var (
 	// testHookBeforeServicePrepare runs right before prepareCWLJob (the
 	// stage-in) of a service, after its image step, with the task.
 	testHookBeforeServicePrepare func(task *model.Task)
+	// testHookAfterServiceImage runs right after a service's Shock image step
+	// and the storage credential scrub, with the task and the step's error.
+	testHookAfterServiceImage func(task *model.Task, err error)
 	// testHookAbandonService, when it returns true at the worker's shutdown,
 	// leaves the service running without stopping or reporting it and keeps
 	// its state file, as if the worker had died.
@@ -714,6 +717,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	if hasTaskShockImage(task) {
 		cached, err = w.fetchTaskImage(ctx, task)
 		task.RuntimeHints.ScrubStorageCredential()
+		if testHookAfterServiceImage != nil {
+			testHookAfterServiceImage(task, err)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return w.endServiceBeforeLaunch(ctx, task, err)

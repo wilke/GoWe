@@ -75,8 +75,9 @@ $graph:
 }
 
 // A service identity may submit a service workflow with a storage_token
-// only when its tool's image is a Shock node on storage_host, and never
-// with a shock:// input or output destination (with or without one).
+// only when its tool's image is a Shock node on storage_host, never with a
+// shock:// input or output destination (with or without one), and needs one
+// for a Shock image; a user's service with a Shock image is accepted.
 func TestCreateSubmission_ServiceImageStorageToken(t *testing.T) {
 	shockInput := map[string]any{"class": "File", "location": "shock://" + storageAPIHost + "/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"}
 	tests := []struct {
@@ -86,6 +87,7 @@ func TestCreateSubmission_ServiceImageStorageToken(t *testing.T) {
 		host      string
 		data      any
 		dest      string
+		user      bool // submit as a user instead of the service identity
 		wantCode  int
 		wantMsg   string
 	}{
@@ -99,6 +101,10 @@ func TestCreateSubmission_ServiceImageStorageToken(t *testing.T) {
 			wantCode: http.StatusBadRequest, wantMsg: model.ServiceShockStagingRefused},
 		{name: "shock:// input, no storage token", imageHost: storageAPIHost, data: shockInput,
 			wantCode: http.StatusBadRequest, wantMsg: model.ServiceShockStagingRefused},
+		{name: "Shock image, no storage token", imageHost: storageAPIHost,
+			wantCode: http.StatusBadRequest, wantMsg: model.ServiceShockImageRefused},
+		{name: "user's service, Shock image, no storage token", imageHost: storageAPIHost, user: true,
+			wantCode: http.StatusCreated},
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -117,7 +123,11 @@ func TestCreateSubmission_ServiceImageStorageToken(t *testing.T) {
 				req["output_destination"] = tt.dest
 			}
 			body, _ := json.Marshal(req)
-			w, env := doPostAs(t, srv, "/api/v1/submissions", string(body), svcRaw)
+			caller := svcRaw
+			if tt.user {
+				caller = userAuthToken
+			}
+			w, env := doPostAs(t, srv, "/api/v1/submissions", string(body), caller)
 			if w.Code != tt.wantCode {
 				t.Fatalf("status %d, want %d: %s", w.Code, tt.wantCode, w.Body.String())
 			}

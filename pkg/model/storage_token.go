@@ -67,15 +67,20 @@ const (
 )
 
 // JobHasShockLocation reports whether v (a job, or any value in it) holds a
-// File or Directory whose location or path has the shock scheme, in any
-// letter case, at any depth (records, arrays, listings, secondaryFiles).
+// File or Directory whose location or path has the shock scheme: the text
+// before its first ':' is "shock" in any letter case, whatever follows
+// ("shock://h/node/x", "shock:/h/node/x", "shock:h/node/x"), at any depth
+// (records, arrays, listings, secondaryFiles). A value without a ':' or
+// with another scheme never matches.
 func JobHasShockLocation(v any) bool {
 	switch val := v.(type) {
 	case map[string]any:
 		if class, _ := val["class"].(string); class == "File" || class == "Directory" {
 			for _, key := range []string{"location", "path"} {
-				if s, ok := val[key].(string); ok && len(s) >= len("shock://") && strings.EqualFold(s[:len("shock://")], "shock://") {
-					return true
+				if s, ok := val[key].(string); ok {
+					if scheme, _, found := strings.Cut(s, ":"); found && strings.EqualFold(scheme, "shock") {
+						return true
+					}
 				}
 			}
 		}

@@ -2238,7 +2238,7 @@ func (s *SQLStore) TerminalizeTaskFrom(ctx context.Context, task *model.Task, fr
 	n, err := s.execTaskUpdate(ctx, s.db, task, ` WHERE id=? AND state=?`, task.ID, string(from))
 	if err != nil {
 		// A service's storage credential leaves the task row and the
-		// submission at checkout (dropServiceStorageCredential): a stale copy
+		// submission at checkout (dropServiceCredentials): a stale copy
 		// of the task that still carries it then fails the realm check. Such
 		// a write could not have applied anyway once the task left from.
 		if errors.Is(err, ErrStorageCredentialNotSubmissions) {
@@ -4371,9 +4371,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		return nil, nil
 	}
 
-	// A service's storage credential fetches its image once, at its start:
-	// the answer (selected) carries it, nothing at rest does afterwards.
-	if err := s.dropServiceStorageCredential(ctx, tx, selected, now); err != nil {
+	// A service's credentials serve its start only (image fetch, stage-in):
+	// the answer (selected) carries them, nothing at rest does afterwards.
+	if err := s.dropServiceCredentials(ctx, tx, selected, now); err != nil {
 		return nil, err
 	}
 
@@ -4392,31 +4392,40 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	return selected, nil
 }
 
-// dropServiceStorageCredential removes, on tx (the checkout's transaction,
-// after its state change), the storage credential of a service task (it
-// only fetches the service's Shock image, once, at its start: services are
-// never run again) from the task row, and clears the submission's storage
-// token and host, recording the time in storage_token_purged_at as
-// ClearSubmissionStorageToken does (the submission's other secrets stay).
-// task itself (the checkout's answer) keeps it. Nothing for any other task.
+// dropServiceCredentials removes, on tx (the checkout's transaction, after
+// its state change), the credentials of a service task from its row: the
+// submitter's token copy (StagerOverrides.HTTPCredential) and the storage
+// credential with its host. A service is never run again (no retry, requeue
+// or resume) and stages no outputs, so its row needs neither. With a storage
+// credential (it only fetches the service's Shock image, once) the
+// submission's storage token and host are cleared too, recording the time
+// in storage_token_purged_at as ClearSubmissionStorageToken does (the
+// submission's other secrets and its own provider token stay). task itself
+// (the checkout's answer) keeps everything. Nothing for any other task.
 // When the answer is lost the service never starts, ends FAILED by the
 // two-strike rule and the submitter submits again.
-func (s *SQLStore) dropServiceStorageCredential(ctx context.Context, tx execQueryer, task *model.Task, at time.Time) error {
+func (s *SQLStore) dropServiceCredentials(ctx context.Context, tx execQueryer, task *model.Task, at time.Time) error {
 	h := task.RuntimeHints
-	if h == nil || h.StagerOverrides == nil || h.StagerOverrides.StorageCredential == "" ||
-		!(task.IsService || h.Service != nil) {
+	if h == nil || h.StagerOverrides == nil || !(task.IsService || h.Service != nil) {
+		return nil
+	}
+	hasStorage := h.StagerOverrides.StorageCredential != ""
+	if !hasStorage && h.StagerOverrides.HTTPCredential == nil {
 		return nil
 	}
 	stored := *h
 	so := *h.StagerOverrides
 	stored.StagerOverrides = &so
-	stored.ScrubStorageCredential()
+	stored.ScrubCredentials()
 	hintsJSON, err := s.marshalRuntimeHints(&stored, task.ID)
 	if err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET runtime_hints = ? WHERE id = ?`, hintsJSON, task.ID); err != nil {
-		return fmt.Errorf("drop the service's storage credential: %w", err)
+		return fmt.Errorf("drop the service's credentials: %w", err)
+	}
+	if !hasStorage {
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE submissions SET storage_token = '', storage_host = '', storage_token_purged_at = ?

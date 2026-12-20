@@ -313,6 +313,12 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		respondError(w, reqID, http.StatusBadRequest, apiErr)
 		return
 	}
+	if apiErr := tokencheck.ServiceShockImage(wf, storageToken != "", isServiceCaller(userCtx)); apiErr != nil {
+		s.logger.Warn("submission refused: a service identity's service with a Shock image has no storage token",
+			"user", userCtx.User.Username, "workflow_id", wf.ID)
+		respondError(w, reqID, http.StatusBadRequest, apiErr)
+		return
+	}
 
 	// The BV-BRC executor needs the submitter's own token: a caller without
 	// a provider token (anonymous, whatever --anonymous-executors says, or

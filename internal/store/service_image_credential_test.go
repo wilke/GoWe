@@ -198,6 +198,56 @@ func TestCheckoutTask_ServiceDropsStorageCredential(t *testing.T) {
 	}
 }
 
+// Checkout of a user's service carrying the submitter's token copy
+// (HTTPCredential): the answer holds it, the task row no longer does (raw
+// hints included), a stale scheduler copy cannot write it back, and the
+// submission's own provider token is untouched.
+func TestCheckoutTask_ServiceDropsUserTokenCopy(t *testing.T) {
+	ctx := context.Background()
+	const userToken = "un=alice@bvbrc|sig=user-token-SECRET-77"
+	st := testStore(t)
+	st.ConfigureTokenEncryption(testTokenCipher(t), true)
+	sub := storageSubmission("sub_usr", "alice@bvbrc", "")
+	sub.State = model.SubmissionStateRunning
+	sub.UserToken = userToken
+	if err := st.CreateSubmission(ctx, sub); err != nil {
+		t.Fatalf("create submission: %v", err)
+	}
+	queued := svcImageTask("svc_usr", "sub_usr", storageHost, "")
+	queued.RuntimeHints.StagerOverrides = &model.StagerOverrides{HTTPCredential: &model.HTTPCredential{Type: "bearer", Token: userToken}}
+	mustCreateTask(t, st, queued)
+	if raw := rawTaskHints(t, st, "svc_usr"); !strings.Contains(raw, "http_credential") {
+		t.Fatalf("precondition: the queued row has no credential: %q", raw)
+	}
+	mustCreateWorker(t, st, fetchServiceWorker("wrk_svc"))
+
+	got, err := st.CheckoutTask(ctx, "wrk_svc", svcGroup, model.RuntimeApptainer)
+	if err != nil || got == nil {
+		t.Fatalf("checkout = (%v, %v), want the service", got, err)
+	}
+	if so := got.RuntimeHints.StagerOverrides; so == nil || so.HTTPCredential == nil || so.HTTPCredential.Token != userToken {
+		t.Fatalf("checkout answer without the user token copy: %+v", got.RuntimeHints.StagerOverrides)
+	}
+	stored := mustGetTask(t, st, "svc_usr")
+	if so := stored.RuntimeHints.StagerOverrides; so != nil && so.HTTPCredential != nil {
+		t.Errorf("task row keeps the user token copy: %+v", so.HTTPCredential)
+	}
+	if raw := rawTaskHints(t, st, "svc_usr"); strings.Contains(raw, "http_credential") || strings.Contains(raw, userToken) {
+		t.Errorf("raw runtime_hints still hold the user token copy: %q", raw)
+	}
+	stale := *queued
+	if applied, err := st.TerminalizeTaskFrom(ctx, &stale, model.TaskStateQueued); err != nil || applied {
+		t.Errorf("TerminalizeTaskFrom(QUEUED) of a stale copy = (%v, %v), want (false, nil)", applied, err)
+	}
+	if raw := rawTaskHints(t, st, "svc_usr"); strings.Contains(raw, "http_credential") {
+		t.Errorf("a stale write put the user token copy back: %q", raw)
+	}
+	gotSub, err := st.GetSubmission(ctx, "sub_usr")
+	if err != nil || gotSub == nil || gotSub.UserToken != userToken || gotSub.StorageTokenPurgedAt != nil {
+		t.Errorf("submission changed: token kept %v, storage purged_at %v, err %v", gotSub != nil && gotSub.UserToken == userToken, gotSub.StorageTokenPurgedAt, err)
+	}
+}
+
 // Nothing changes for a checkout that hands out no service with a storage
 // credential: a worker that cannot take it leaves task and submission
 // alone, and a batch task's credential stays on its row (it may be

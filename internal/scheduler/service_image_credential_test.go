@@ -1,9 +1,15 @@
 package scheduler
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -89,7 +95,7 @@ func TestDispatch_ServiceImageCredential(t *testing.T) {
 		{name: "service identity, no Shock at all", image: "vllm.sif",
 			mods: []func(*model.Submission){serviceSubmission("")}},
 		{name: "user, Shock image", image: onHost, wantTok: true},
-		{name: "user, storage token (never accepted by the API)", image: onHost, wantErr: model.ServiceStorageCredentialRefused,
+		{name: "user, storage token (never accepted by the API)", image: onHost, wantErr: model.StorageTokenServiceOnly,
 			mods: []func(*model.Submission){func(s *model.Submission) { s.StorageToken, s.StorageHost = storageTestToken, storageTestHost }}},
 	}
 	for _, tt := range tests {
@@ -162,7 +168,9 @@ func TestServiceStorageCredential_Unit(t *testing.T) {
 		{"Shock destination", svc(storageTestHost, nil),
 			&model.Submission{SubmittedBy: storageTestService, StorageToken: storageTestToken, StorageHost: storageTestHost, OutputDestination: "Shock://" + storageTestHost}, model.ServiceShockStagingRefused, false},
 		{"anonymous with a storage token", svc(storageTestHost, nil),
-			&model.Submission{SubmittedBy: "anonymous", StorageToken: storageTestToken, StorageHost: storageTestHost}, model.ServiceStorageCredentialRefused, false},
+			&model.Submission{SubmittedBy: "anonymous", StorageToken: storageTestToken, StorageHost: storageTestHost}, model.StorageTokenServiceOnly, false},
+		{"user with a storage token", svc(storageTestHost, nil),
+			&model.Submission{SubmittedBy: "alice@bvbrc", UserToken: credTestToken, StorageToken: storageTestToken, StorageHost: storageTestHost}, model.StorageTokenServiceOnly, false},
 		{"user without a storage token", svc(storageTestHost, nil),
 			&model.Submission{SubmittedBy: "alice@bvbrc", UserToken: credTestToken}, "", false},
 	}
@@ -187,6 +195,122 @@ func TestServiceStorageCredential_Unit(t *testing.T) {
 			addStorageCredential(tt.task, tt.sub)
 			if got := storageCred(tt.task) != ""; got != tt.wantCred {
 				t.Errorf("credential attached = %v, want %v", got, tt.wantCred)
+			}
+		})
+	}
+}
+
+// checkoutOnCreateStore checks the new task out to a service-mode worker
+// right after CreateTask, before the scheduler writes its submit outcome:
+// the race persistSubmitOutcome must survive.
+type checkoutOnCreateStore struct {
+	store.Store
+	checkedOut *model.Task
+}
+
+func (s *checkoutOnCreateStore) CreateTask(ctx context.Context, task *model.Task) error {
+	if err := s.Store.CreateTask(ctx, task); err != nil {
+		return err
+	}
+	got, err := s.Store.CheckoutTask(ctx, "wrk_svc_img", "llm", model.RuntimeApptainer)
+	if err != nil {
+		return fmt.Errorf("test checkout: %w", err)
+	}
+	s.checkedOut = got
+	return nil
+}
+
+// Dispatch, checkout and the scheduler's post-submit write, end to end: the
+// worker's answer carries the storage credential, the scheduler's stale
+// QUEUED write is discarded without an ERROR, and neither the task row nor
+// the submission row holds the credential afterwards.
+func TestDispatch_ServiceImageCredentialCheckout(t *testing.T) {
+	ctx := context.Background()
+	onHost := "shock://" + storageTestHost + "/node/" + storageTestNode
+	e := newCredEnv(t, serviceImageCWL(onHost), nil, "",
+		func(s *model.Submission) { s.Inputs = map[string]any{"port": 8000} }, serviceSubmission(storageTestToken))
+	var logs bytes.Buffer
+	e.loop.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	now := time.Now().UTC()
+	fetch := true
+	if err := e.st.CreateWorker(ctx, &model.Worker{ID: "wrk_svc_img", Name: "svc", Group: "llm", State: model.WorkerStateOnline,
+		Runtime: model.RuntimeApptainer, Labels: map[string]string{}, LastSeen: now, RegisteredAt: now, ServiceMode: true,
+		ArtifactFetch: &fetch, ShockHosts: []string{storageTestHost}}); err != nil {
+		t.Fatal(err)
+	}
+	wrap := &checkoutOnCreateStore{Store: e.st}
+	e.loop.store = wrap
+
+	task := e.run(t)
+	if wrap.checkedOut == nil || wrap.checkedOut.ID != task.ID {
+		t.Fatalf("checkout answer = %+v, want task %s", wrap.checkedOut, task.ID)
+	}
+	if storageCred(wrap.checkedOut) != storageTestToken || storageCredHost(wrap.checkedOut) != storageTestHost {
+		t.Errorf("checkout answer without the storage credential: %+v", wrap.checkedOut.RuntimeHints.StagerOverrides)
+	}
+	if task.State != model.TaskStateRunning || task.ExternalID != "wrk_svc_img" {
+		t.Errorf("task = %s on %q, want RUNNING on the worker", task.State, task.ExternalID)
+	}
+	if storageCred(task) != "" || storageCredHost(task) != "" {
+		t.Errorf("task row holds the storage credential: %+v", task.RuntimeHints.StagerOverrides)
+	}
+	sub, err := e.st.GetSubmission(ctx, e.subID)
+	if err != nil || sub == nil {
+		t.Fatalf("GetSubmission: %v", err)
+	}
+	if sub.StorageToken != "" || sub.StorageHost != "" || sub.StorageTokenPurgedAt == nil {
+		t.Errorf("submission storage token kept (%v), host %q, purged_at %v", sub.StorageToken != "", sub.StorageHost, sub.StorageTokenPurgedAt)
+	}
+	if strings.Contains(logs.String(), "persist submit outcome") || strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("the scheduler logged an error:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), storageTestToken) {
+		t.Error("the scheduler log contains the storage credential")
+	}
+}
+
+// storageGuardStore refuses every CreateTask with err, as the store's
+// storage-credential guard does when it disagrees with attachCredentials.
+type storageGuardStore struct {
+	store.Store
+	err   error
+	calls int
+}
+
+func (s *storageGuardStore) CreateTask(_ context.Context, task *model.Task) error {
+	s.calls++
+	return fmt.Errorf("task %s: %w", task.ID, s.err)
+}
+
+// A store guard refusal of the task's storage credential fails the step
+// once with a clear message instead of an error on every tick.
+func TestDispatch_StorageCredentialGuardFailsStep(t *testing.T) {
+	onHost := "shock://" + storageTestHost + "/node/" + storageTestNode
+	for _, guardErr := range []error{store.ErrStorageCredentialNotServiceImage, store.ErrStorageCredentialNotService, store.ErrStorageCredentialNotSubmissions} {
+		t.Run(guardErr.Error(), func(t *testing.T) {
+			ctx := context.Background()
+			e := newCredEnv(t, serviceImageCWL(onHost), nil, "",
+				func(s *model.Submission) { s.Inputs = map[string]any{"port": 8000} }, serviceSubmission(storageTestToken))
+			guard := &storageGuardStore{Store: e.st, err: guardErr}
+			e.loop.store = guard
+			for i := 0; i < 4; i++ {
+				if err := e.loop.Tick(ctx); err != nil {
+					t.Fatalf("tick %d: %v", i, err)
+				}
+			}
+			sis, err := e.st.ListStepsBySubmission(ctx, e.subID)
+			if err != nil || len(sis) != 1 {
+				t.Fatalf("step instances = %v, %v", sis, err)
+			}
+			if si := sis[0]; si.State != model.StepStateFailed || !strings.Contains(si.Error, "storage credential was refused") ||
+				!strings.Contains(si.Error, guardErr.Error()) || strings.Contains(si.Error, storageTestToken) {
+				t.Errorf("step = %s %q, want FAILED naming the refusal", si.State, si.Error)
+			}
+			if guard.calls != 1 {
+				t.Errorf("CreateTask calls = %d, want 1 (not dispatched again)", guard.calls)
+			}
+			if sub, _ := e.st.GetSubmission(ctx, e.subID); sub == nil || sub.State != model.SubmissionStateFailed {
+				t.Errorf("submission = %+v, want FAILED", sub)
 			}
 		})
 	}

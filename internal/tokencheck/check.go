@@ -372,6 +372,27 @@ func ServiceShockStaging(wf *model.Workflow, inputs map[string]any, outputDestin
 		model.FieldError{Field: field, Message: model.ServiceShockStagingRefused})
 }
 
+// ServiceShockImage refuses (a validation error, HTTP 400,
+// model.ServiceShockImageRefused) the submission of a service workflow by a
+// service identity (serviceIdentity) whose tool's container image is a
+// Shock node when no storage_token came with it: a service identity has no
+// other credential to fetch the image. The scheduler refuses it again at
+// dispatch (authoritative). nil for any other submission, a user's service
+// included (its own token fetches the image).
+func ServiceShockImage(wf *model.Workflow, hasStorageToken, serviceIdentity bool) *model.APIError {
+	if hasStorageToken || !serviceIdentity {
+		return nil
+	}
+	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
+		return nil
+	}
+	if serviceImageHost(wf) == "" {
+		return nil
+	}
+	return model.NewValidationError(model.ServiceShockImageRefused,
+		model.FieldError{Field: "storage_token", Message: model.ServiceShockImageRefused})
+}
+
 func hasCommandLineTool(graph *cwl.GraphDocument, id string) bool {
 	for tid := range graph.Tools {
 		if strings.TrimPrefix(tid, "#") == id || tid == id {
