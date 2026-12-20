@@ -101,7 +101,7 @@ func TestVerifyImageForToken(t *testing.T) {
 		{"sif mismatch", "apptainer", "other.sif", []string{good}, "expected one of [" + good + "]", ""},
 		{"sif mismatch names path", "apptainer", "other.sif", []string{good}, filepath.Join(dir, "other.sif"), ""},
 		{"empty digest list", "apptainer", "good.sif", nil, "no image digests", ""},
-		{"missing file", "apptainer", "nope.sif", []string{good}, "resolve image", ""},
+		{"missing file", "apptainer", "nope.sif", []string{good}, "does not exist", ""},
 		{"docker ref without pin", "docker", "python:3.12", []string{pin}, "not pinned", ""},
 		{"docker ref pinned, blessed", "docker", "python:3.12@sha256:" + pin, []string{pin}, "", ""},
 		{"docker ref pinned, not blessed", "docker", "python:3.12@sha256:" + pin, []string{good}, "not blessed", ""},
@@ -110,7 +110,7 @@ func TestVerifyImageForToken(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := verifyImageForToken(tt.runtime, tt.ref, dir, tt.allowed, nil)
+			got, err := verifyImageForToken(tt.runtime, tt.ref, dir, nil, nil, tt.allowed, nil)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

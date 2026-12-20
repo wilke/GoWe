@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -274,4 +275,85 @@ func TestArtifactCache_StartupSweepsPinParts(t *testing.T) {
 			t.Errorf("%s removed: %v", p, err)
 		}
 	}
+}
+
+// A verification download (no checksum on the node) needs room: it starts
+// only when the file system keeps --artifact-cache-min-free after it, evicts
+// nothing for it, and verifications of one image run one at a time.
+func TestArtifactCache_VerifyRoomAndSerialised(t *testing.T) {
+	const size = 1000
+	setup := func(t *testing.T) (*artifactCache, *artifactShock, *model.ImageSpec, artifactSource, *int64) {
+		shock, _, host := newArtifactShock(t)
+		c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{MinFree: 5000})
+		free := int64(1 << 30)
+		var mu sync.Mutex
+		c.freeSpace = func(string) (int64, error) { mu.Lock(); defer mu.Unlock(); return free, nil }
+		a := shock.addImage(host, 1, []byte(strings.Repeat("a", size)))
+		shock.sums[a.NodeID] = map[string]string{}
+		src := artifactSourceFor(host)
+		u, err := c.use(context.Background(), a, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.release()
+		return c, shock, a, src, &free
+	}
+	t.Run("min free refused", func(t *testing.T) {
+		c, shock, a, src, free := setup(t)
+		*free = 5500 // 5500 - 1000 < 5000
+		_, err := c.use(context.Background(), a, src)
+		if err == nil || !strings.Contains(err.Error(), "--artifact-cache-min-free") || !strings.Contains(err.Error(), "nothing is evicted") {
+			t.Fatalf("err = %v, want a refusal naming --artifact-cache-min-free", err)
+		}
+		if _, d := shock.counts(); d != 1 {
+			t.Errorf("downloads = %d, want 1 (no verification download)", d)
+		}
+		if !entryExists(c, a.SHA256) {
+			t.Error("the entry was removed")
+		}
+	})
+	t.Run("min free kept", func(t *testing.T) {
+		c, shock, a, src, free := setup(t)
+		*free = 6000
+		u, err := c.use(context.Background(), a, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.release()
+		if _, d := shock.counts(); d != 2 {
+			t.Errorf("downloads = %d, want 2", d)
+		}
+	})
+	t.Run("one at a time", func(t *testing.T) {
+		c, shock, a, src, _ := setup(t)
+		shock.mu.Lock()
+		shock.dlDelay = 100 * time.Millisecond
+		shock.dlMaxRun = 0
+		shock.mu.Unlock()
+		var wg sync.WaitGroup
+		errs := make(chan error, 3)
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				u, err := c.use(context.Background(), a, src)
+				if err == nil {
+					u.release()
+				}
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		shock.mu.Lock()
+		defer shock.mu.Unlock()
+		if shock.downloads != 4 || shock.dlMaxRun != 1 {
+			t.Errorf("downloads = %d (want 4), at once = %d (want 1)", shock.downloads, shock.dlMaxRun)
+		}
+	})
 }

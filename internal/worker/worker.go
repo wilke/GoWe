@@ -57,6 +57,7 @@ type Worker struct {
 	extraBinds        []toolexec.ExtraBind     // Extra bind mounts for containers
 	datasets          map[string]string        // Merged dataset map: ID → host path
 	inputRoots        []string                 // Allow-list for local job inputs (workerInputRoots); nil = none
+	writableDirs      []string                 // Directories a task can write; no local image may lie in one (taskWritableDirs)
 	secrets           map[string]string        // Secret env vars injected into containers
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
@@ -559,6 +560,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		extraBinds:        extraBinds,
 		datasets:          datasets,
 		inputRoots:        inputRoots,
+		writableDirs:      taskWritableDirs(cfg, extraBinds, datasets),
 		secrets:           cfg.Secrets,
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
@@ -2065,6 +2067,7 @@ func (w *Worker) prepareCWLJob(ctx context.Context, task *model.Task, taskDir st
 		RemoveDefaultListings: true,
 		ExtraBinds:            w.extraBinds,
 		InputRoots:            w.inputRoots,
+		WritableDirs:          w.writableDirs,
 		SecretEnvVars:         w.secrets,
 		EnvVars:               w.envVars,
 		InheritHostEnv:        w.inheritHostEnv,

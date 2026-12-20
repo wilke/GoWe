@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -153,53 +154,89 @@ func TestCheckJobInputs_DenyRootsRelativePaths(t *testing.T) {
 	}
 }
 
-// CheckImageNotDenied refuses a resolved image in the cache: by its path,
-// through a link (e.g. in --image-dir) or below a link to the cache;
-// registry references and other files pass; no deny entries, no check.
-func TestCheckImageNotDenied(t *testing.T) {
+// ResolveLocalImage resolves a local image once: refused in the cache (by
+// its path, through a link in --image-dir or below a link to the cache), in
+// a task-writable directory (lexically or through a link), missing,
+// dangling or not a regular file; otherwise its real path; registry
+// references are returned unchanged.
+func TestResolveLocalImage(t *testing.T) {
 	base := t.TempDir()
 	cache := filepath.Join(base, "cache")
 	imageDir := filepath.Join(base, "images")
-	for _, d := range []string{filepath.Join(cache, "abc"), imageDir} {
+	workDir := filepath.Join(base, "work")
+	bind := filepath.Join(base, "bind")
+	dataset := filepath.Join(base, "datasets", "boltz")
+	elsewhere := filepath.Join(base, "elsewhere")
+	for _, d := range []string{filepath.Join(cache, "abc"), imageDir, filepath.Join(workDir, "task_a"), bind, dataset, elsewhere} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	img := filepath.Join(cache, "abc", "image.sif")
-	if err := os.WriteFile(img, []byte("x"), 0o444); err != nil {
+	write := func(p string) string {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	link := func(target, p string) string {
+		t.Helper()
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	img := write(filepath.Join(cache, "abc", "image.sif"))
+	own := write(filepath.Join(imageDir, "own.sif"))
+	other := write(filepath.Join(elsewhere, "tool.sif"))
+	inWork := write(filepath.Join(workDir, "task_a", "x.sif"))
+	inBind := write(filepath.Join(bind, "x.sif"))
+	inDataset := write(filepath.Join(dataset, "x.sif"))
+	toCache := link(img, filepath.Join(imageDir, "private.sif"))
+	toCacheDir := link(cache, filepath.Join(imageDir, "c"))
+	toWork := link(inWork, filepath.Join(imageDir, "work.sif"))
+	toOther := link(other, filepath.Join(imageDir, "other.sif"))
+	dangling := link(filepath.Join(base, "gone.sif"), filepath.Join(imageDir, "dangling.sif"))
+	if err := os.Mkdir(filepath.Join(imageDir, "dir.sif"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(imageDir, "private.sif")
-	if err := os.Symlink(img, link); err != nil {
-		t.Fatal(err)
-	}
-	dirLink := filepath.Join(imageDir, "c")
-	if err := os.Symlink(cache, dirLink); err != nil {
-		t.Fatal(err)
-	}
-	own := filepath.Join(imageDir, "own.sif")
-	if err := os.WriteFile(own, []byte("y"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	roots := append(NewInputRoots(imageDir), DenyRoots(cache)...)
+	roots := DenyRoots(cache)
+	writable := NewInputRoots(workDir, bind, dataset)
 	tests := []struct {
-		name   string
-		image  string
-		roots  []string
-		refuse bool
+		name  string
+		image string
+		want  string // "" = refused with wantErr
+		err   string
 	}{
-		{"the cached image by path", img, roots, true},
-		{"a link in the image dir", link, roots, true},
-		{"below a link to the cache", filepath.Join(dirLink, "abc", "image.sif"), roots, true},
-		{"the operator's image", own, roots, false},
-		{"a registry reference", "docker://alpine:3", roots, false},
-		{"no deny entries", img, NewInputRoots(imageDir), false},
+		{"the cached image by path", img, "", "artifact cache"},
+		{"a link in the image dir to the cache", toCache, "", "artifact cache"},
+		{"below a link to the cache", filepath.Join(toCacheDir, "abc", "image.sif"), "", "artifact cache"},
+		{"under the workdir", inWork, "", "tasks on this worker can write"},
+		{"not yet under the workdir", filepath.Join(workDir, "task_a", "later.sif"), "", "does not exist"},
+		{"a link in the image dir to the workdir", toWork, "", "tasks on this worker can write"},
+		{"under an extra bind", inBind, "", "tasks on this worker can write"},
+		{"under a dataset dir", inDataset, "", "tasks on this worker can write"},
+		{"missing", filepath.Join(imageDir, "missing.sif"), "", "does not exist"},
+		{"dangling link", dangling, "", "does not exist"},
+		{"a directory", filepath.Join(imageDir, "dir.sif"), "", "not a regular file"},
+		{"the operator's image", own, own, ""},
+		{"a link in the image dir to elsewhere", toOther, other, ""},
+		{"a registry reference", "docker://alpine:3", "docker://alpine:3", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckImageNotDenied(tc.image, tc.roots)
-			if tc.refuse != (err != nil) {
-				t.Fatalf("err = %v, refuse = %v", err, tc.refuse)
+			got, err := ResolveLocalImage(tc.image, "ref.sif", imageDir, roots, writable)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("err = %v, want one containing %q", err, tc.err)
+				}
+				if tc.err == "does not exist" && !strings.Contains(err.Error(), "--image-dir") {
+					t.Fatalf("err = %v, want it to name --image-dir", err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
 			}
 		})
 	}

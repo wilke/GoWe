@@ -654,18 +654,27 @@ func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, siz
 }
 
 // verifyAccess downloads spec's image with src into a temporary file of its
-// entry (".verify-<hex>", not counted against the limits, nothing evicted
-// for it), checks size and sha256, and removes it: the task's proof that it
-// may read the node's bytes when Shock records no checksum.
+// entry (".verify-<hex>", not counted against the size limit, nothing
+// evicted for it), checks size and sha256, and removes it: the task's proof
+// that it may read the node's bytes when Shock records no checksum.
+// Verifications of one image run one at a time (its fetch lock, taken under
+// the use lock the caller holds), and one starts only when the file system
+// keeps --artifact-cache-min-free after it (checked and the file
+// preallocated under the cache lock, so concurrent fetches see it).
 func (c *artifactCache) verifyAccess(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource) error {
+	fetchLock, err := c.lockWait(ctx, c.lockPath(spec.SHA256+".fetch"), syscall.LOCK_EX)
+	if err != nil {
+		return fmt.Errorf("artifact cache: lock image %s for verification: %w", spec.SHA256, err)
+	}
+	defer unlockFile(fetchLock)
 	entry, err := c.openDir(spec.SHA256)
 	if err != nil {
 		return fmt.Errorf("artifact cache: %w", err)
 	}
 	defer entry.Close()
-	f, err := createTempAt(entry, artifactVerifyPrefix)
+	f, err := c.reserveVerify(ctx, entry, size)
 	if err != nil {
-		return fmt.Errorf("artifact cache: %w", err)
+		return err
 	}
 	name := filepath.Base(f.Name())
 	defer func() { _ = unlinkAt(entry, name, false) }()
@@ -677,6 +686,36 @@ func (c *artifactCache) verifyAccess(ctx context.Context, spec *model.ImageSpec,
 		return c.fetchError(ctx, spec, err)
 	}
 	return nil
+}
+
+// reserveVerify creates the preallocated ".verify-<hex>" file of a
+// verification in entry under the cache lock, after checking that the file
+// system keeps --artifact-cache-min-free with it (never evicting for it).
+func (c *artifactCache) reserveVerify(ctx context.Context, entry *os.File, size int64) (*os.File, error) {
+	lock, err := c.lockWait(ctx, c.lockPath(artifactCacheLockName), syscall.LOCK_EX)
+	if err != nil {
+		return nil, fmt.Errorf("artifact cache: lock: %w", err)
+	}
+	defer unlockFile(lock)
+	if c.minFree > 0 {
+		free, err := c.freeSpace(c.dir)
+		if err != nil {
+			return nil, fmt.Errorf("artifact cache: cannot read the free space of its file system (--artifact-cache-min-free): %w", err)
+		}
+		if free-size < c.minFree {
+			return nil, fmt.Errorf("artifact cache %s: no room to verify access to the image (%d bytes; Shock records no checksum for it, so the task must download it once): %d bytes free, %d to keep free (--artifact-cache-min-free); nothing is evicted for a verification", c.dir, size, free, c.minFree)
+		}
+	}
+	f, err := createTempAt(entry, artifactVerifyPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("artifact cache: %w", err)
+	}
+	if err := staging.PreallocateFile(f, size); err != nil {
+		_ = f.Close()
+		_ = unlinkAt(entry, filepath.Base(f.Name()), false)
+		return nil, fmt.Errorf("artifact cache: no room to verify access to the image (%d bytes) on the cache's file system: %w", size, err)
+	}
+	return f, nil
 }
 
 // writeMD5 records the md5 of the entry's download in its directory entry
@@ -1206,16 +1245,6 @@ func (c *artifactCache) pinned(sha string) bool {
 		_ = unlinkAt(d, name, false)
 	}
 	return held
-}
-
-// readPin reads a pin file (never through a link).
-func readPin(p string) (int, uint64, error) {
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer f.Close()
-	return parsePin(f)
 }
 
 // parsePin parses a pin's content "<pid> <start time>".

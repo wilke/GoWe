@@ -240,6 +240,9 @@ func TestApptainerLaunch_ImageDirForms(t *testing.T) {
 	}
 	for _, imageDir := range []string{spaced, relDir} {
 		t.Run(imageDir, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(imageDir, "x.sif"), []byte("sif"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			args, _ := runFakeApptainer(t, func(o *Options) {
 				o.DockerImage = "x.sif"
 				o.ImageDir = imageDir

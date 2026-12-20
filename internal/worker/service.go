@@ -587,28 +587,17 @@ func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest,
 	if err != nil {
 		return "", "", fmt.Errorf("service image: %w", err)
 	}
-	// A cached Shock image only through its Shock reference (fetchTaskImage).
-	if err := toolexec.CheckImageNotDenied(path, w.inputRoots); err != nil {
-		return "", "", fmt.Errorf("service image: %w", err)
-	}
-	if filepath.IsAbs(path) {
-		fi, serr := os.Stat(path)
-		switch {
-		case errors.Is(serr, os.ErrNotExist):
-			return "", "", fmt.Errorf("service image %s does not exist (image %q, worker --image-dir %q)", path, ref, w.imageDir)
-		case serr == nil && !fi.Mode().IsRegular():
-			return "", "", fmt.Errorf("service image %s is not a regular file (image %q, worker --image-dir %q)", path, ref, w.imageDir)
-		}
-	}
-	real, err := filepath.EvalSymlinks(path)
+	// Resolved once: not in the cache (a cached Shock image only through its
+	// Shock reference, fetchTaskImage) nor in a directory a task can write;
+	// the real path is hashed and launched.
+	real, err := toolexec.ResolveLocalImage(path, ref, w.imageDir, w.inputRoots, w.writableDirs)
 	if err != nil {
-		w.logger.Warn("service image not resolved; no image digest reported", "task_id", taskID, "image", path, "error", err)
-		return "", "", nil
+		return "", "", fmt.Errorf("service image: %w", err)
 	}
 	d, err := w.imageDigests.digest(real)
 	if err != nil {
 		w.logger.Warn("service image not hashed; no image digest reported", "task_id", taskID, "image", real, "error", err)
-		return "", "", nil
+		return "", real, nil
 	}
 	return d, real, nil
 }

@@ -135,3 +135,13 @@ func TestService_ShockImageRefusedBeforeLaunch(t *testing.T) {
 	}
 	_ = run.stop()
 }
+
+// readPin reads a pin file (never through a link).
+func readPin(p string) (int, uint64, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	return parsePin(f)
+}

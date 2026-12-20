@@ -39,6 +39,8 @@ type artifactShock struct {
 	status    int           // != 0: every request answers this
 	echoAuth  bool          // an error answer quotes the Authorization header
 	dlDelay   time.Duration // wait before a download's answer
+	dlActive  int           // downloads being answered now
+	dlMaxRun  int           // most downloads answered at once
 }
 
 func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +73,15 @@ func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if download {
+		f.mu.Lock()
+		f.dlActive++
+		f.dlMaxRun = max(f.dlMaxRun, f.dlActive)
+		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.dlActive--
+			f.mu.Unlock()
+		}()
 		if delay > 0 {
 			time.Sleep(delay)
 		}

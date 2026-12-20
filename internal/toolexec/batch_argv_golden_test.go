@@ -138,12 +138,28 @@ func TestApptainerArgs_BatchGoldenFull(t *testing.T) {
 			mutate: func(o *Options, root string) {
 				o.DockerImage = "model.sif"
 				o.ImageDir = filepath.Join(root, "images")
+				bgWriteImage(filepath.Join(root, "images", "model.sif"))
 			},
 			want: bgArgv(nil, nil, false, bgRoot+"/images/model.sif", "echo", "hi"),
 		},
 		{
+			// A link in the image dir: the real path is launched.
+			name: "sif image link via ImageDir",
+			mutate: func(o *Options, root string) {
+				o.DockerImage = "model.sif"
+				o.ImageDir = filepath.Join(root, "images")
+				bgWriteImage(filepath.Join(root, "elsewhere", "model.sif"))
+				bgWriteImage(filepath.Join(root, "images", "placeholder"))
+				if err := os.Symlink(filepath.Join(root, "elsewhere", "model.sif"), filepath.Join(root, "images", "model.sif")); err != nil {
+					panic(err)
+				}
+			},
+			want: bgArgv(nil, nil, false, bgRoot+"/elsewhere/model.sif", "echo", "hi"),
+		},
+		{
 			name: "sif image via ResolvedImage",
 			mutate: func(o *Options, root string) {
+				bgWriteImage(filepath.Join(root, "resolved", "real-model.sif"))
 				o.DockerImage = "model.sif"
 				o.ImageDir = filepath.Join(root, "images")
 				o.ResolvedImage = filepath.Join(root, "resolved", "real-model.sif")
@@ -181,5 +197,16 @@ func TestApptainerArgs_BatchGoldenFull(t *testing.T) {
 				t.Errorf("recorded APPTAINERENV_ environment lacks %q:\n%s", tt.wantEnv, env)
 			}
 		})
+	}
+}
+
+// bgWriteImage creates an image file (and its directory) for a golden case:
+// a local image must exist before launch (ResolveLocalImage).
+func bgWriteImage(p string) {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(p, []byte("sif"), 0o644); err != nil {
+		panic(err)
 	}
 }

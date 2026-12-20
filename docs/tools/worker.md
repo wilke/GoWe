@@ -59,6 +59,7 @@ gowe-worker [flags]
 When `--image-dir` is set and `DockerRequirement.dockerPull` ends with `.sif`, relative paths are resolved against this directory. Absolute `.sif` paths are used as-is. Non-`.sif` names are prefixed with `docker://` for registry pull.
 
 Before launch the worker refuses (task FAILED) an image reference that starts with `-` or contains white space or a control character, a relative `.sif` name without `--image-dir`, and a relative `.sif` name that leaves the image directory by its own text (`..`). `--image-dir` confines only relative `.sif` names, and only lexically: symlinks inside the image directory are followed wherever they point (e.g. `x.sif` → `../ragstack/x.sif` or an absolute target), since the directory is the operator's. An absolute `.sif` path from a workflow is accepted as before.
+Every local image (one the artifact cache did not supply; batch, token-image and service paths alike) is resolved once before launch, its symlinks followed: it must exist and be a regular file (else the task fails naming the path and `--image-dir`), neither its path nor its real path may lie in the artifact cache or in a directory a task can write (`--workdir`, a `file://` `--stage-out`, `--shared-stage-out-dir`, `--extra-bind`, `--dataset`, `--pre-stage-dir`), and Apptainer gets the real path, the same one a blessed image's digest is taken on.
 
 #### GPU Configuration
 
@@ -1337,7 +1338,7 @@ credential is masked in every error.
 answer 200 with the expected size and, when Shock records one, the expected sha256 (else the recorded MD5 must equal
 the one recorded at download). A 401, 403 or 404 (node not found or not readable) fails the task; an unreachable Shock fails it too (closed). A node
 with no checksum costs the task a download into a temporary file that is verified and dropped (not counted against the
-limits, nothing evicted for it; the entry is kept); on a cold miss the task's own download is that proof. A restarted worker taking up a kept service
+size limit, nothing evicted for it; the entry is kept; one such download per image at a time, and only when the file system keeps `--artifact-cache-min-free` after it, else the task fails); on a cold miss the task's own download is that proof. A restarted worker taking up a kept service
 (`--keep-services`) does not read the node again.
 
 **Locks, links and freshness.** Every directory of the cache is opened from the cache's own descriptor without

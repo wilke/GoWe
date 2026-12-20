@@ -265,34 +265,49 @@ func touchesRoot(path string, roots []string) bool {
 	return false
 }
 
-// CheckImageNotDenied refuses a resolved Apptainer image (a local path; a
-// reference with a scheme such as docker://... passes) whose lexical form
-// or real path lies below a DenyRoots entry of roots: only the artifact
-// cache itself launches its images (Options.ResolvedImageCached). No deny
-// entries: nothing is checked.
-func CheckImageNotDenied(image string, roots []string) error {
-	_, deny := splitRoots(roots)
-	if len(deny) == 0 || strings.Contains(image, "://") {
-		return nil
+// ResolveLocalImage resolves a local Apptainer image once and returns the
+// path to launch: its real path (links resolved as the kernel resolves
+// them). image is ResolveApptainerImage's result (ref, the submitted
+// reference, and imageDir only name it in messages); a reference with a
+// scheme (docker://...) is returned unchanged. The image must exist and be
+// a regular file. It is refused when its lexical form or its real path lies
+// in a DenyRoots entry of roots (the artifact cache: only the cache itself
+// launches its images, Options.ResolvedImageCached) or in one of writable,
+// the directories a task can write (NewInputRoots form): there the file or
+// a link on its path could be replaced between this check and the moment
+// the runtime opens it. Every element of the returned path lies outside
+// those directories, so the file it names stays the one checked.
+func ResolveLocalImage(image, ref, imageDir string, roots, writable []string) (string, error) {
+	if strings.Contains(image, "://") {
+		return image, nil
 	}
-	refused := fmt.Errorf("container image %s lies in the worker's artifact cache: a tool names a cached image only by its Shock reference", image)
-	abs, err := filepath.Abs(image)
+	abs, err := absNoClean(image)
 	if err != nil {
-		return fmt.Errorf("container image %s cannot be checked: %w", image, err)
+		return "", fmt.Errorf("container image %s cannot be resolved: %w", image, err)
 	}
-	if belowRoot(abs, deny) {
-		return refused
-	}
-	real, _, err := resolveInputPath(abs)
+	lexical := filepath.Clean(abs)
+	real, err := realPathChecked(abs)
 	switch {
-	case errors.Is(err, errDangling):
-		// Apptainer cannot open it either.
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		return "", fmt.Errorf("container image %s does not exist or a link on its path does not resolve (image %q, worker --image-dir %q)", image, ref, imageDir)
 	case err != nil:
-		return fmt.Errorf("container image %s cannot be checked: %w", image, err)
-	case belowRoot(real, deny):
-		return refused
+		return "", fmt.Errorf("container image %s cannot be resolved (image %q): %w", image, ref, err)
 	}
-	return nil
+	fi, err := os.Stat(real)
+	if err != nil {
+		return "", fmt.Errorf("container image %s cannot be resolved (image %q): %w", image, ref, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("container image %s is not a regular file (image %q, worker --image-dir %q)", image, ref, imageDir)
+	}
+	_, deny := splitRoots(roots)
+	if belowRoot(lexical, deny) || belowRoot(real, deny) {
+		return "", fmt.Errorf("container image %s lies in the worker's artifact cache: a tool names a cached image only by its Shock reference", image)
+	}
+	if belowRoot(lexical, writable) || belowRoot(real, writable) {
+		return "", fmt.Errorf("container image %s lies in a directory tasks on this worker can write (--workdir, a file:// --stage-out, --shared-stage-out-dir, --extra-bind, --dataset or --pre-stage-dir): it could be replaced while it starts; keep images in --image-dir or another directory outside them", image)
+	}
+	return real, nil
 }
 
 // belowRoot reports whether path is a root or lies below one.
