@@ -277,6 +277,10 @@ gowe-worker \
 | `--shock-host` | (none) | Shock hosts the worker may stage through: `host` or `host:port`, same form and matching as `--staging-token-http-hosts` (exact, case-insensitive, default port implied); repeatable, also comma-separated; the first is the default host for `shock://<node id>`. Without it the worker has no Shock staging |
 | `--shock-token` | | **Refused** (any use), and so is `SHOCK_TOKEN` in the environment, `--env`/`--env-file` and `--secret`/`--secret-file`: a worker holds no Shock credential of its own |
 | `--shock-use-http` | `false` | Use HTTP instead of HTTPS; start-up error unless every `--shock-host` is a loopback IP address (`127.0.0.0/8`, `[::1]`; not `localhost`), and a WARN at start-up for each such entry (any local process, a tool included, that binds the port receives users' tokens) |
+| `--artifact-cache-dir` | (none) | Cache for container images stored as Shock nodes (`gowe:Image`). With the Apptainer runtime and at least one `--shock-host` the worker registers `artifact_fetch: true` and the normalised `--shock-host` list and runs such tools; without it, it does not. Location rules: see [Artifact Cache](#artifact-cache-container-images-from-shock) |
+| `--artifact-cache-size` | `0` | Size limit of the cached entries, e.g. `200GiB` (`B`, `KiB`, `MiB`, `GiB`, `TiB`; `0` = no limit, start-up WARN) |
+| `--artifact-cache-min-free` | `0` | Free space to keep on the cache's file system, e.g. `50GiB` (`0` = none) |
+| `--artifact-cache-max-age` | `0` | Remove entries unused for longer (`0` = never; else at least `1h`) |
 
 Shock staging uses **only the credential that comes with the task** (the
 submitter's token, attached by the scheduler when the task has a `shock://`
@@ -1283,6 +1287,64 @@ reported its status keeps all of the worker's devices closed to new services unt
 **Downgrade.** Stop the shared services before you downgrade a `--gpu-share` worker to a release without GPU sharing:
 an older worker takes services up with whole devices only, so the second service of a shared device fails its adoption
 and is stopped (no device is overcommitted, but the services are lost).
+
+## Artifact Cache (Container Images from Shock)
+
+A tool may name its image as a Shock node (`dockerPull: shock://<host>/node/<uuid>` pinned by `gowe:Image`, see
+`docs/cwl-hints.md`). A worker runs such a tool only with `--artifact-cache-dir`, the Apptainer runtime and the image's
+host on `--shock-host`; only then does it register `artifact_fetch: true` with its `shock_hosts`, so the server offers
+it such tasks.
+
+```bash
+gowe-worker --runtime apptainer --shock-host shock.example.org \
+  --artifact-cache-dir /var/cache/gowe-artifacts \
+  --artifact-cache-size 200GiB --artifact-cache-min-free 50GiB --artifact-cache-max-age 720h
+```
+
+**Location.** The directory is created 0700 (an existing one must be a directory, not a symbolic link, and is set to
+0700). It must lie outside every path a tool can reach: the worker refuses to start when it is at, below or above
+`--workdir`, an `--input-root`, an `--extra-bind`, a `--dataset`, `--pre-stage-dir`, a `file://` `--stage-out` or
+`--shared-stage-out-dir` (symlinks resolved), and with `--apptainer-no-containall` below `$HOME`. With
+`--allow-host-tools` it logs a WARN (host-run tools act as the worker's user and could change cached files, as with
+`--image-dir`). No job input, `InitialWorkDirRequirement` source, input mount or output may lie in the cache, with or
+without `--input-root` (the task fails naming the input). At start-up the worker checks that `flock(2)` is enforced on
+the cache's file system; if not, it logs a WARN and runs without the cache (no `artifact_fetch`). The cache is for **one
+host only**: several worker processes of the same host may share it (the locks coordinate them), workers of other hosts
+must not (use a local directory).
+
+**Fetch.** Before the stage-in (a service: also before its credential is scrubbed and before its port is reserved) the
+worker re-derives the image from the task's tool and requires it to equal the scheduler's `RuntimeHints.Image`, else the
+task fails. It then reads the node with the task's own Shock credential (the submitter's token, or a batch task's
+storage credential), through a Shock handler bound to the image's host, and downloads it into a preallocated temporary
+file, computing SHA-256 (and MD5) while writing; the size and the `gowe:Image` checksum must match (a mismatch message
+names only the expected value), else nothing is placed. The first byte may take up to 30 minutes (Shock may restore an
+evicted node from S3 first); after it a stalled transfer fails as for other downloads; a broken transfer starts again
+from the beginning. The verified file becomes `<cache>/<sha256>/image.sif` (mode 0444) and Apptainer runs that path:
+the `shock://` reference is never given to a launcher. A task the worker cannot serve (no cache, another runtime, host
+not on `--shock-host`, no credential, a node it may not read) fails before launch with a clear message; the task's
+credential is masked in every error.
+
+**Use and authorisation.** Every use, a cache hit included, first reads the node with the task's credential: it must
+answer 200 with the expected size and, when Shock records one, the expected sha256 (else the recorded MD5 must equal
+the one recorded at download). A 401, 403 or 404 fails the task; an unreachable Shock fails it too (closed). A node with
+no checksum is downloaded and verified again (the entry is kept). A restarted worker taking up a kept service
+(`--keep-services`) does not read the node again.
+
+**Locks and freshness.** `<cache>/locks/<sha256>.use` (shared while a task or service uses the entry, until it ends)
+and `<sha256>.fetch` (exclusive while one process checks or downloads it), in that order; a second task waits for the
+first download instead of fetching again. The worker re-hashes an entry whose file identity (inode, size, times)
+changed since it was last hashed, and fetches it again when the content differs.
+
+**Pins.** A service holds its entry's use for its whole life, and its state file records the image path. A pin
+`<cache>/pins/<sha256>/<task id>` (the service process's pid and start time) keeps the entry while the process lives,
+also when the worker leaves it running with `--keep-services`; a pin of a process that is gone is removed.
+
+**Eviction.** Before each download and once at start-up (after kept services are taken up; no periodic run) entries
+unused for longer than `--artifact-cache-max-age` are removed, then the least recently used ones until the new image
+fits `--artifact-cache-size` and `--artifact-cache-min-free`. An entry in use (use lock held) or with a live pin is
+never removed; only names of the cache's own form are ever removed, and interrupted downloads (`.part-*`) are removed
+at start-up. **A full cache:** when nothing more can be removed, the task fails before launch with a message naming the
+limit and the entries in use; raise the limit or free space.
 
 ## Output Staging
 

@@ -62,6 +62,8 @@ type Worker struct {
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
 	shock             *staging.ShockStager     // Shock stager for shock:// URIs, no credential (nil without --shock-host)
 	artifacts         *artifactCache           // Container images from Shock (--artifact-cache-dir; artifactcache.go); nil = none fetched
+	artifactFetch     bool                     // Advertised at registration: Apptainer, a usable cache and a --shock-host (artifactconfig.go)
+	artifactHosts     []string                 // Normalised --shock-host list advertised with artifactFetch
 	active            *activeTaskSet           // In-flight tasks → per-task cancel funcs
 	concurrency       int                      // Max tasks run at once (--concurrency; 0 or 1 = one)
 	shareCores        int                      // Registered charge for a task requesting no cores (0 = not sent)
@@ -227,6 +229,22 @@ type Config struct {
 	// the server confirms it, follows the server's device and share
 	// assignment. Only with ServiceMode and GPU.Enabled.
 	GPUShare bool
+
+	// ArtifactCacheDir is the artifact cache for container images stored as
+	// Shock nodes (--artifact-cache-dir; artifactcache.go). Empty: no image
+	// is fetched from Shock. It must lie outside every path a tool can
+	// reach (checkArtifactCacheLocation).
+	ArtifactCacheDir string
+
+	// ArtifactCacheSize limits the bytes of the cached entries
+	// (--artifact-cache-size; 0 = no limit), ArtifactCacheMinFree is the
+	// free space kept on the cache's file system (--artifact-cache-min-free),
+	// ArtifactCacheMaxAge removes entries unused for longer
+	// (--artifact-cache-max-age; 0 = never, else at least 1h). Applied before
+	// a fetch and at start-up.
+	ArtifactCacheSize    int64
+	ArtifactCacheMinFree int64
+	ArtifactCacheMaxAge  time.Duration
 }
 
 // GPUWorkerConfig holds GPU settings for the worker.
@@ -502,10 +520,22 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		return nil, err
 	}
 
-	return &Worker{
+	// The artifact cache (--artifact-cache-dir): no local job input, IWDR
+	// source, input mount or output scope may lie in it, with or without
+	// --input-root.
+	containerRuntime := model.PreferredContainerRuntime(model.ContainerRuntime(cfg.Runtime))
+	artifacts, artifactFetch, artifactHosts, err := setupArtifactCache(cfg, containerRuntime, extraBinds, datasets, logger)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ArtifactCacheDir != "" {
+		inputRoots = append(inputRoots, toolexec.DenyRoots(cfg.ArtifactCacheDir)...)
+	}
+
+	w := &Worker{
 		client:            client,
 		runtime:           rt,
-		containerRuntime:  model.PreferredContainerRuntime(model.ContainerRuntime(cfg.Runtime)),
+		containerRuntime:  containerRuntime,
 		stager:            stager,
 		httpStager:        httpStager,
 		wsStager:          wsStager,
@@ -546,8 +576,16 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		keepServices:      cfg.ServiceMode && cfg.KeepServices,
 		gpuShareFlag:      cfg.ServiceMode && cfg.GPU.Enabled && cfg.GPUShare,
 		gpuMemory:         readGPUMemory,
+		artifacts:         artifacts,
+		artifactFetch:     artifactFetch,
+		artifactHosts:     artifactHosts,
 		logger:            logger.With("component", "worker"),
-	}, nil
+	}
+	if artifacts != nil {
+		// Hashed once per process, also by the downloads that prime it.
+		artifacts.digests = &w.imageDigests
+	}
+	return w, nil
 }
 
 // ValidateConcurrency checks --concurrency on its own: at least 1. Above 1
@@ -764,6 +802,12 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
 	regOpts.HostTools = w.allowHostTools
+	// Advertised last: only a worker that can fetch container images from
+	// Shock (Apptainer, a usable artifact cache, --shock-host) gets them.
+	regOpts.ArtifactFetch = w.artifactFetch
+	if w.artifactFetch {
+		regOpts.ShockHosts = w.artifactHosts
+	}
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
 		regOpts.Resumable = true
@@ -825,6 +869,14 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 				return nil // shut down during the start-up (logged)
 			}
 			return err
+		}
+	}
+	// Artifact cache: interrupted downloads removed and the age and size
+	// limits applied, after the services were taken up (their images are in
+	// use again) and before the first checkout.
+	if w.artifacts != nil {
+		if err := w.artifacts.startup(); err != nil {
+			w.logger.Warn("artifact cache start-up eviction", "error", err)
 		}
 	}
 

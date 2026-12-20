@@ -207,16 +207,16 @@ func (c *artifactCache) probeLocks() error {
 	path := filepath.Join(c.dir, artifactLocksDir, artifactProbeLockName)
 	shared, err := c.tryLock(path, syscall.LOCK_SH)
 	if err != nil {
-		return fmt.Errorf("artifact cache %s: flock(2) does not work on its file system: %w", c.dir, err)
+		return fmt.Errorf("artifact cache %s: %w(2) does not work on its file system: %w", c.dir, errArtifactFlock, err)
 	}
 	defer unlockFile(shared)
 	excl, err := c.tryLock(path, syscall.LOCK_EX)
 	if err == nil {
 		_ = unlockFile(excl)
-		return fmt.Errorf("artifact cache %s: flock(2) locks are not enforced on its file system (an exclusive lock was granted next to a shared one); use a local directory", c.dir)
+		return fmt.Errorf("artifact cache %s: %w(2) locks are not enforced on its file system (an exclusive lock was granted next to a shared one); use a local directory", c.dir, errArtifactFlock)
 	}
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
-		return fmt.Errorf("artifact cache %s: flock(2) probe: %w", c.dir, err)
+		return fmt.Errorf("artifact cache %s: %w(2) probe: %w", c.dir, errArtifactFlock, err)
 	}
 	return nil
 }

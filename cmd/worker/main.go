@@ -171,6 +171,13 @@ func main() {
 	flag.StringVar(&shockTokenArgv, "shock-token", "", "REFUSED (any use, even empty): a worker holds no Shock credential of its own; Shock staging uses the credential that comes with each task, and "+shockTokenEnv+" is refused too")
 	flag.BoolVar(&shockUseHTTP, "shock-use-http", false, "Use HTTP instead of HTTPS for Shock (only when every --shock-host is a loopback IP address)")
 
+	// Artifact cache: container images stored as Shock nodes.
+	var artifactCacheSize, artifactCacheMinFree string
+	flag.StringVar(&cfg.ArtifactCacheDir, "artifact-cache-dir", "", "Directory caching container images stored as Shock nodes (0700; not under --workdir, an --input-root, --extra-bind, --dataset, --pre-stage-dir or a stage-out directory; one host only). With the Apptainer runtime and a --shock-host the worker runs such images (default none: it does not)")
+	flag.StringVar(&artifactCacheSize, "artifact-cache-size", "0", "Size limit of the artifact cache, e.g. 200GiB (B, KiB, MiB, GiB, TiB; 0 = no limit)")
+	flag.StringVar(&artifactCacheMinFree, "artifact-cache-min-free", "0", "Free space to keep on the artifact cache's file system, e.g. 50GiB (0 = none)")
+	flag.DurationVar(&cfg.ArtifactCacheMaxAge, "artifact-cache-max-age", 0, "Remove artifact cache entries unused for longer than this (0 = never; otherwise at least 1h)")
+
 	// Shared filesystem stager flags.
 	var sharedEnabled bool
 	var sharedPathMapStr string
@@ -241,6 +248,19 @@ func main() {
 	if err := worker.ValidateKeptTaskDirTTL(cfg.KeptTaskDirTTL); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
+	}
+	// Artifact cache sizes (the location and the rest: worker.New).
+	for _, sz := range []struct {
+		flag string
+		val  string
+		dst  *int64
+	}{{"--artifact-cache-size", artifactCacheSize, &cfg.ArtifactCacheSize}, {"--artifact-cache-min-free", artifactCacheMinFree, &cfg.ArtifactCacheMinFree}} {
+		n, err := worker.ParseByteSize(sz.val)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", sz.flag, err)
+			os.Exit(1)
+		}
+		*sz.dst = n
 	}
 
 	// Validate runtime flag.
