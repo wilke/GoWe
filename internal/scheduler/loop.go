@@ -1324,12 +1324,10 @@ func serviceExecutorRefusal(force string, hint model.ExecutorType) string {
 }
 
 // toolShockImage returns the Shock image of a final merged tool document
-// (parser.ImageSpecFromDocument on its hints and requirements), nil when it
+// (parser.ImageSpecFromTool, which the worker applies again), nil when it
 // has none.
 func toolShockImage(tool map[string]any) (*model.ImageSpec, error) {
-	hints, _ := tool["hints"].(map[string]any)
-	reqs, _ := tool["requirements"].(map[string]any)
-	return parser.ImageSpecFromDocument(hints, reqs)
+	return parser.ImageSpecFromTool(tool)
 }
 
 // hasShockImage reports whether task (a template or a task) runs a Shock

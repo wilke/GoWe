@@ -106,6 +106,16 @@ func ImageSpecFromDocument(hints, requirements map[string]any) (*model.ImageSpec
 	return spec, nil
 }
 
+// ImageSpecFromTool is ImageSpecFromDocument on a tool document as a task
+// carries it (task.Tool: its "hints" and "requirements" maps). The scheduler
+// builds RuntimeHints.Image with it at dispatch, and the worker derives the
+// image again with it and requires the same spec.
+func ImageSpecFromTool(tool map[string]any) (*model.ImageSpec, error) {
+	hints, _ := tool["hints"].(map[string]any)
+	reqs, _ := tool["requirements"].(map[string]any)
+	return ImageSpecFromDocument(hints, reqs)
+}
+
 // parseImageHint parses gowe:Image from hints or requirements (nil when
 // neither declares it; both is an error): sha256 required (64 lower-case
 // hex digits), size_bytes optional (an integer >= 1), "class" allowed

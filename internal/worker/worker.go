@@ -61,6 +61,7 @@ type Worker struct {
 	envVars           map[string]string        // Non-secret env vars injected into containers
 	wsStager          *staging.WorkspaceStager // Workspace stager for ws:// URIs (nil if disabled)
 	shock             *staging.ShockStager     // Shock stager for shock:// URIs, no credential (nil without --shock-host)
+	artifacts         *artifactCache           // Container images from Shock (--artifact-cache-dir; artifactcache.go); nil = none fetched
 	active            *activeTaskSet           // In-flight tasks → per-task cancel funcs
 	concurrency       int                      // Max tasks run at once (--concurrency; 0 or 1 = one)
 	shareCores        int                      // Registered charge for a task requesting no cores (0 = not sent)
@@ -1199,6 +1200,13 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
+	// A container image stored as a Shock node: the image the tool declares
+	// must be the one the scheduler routed, and this worker must be able to
+	// fetch and run it (artifactimage.go).
+	if err := w.shockImageRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
 	// A task without a tool (legacy _base_command) runs only in its plain
 	// shape: the server sends one only for a workflow without a CWL
 	// document.
@@ -1742,6 +1750,24 @@ func (w *Worker) handleExecCancellation(runCtx context.Context, task *model.Task
 func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig, releaseGPU func()) error {
 	w.logger.Debug("executing with cwltool", "task_id", task.ID, "has_tool", true)
 
+	// A container image stored as a Shock node is fetched (or found in the
+	// artifact cache and authorised) before anything is staged; the task
+	// holds its use until the tool has exited.
+	var image *artifactUse
+	if hasTaskShockImage(task) {
+		var err error
+		if image, err = w.fetchTaskImage(ctx, task); err != nil {
+			if ctx.Err() != nil {
+				if handled, cerr := w.handleExecCancellation(ctx, task); handled {
+					return cerr
+				}
+			}
+			w.logger.Warn("task not started: container image", "task_id", task.ID, "error", err)
+			return w.reportFailure(ctx, task, err)
+		}
+		defer image.release()
+	}
+
 	prep, err := w.prepareCWLJob(ctx, task, taskDir, gpu)
 	if err != nil {
 		var sie *stageInError
@@ -1758,10 +1784,16 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageToken, tokenMask, stageInMs := prep.stageToken, prep.tokenMask, prep.stageInMs
 	storageCred := prep.storageCred
 	prep = nil
+	if image != nil {
+		// The cached file, never the shock:// reference.
+		cfg.ContainerRuntime = "apptainer"
+		cfg.ResolvedImage = image.path
+	}
 
 	// Execute the tool.
 	result, err := cwltool.ExecuteTool(ctx, cfg, tool, job, taskDir)
 	releaseGPU()
+	image.release()
 
 	// Build the redaction mask now, then drop the config's references to the
 	// secret maps. Go strings cannot be zeroed; this releases the last

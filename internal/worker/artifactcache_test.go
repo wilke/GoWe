@@ -37,6 +37,7 @@ type artifactShock struct {
 	auth      []string
 	hosts     []string
 	status    int           // != 0: every request answers this
+	echoAuth  bool          // an error answer quotes the Authorization header
 	dlDelay   time.Duration // wait before a download's answer
 }
 
@@ -55,10 +56,14 @@ func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	sums := f.sums[id]
 	size, sized := f.sizes[id]
-	delay := f.dlDelay
+	delay, echo := f.dlDelay, f.echoAuth
 	f.mu.Unlock()
 	if status != 0 {
-		http.Error(w, `{"status":`+strconv.Itoa(status)+`,"error":["refused"]}`, status)
+		msg := "refused"
+		if echo {
+			msg += " " + r.Header.Get("Authorization")
+		}
+		http.Error(w, `{"status":`+strconv.Itoa(status)+`,"error":["`+msg+`"]}`, status)
 		return
 	}
 	if !ok {

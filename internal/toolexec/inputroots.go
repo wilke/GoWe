@@ -38,6 +38,36 @@ func NewInputRoots(dirs ...string) []string {
 	return roots
 }
 
+// denyRootPrefix marks a DenyRoots entry among the roots (a NUL byte never
+// starts a path).
+const denyRootPrefix = "\x00deny:"
+
+// DenyRoots returns root entries that refuse every local input below dir
+// (made absolute and, when it exists, also with its symlinks resolved),
+// whatever the other roots, also when there is no other root (no
+// allow-list). Appended to the roots a worker passes everywhere it checks
+// local inputs (CheckInputPath, CheckLocalInputs, CheckJobInputs, input
+// mounts, IWDR sources, the task scope); used for the artifact cache.
+func DenyRoots(dir string) []string {
+	var out []string
+	for _, r := range NewInputRoots(dir) {
+		out = append(out, denyRootPrefix+r)
+	}
+	return out
+}
+
+// splitRoots separates the allow-list from the DenyRoots entries.
+func splitRoots(roots []string) (allow, deny []string) {
+	for _, r := range roots {
+		if d, ok := strings.CutPrefix(r, denyRootPrefix); ok {
+			deny = append(deny, d)
+		} else {
+			allow = append(allow, r)
+		}
+	}
+	return allow, deny
+}
+
 // CheckInputPath checks a local input path against roots (from
 // NewInputRoots; none = no allow-list, every path passes). The path is
 // resolved as the kernel resolves it when the file is opened: nothing is
@@ -55,12 +85,20 @@ func NewInputRoots(dirs ...string) []string {
 // ErrInputOutsideRoots that names the path and the --input-root flag; any
 // other failure to resolve it (such as a permission error) is reported as
 // such.
+//
+// Entries made by DenyRoots refuse every path whose lexical form or real
+// path lies below their directory, whatever the other roots; with deny
+// entries only, any other path passes (also one that cannot be resolved).
 func CheckInputPath(path string, roots []string) error {
 	if len(roots) == 0 {
 		return nil
 	}
+	roots, deny := splitRoots(roots)
 	abs, err := absNoClean(path)
 	if err != nil {
+		if len(roots) == 0 {
+			return nil
+		}
 		return fmt.Errorf("local path %s cannot be checked against the worker's input roots: %w", path, err)
 	}
 	lexical := filepath.Clean(abs)
@@ -71,6 +109,12 @@ func CheckInputPath(path string, roots []string) error {
 	var missing bool
 	if err == nil {
 		real, missing, err = resolveInputPath(abs)
+	}
+	if len(deny) > 0 && (belowRoot(lexical, deny) || (err == nil && belowRoot(real, deny))) {
+		return fmt.Errorf("local path %s is %w: it lies in the worker's artifact cache, which no job may read", path, ErrInputOutsideRoots)
+	}
+	if len(roots) == 0 {
+		return nil
 	}
 	switch {
 	case errors.Is(err, errDotDotAfterMissing) || errors.Is(err, errDangling) || errors.Is(err, errProcessSpecific):
@@ -240,7 +284,10 @@ func CheckJobInputs(inputID string, v any, roots []string) error {
 	if len(roots) == 0 {
 		return nil
 	}
-	return checkLocalValue(inputID, v, roots, "", false, true)
+	// Absolute paths are required with an allow-list only (not for DenyRoots
+	// entries alone).
+	allow, _ := splitRoots(roots)
+	return checkLocalValue(inputID, v, roots, "", false, len(allow) > 0)
 }
 
 // checkLocalValue is CheckLocalInputs; fileEntry marks v as an entry of a
