@@ -151,7 +151,7 @@ func TestStorageCredentialRefusal(t *testing.T) {
 			submittedBy: storageTestService, storageTok: storageTestToken, wantErr: "does not name the storage host"},
 		{name: "SHOCK:// input on another host", job: map[string]any{"in": map[string]any{"class": "File", "location": "SHOCK://" + other + "/node/" + storageTestNode}},
 			dest: shockDest, submittedBy: storageTestService, storageTok: storageTestToken, wantErr: other},
-		{name: "service task, storage token", job: shockJob(storageTestHost), submittedBy: storageTestService, storageTok: storageTestToken, service: true, wantErr: model.ServiceStorageCredentialRefused},
+		{name: "service task, storage token", job: shockJob(storageTestHost), submittedBy: storageTestService, storageTok: storageTestToken, service: true, wantErr: model.ServiceShockStagingRefused},
 		{name: "service task, storage token, no Shock", submittedBy: storageTestService, storageTok: storageTestToken, service: true, wantErr: model.ServiceStorageCredentialRefused},
 		{name: "service identity, Shock destination, no storage token", dest: shockDest, submittedBy: storageTestService, wantErr: model.StorageCredentialMissing},
 		{name: "service identity, SHOCK:// input, no storage token", job: remoteJob("SHOCK:"), submittedBy: storageTestService, wantErr: model.StorageCredentialMissing},

@@ -1154,6 +1154,17 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		}
 		sub.OutputDestination = dest
 	}
+	// A service identity's service workflow never stages through Shock, as
+	// in the REST API (service identities cannot log in: defence in depth).
+	if apiErr := tokencheck.ServiceShockStaging(wf, inputs, sub.OutputDestination, model.IsServiceUsername(sub.SubmittedBy)); apiErr != nil {
+		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
+		return
+	}
+	// The UI never carries a storage token.
+	if apiErr := tokencheck.ServiceShockImage(wf, false, model.IsServiceUsername(sub.SubmittedBy)); apiErr != nil {
+		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
+		return
+	}
 
 	if err := ui.store.CreateSubmission(r.Context(), sub); err != nil {
 		ui.logger.Error("create submission failed", "error", err)

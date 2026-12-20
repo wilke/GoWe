@@ -1848,17 +1848,38 @@ var ErrStorageCredentialNotService = errors.New("a storage credential is allowed
 // not the submission's storage token and storage_host.
 var ErrStorageCredentialNotSubmissions = errors.New("a task's storage credential must be its submission's storage token, for the submission's storage host")
 
+// ErrStorageCredentialNotServiceImage is returned (wrapped) when a service
+// task (gowe:Service) carrying a storage credential would be stored
+// although the credential could serve anything but fetching its container
+// image: no Shock image, an image on another host than the credential's, or
+// a shock:// location or output destination.
+var ErrStorageCredentialNotServiceImage = errors.New("a service task carries a storage credential only to fetch its Shock container image on the credential's host")
+
 // checkStorageCredentialRealm refuses to persist a task that carries a
 // storage credential unless its submission (read on q, the write's
 // database or transaction) exists, was submitted by a service identity
 // (model.IsServiceUsername), carries a storage token equal to the task's
 // credential, and has the task's credential host as its storage_host. A
 // task without one is not looked at (also when its submission row is
-// missing).
+// missing). A service task (gowe:Service) may carry one only to fetch its
+// container image: its RuntimeHints.Image must name the credential host,
+// and it may have no shock:// output destination and no shock:// location
+// in its job (ErrStorageCredentialNotServiceImage).
 func (s *SQLStore) checkStorageCredentialRealm(ctx context.Context, q queryer, task *model.Task) error {
 	h := task.RuntimeHints
 	if h == nil || h.StagerOverrides == nil || h.StagerOverrides.StorageCredential == "" {
 		return nil
+	}
+	if task.IsService || h.Service != nil {
+		switch {
+		case h.Image == nil:
+			return fmt.Errorf("task %s: %w (no Shock image)", task.ID, ErrStorageCredentialNotServiceImage)
+		case h.Image.Host != h.StagerOverrides.StorageCredentialHost:
+			return fmt.Errorf("task %s: %w (image host %q, credential host %q)", task.ID, ErrStorageCredentialNotServiceImage,
+				h.Image.Host, h.StagerOverrides.StorageCredentialHost)
+		case strings.HasPrefix(strings.ToLower(h.OutputDestination), "shock://") || model.JobHasShockLocation(task.Job):
+			return fmt.Errorf("task %s: %w (shock:// location or output destination)", task.ID, ErrStorageCredentialNotServiceImage)
+		}
 	}
 	var submittedBy sql.NullString
 	var storedToken, storageHost string
@@ -2216,6 +2237,16 @@ func (s *SQLStore) TerminalizeTaskFrom(ctx context.Context, task *model.Task, fr
 
 	n, err := s.execTaskUpdate(ctx, s.db, task, ` WHERE id=? AND state=?`, task.ID, string(from))
 	if err != nil {
+		// A service's storage credential leaves the task row and the
+		// submission at checkout (dropServiceCredentials): a stale copy
+		// of the task that still carries it then fails the realm check. Such
+		// a write could not have applied anyway once the task left from.
+		if errors.Is(err, ErrStorageCredentialNotSubmissions) {
+			var state string
+			if qerr := s.db.QueryRowContext(ctx, `SELECT state FROM tasks WHERE id = ?`, task.ID).Scan(&state); qerr == nil && state != string(from) {
+				return false, nil
+			}
+		}
 		return false, fmt.Errorf("terminalize task %s from %s: %w", task.ID, from, err)
 	}
 	return n > 0, nil
@@ -4340,6 +4371,12 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		return nil, nil
 	}
 
+	// A service's credentials serve its start only (image fetch, stage-in):
+	// the answer (selected) carries them, nothing at rest does afterwards.
+	if err := s.dropServiceCredentials(ctx, tx, selected, now); err != nil {
+		return nil, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit: %w", err)
 	}
@@ -4353,6 +4390,49 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	selected.GPUAssignment = assignment
 
 	return selected, nil
+}
+
+// dropServiceCredentials removes, on tx (the checkout's transaction, after
+// its state change), the credentials of a service task from its row: the
+// submitter's token copy (StagerOverrides.HTTPCredential) and the storage
+// credential with its host. A service is never run again (no retry, requeue
+// or resume) and stages no outputs, so its row needs neither. With a storage
+// credential (it only fetches the service's Shock image, once) the
+// submission's storage token and host are cleared too, recording the time
+// in storage_token_purged_at as ClearSubmissionStorageToken does (the
+// submission's other secrets and its own provider token stay). task itself
+// (the checkout's answer) keeps everything. Nothing for any other task.
+// When the answer is lost the service never starts, ends FAILED by the
+// two-strike rule and the submitter submits again.
+func (s *SQLStore) dropServiceCredentials(ctx context.Context, tx execQueryer, task *model.Task, at time.Time) error {
+	h := task.RuntimeHints
+	if h == nil || h.StagerOverrides == nil || !(task.IsService || h.Service != nil) {
+		return nil
+	}
+	hasStorage := h.StagerOverrides.StorageCredential != ""
+	if !hasStorage && h.StagerOverrides.HTTPCredential == nil {
+		return nil
+	}
+	stored := *h
+	so := *h.StagerOverrides
+	stored.StagerOverrides = &so
+	stored.ScrubCredentials()
+	hintsJSON, err := s.marshalRuntimeHints(&stored, task.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET runtime_hints = ? WHERE id = ?`, hintsJSON, task.ID); err != nil {
+		return fmt.Errorf("drop the service's credentials: %w", err)
+	}
+	if !hasStorage {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE submissions SET storage_token = '', storage_host = '', storage_token_purged_at = ?
+		 WHERE id = ? AND storage_token != ''`, formatTime(at), task.SubmissionID); err != nil {
+		return fmt.Errorf("clear the service submission's storage token: %w", err)
+	}
+	return nil
 }
 
 // queueAhead reports whether task a is ahead of task b in the batch worker

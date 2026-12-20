@@ -300,7 +300,9 @@ anything runs. The http(s) and `ws://` stagers never
 get it, a tool never gets it (no injection, whatever the blessing), it is in
 every redaction mask the token is in (reported stdout/stderr, error messages,
 outputs, stage-out log lines) and dropped when the task ends; a
-`gowe:Service` task carrying one is FAILED before it starts. There is no
+`gowe:Service` task carrying one is FAILED before it starts unless it only
+fetches the service's Shock container image on its host (see Service Mode:
+dropped right after the image step, before the stage-in). There is no
 anonymous Shock traffic: a task with a `shock://` input or destination but
 neither credential is FAILED before anything runs. Every request is checked before it is sent (also node reads, deletes
 and redirects; a redirect to another scheme, host or port is refused). The
@@ -950,10 +952,14 @@ For each service the worker:
 
 1. refuses it before anything runs (FAILED) when its tool has no `DockerRequirement` image, when the task carries
    secret inputs (`cwltool:Secrets`: their values can reach the command line; pass secrets through
-   `gowe:Execution.secret_env`, which sets environment variables only), or when it asks for token injection (and,
+   `gowe:Execution.secret_env`, which sets environment variables only), when it asks for token injection, or when it
+   carries a storage credential (a service identity's `storage_token`) without a Shock image on the credential's host
+   or with a `shock://` input or output destination (and,
    before its task dir is created, when its task id is not `[A-Za-z0-9._-]+` not starting with a dot: it names the
    state file; server task ids always are);
-2. prepares the job like any task (file literals, `secret_env` secrets, stage-in), then drops the task's
+2. runs the image step (a Shock image: fetch or authorised cache hit, see [Artifact Cache](#artifact-cache-container-images-from-shock));
+   a storage credential is dropped from the task right after it, whatever its outcome, before anything is staged
+   (the redaction mask keeps it); then prepares the job like any task (file literals, `secret_env` secrets, stage-in), then drops the task's
    credentials (the submitter's staging token and the task's secrets) from the task: a service does not hold them for
    its whole life (the redaction mask keeps the token, so reported log tails stay masked; `secret_env` values stay in
    the service's own environment). Its task dir's siblings `<task id>_tmp` (the container's `/tmp`),
@@ -1324,8 +1330,9 @@ must not (use a local directory).
 
 **Fetch.** Before the stage-in (a service: also before its credential is scrubbed and before its port is reserved) the
 worker re-derives the image from the task's tool and requires it to equal the scheduler's `RuntimeHints.Image`, else the
-task fails. It then reads the node with the task's own Shock credential (the submitter's token, or a batch task's
-storage credential), through a Shock handler bound to the image's host, and downloads it into a preallocated temporary
+task fails. It then reads the node with the task's own Shock credential (the submitter's token, or a service identity's
+storage credential: for a service, its only use; the server removed it from the task row and the submission at
+checkout), through a Shock handler bound to the image's host, and downloads it into a preallocated temporary
 file, computing SHA-256 (and MD5) while writing; the size and the `gowe:Image` checksum must match (a mismatch message
 names only the expected value), else nothing is placed. The first byte may take up to 30 minutes (Shock may restore an
 evicted node from S3 first); after it a stalled transfer fails as for other downloads; a broken transfer starts again
