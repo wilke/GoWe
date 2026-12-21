@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 )
@@ -106,6 +107,124 @@ func TestFetchDatasetStep_WorkerTask(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Every scatter task, and a sub-workflow's child step, of a tool with a
+// fetch dataset gets a QUEUED worker task with needs_squashfs, the artifact
+// host and the datasets (each task its own copy: cloneRuntimeHints,
+// TestCloneRuntimeHints_RequiredDatasets).
+func TestFetchDatasetStep_ScatterAndChildSteps(t *testing.T) {
+	tool := `  - id: tool
+    class: CommandLineTool
+    baseCommand: ["true"]
+    requirements:
+      DockerRequirement:
+        dockerPull: python.sif
+    hints:
+      gowe:ResourceData:
+        datasets:
+          - id: weights
+            mode: fetch
+            source: "shock://` + storageTestHost + `/node/` + fetchDataNode + `"
+            sha256: ` + fetchDataSHA + `
+            size_bytes: 25500000000
+            format: squashfs
+            path: /models/hub
+    inputs:
+      x: string
+    outputs: []
+`
+	head := "cwlVersion: v1.2\n$namespaces:\n  gowe: https://github.com/wilke/GoWe#\n$graph:\n" + tool
+	scatterCWL := head + `  - id: main
+    class: Workflow
+    requirements:
+      ScatterFeatureRequirement: {}
+    inputs:
+      xs: string[]
+    outputs: []
+    steps:
+      s:
+        run: "#tool"
+        scatter: x
+        in:
+          x: xs
+        out: []
+`
+	subwfCWL := head + `  - id: sub
+    class: Workflow
+    inputs:
+      x: string
+    outputs: []
+    steps:
+      inner:
+        run: "#tool"
+        in:
+          x: x
+        out: []
+  - id: main
+    class: Workflow
+    requirements:
+      SubworkflowFeatureRequirement: {}
+    inputs:
+      x: string
+    outputs: []
+    steps:
+      s:
+        run: "#sub"
+        in:
+          x: x
+        out: []
+`
+	want := fetchDataset(storageTestHost)
+	checkTasks := func(t *testing.T, tasks []*model.Task, n int) {
+		t.Helper()
+		if len(tasks) != n {
+			t.Fatalf("tasks = %d (%+v), want %d", len(tasks), tasks, n)
+		}
+		for _, task := range tasks {
+			h := task.RuntimeHints
+			if task.ExecutorType != model.ExecutorTypeWorker || task.State != model.TaskStateQueued {
+				t.Errorf("task %s = %s %s, want a QUEUED worker task", task.ID, task.ExecutorType, task.State)
+			}
+			if h == nil || !h.NeedsSquashFS || h.ArtifactHost != storageTestHost || len(h.RequiredDatasets) != 1 || h.RequiredDatasets[0] != want {
+				t.Fatalf("task %s hints = %+v, want needs_squashfs, host %q and %+v", task.ID, h, storageTestHost, want)
+			}
+		}
+	}
+	newSched := func(t *testing.T) (*Loop, store.Store) {
+		sched, st := newServiceSched(t)
+		sched.config.DefaultExecutor = "local"
+		sched.config.PreflightDeferralTicks = 1
+		return sched, st
+	}
+	tick := func(t *testing.T, sched *Loop, n int) {
+		for i := 0; i < n; i++ {
+			if err := sched.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("scatter", func(t *testing.T) {
+		sched, st := newSched(t)
+		subID := registerGraphWorkflowInputsAs(t, st, scatterCWL, map[string]any{"xs": []any{"a", "b", "c"}}, nil, "alice")
+		tick(t, sched, 3)
+		checkTasks(t, hintsByStep(t, sched, subID)["s"], 3)
+	})
+	t.Run("sub-workflow child step", func(t *testing.T) {
+		sched, st := newSched(t)
+		subID := registerGraphWorkflowInputsAs(t, st, subwfCWL, map[string]any{"x": "a"}, nil, "alice")
+		tick(t, sched, 5)
+		proxies := hintsByStep(t, sched, subID)["s"]
+		if len(proxies) != 1 || proxies[0].ExecutorType != model.ExecutorTypeSubworkflow {
+			t.Fatalf("proxy tasks = %+v, want one subworkflow proxy", proxies)
+		}
+		children, err := st.GetChildSubmissions(context.Background(), proxies[0].ID)
+		if err != nil || len(children) != 1 {
+			t.Fatalf("child submissions = %v, %v; want one", children, err)
+		}
+		checkTasks(t, hintsByStep(t, sched, children[0].ID)["inner"], 1)
+	})
 }
 
 // The fetch datasets of the final merged tool must be the tool's own: a job
@@ -346,6 +465,10 @@ func TestCanMatchTask_FetchDataset(t *testing.T) {
 		{"not reported", hostToolsCaps(hostToolsW("", nil)), hints, false},
 		{"squashfs worker only in another group", hostToolsCaps(sq("other", storageTestHost), hostToolsW("g", nil)), grouped, false},
 		{"squashfs worker in the group", hostToolsCaps(sq("g", storageTestHost)), grouped, true},
+		{"fetch dataset without the flag, older worker", hostToolsCaps(shockFetcher("", storageTestHost)),
+			&model.RuntimeHints{RequiredDatasets: []model.DatasetRequirement{fetchDataset(storageTestHost)}}, false},
+		{"fetch dataset without the flag, squashfs worker", hostToolsCaps(sq("", storageTestHost)),
+			&model.RuntimeHints{RequiredDatasets: []model.DatasetRequirement{fetchDataset(storageTestHost)}}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

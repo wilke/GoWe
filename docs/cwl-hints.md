@@ -444,6 +444,8 @@ hints:
 - a fetch entry anywhere but in a `CommandLineTool`'s own document (on a workflow, a step or an ExpressionTool, at any depth), and a near-miss spelling of the key (`gowe:resourcedata`, the full URI, another prefix of the GoWe namespace) holding one;
 - an entry with a fetch-only key (`sha256`, `size_bytes`, `format`, `image_src`) and another `mode` (a misspelt `mode: fecth` would otherwise make it a cache dataset).
 
+The near-miss key and the fetch-only-key rules apply only when a document is registered or replaced: a workflow already stored with such an entry still submits.
+
 **Submission** refuses (400, REST and web UI) a job `cwl:requirements` entry of class `gowe:ResourceData` that holds a fetch entry, or that comes with a workflow whose tools have one; and a service identity's service workflow (`gowe:Service`) with a fetch dataset, with or without a `storage_token`.
 
 **Dispatch.** The scheduler reads the fetch datasets from the final merged tool and requires them equal to those of the tool as registered (a workflow, step or job requirement may not add, change or remove one); any inconsistency fails the step before a task exists. The step runs only on the `worker` executor (as with a Shock image), the preflight does not apply, and token injection is denied. A user's task gets the submitter's token for the fetch (at least 1 h left); a service identity's batch task gets its storage credential only when every Shock artifact is on `storage_host`.

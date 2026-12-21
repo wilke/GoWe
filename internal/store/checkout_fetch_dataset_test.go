@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -21,6 +22,13 @@ func fetchDatasetTask(id, host string, age time.Duration) *model.Task {
 			SizeBytes: 1024, Format: model.ArtifactFormatSquashFS, Path: "/models/hub", ImageSrc: "/"}}
 		tk.RuntimeHints.ArtifactHost, tk.RuntimeHints.NeedsSquashFS = host, true
 	}
+	return tk
+}
+
+// withoutFlag drops needs_squashfs and artifact_host: checkEligible still
+// sees the fetch dataset (RuntimeHints.SquashFSHost).
+func withoutFlag(tk *model.Task) *model.Task {
+	tk.RuntimeHints.ArtifactHost, tk.RuntimeHints.NeedsSquashFS = "", false
 	return tk
 }
 
@@ -91,6 +99,8 @@ func TestCheckoutTask_FetchDataset(t *testing.T) {
 		{"not reported", nil, nil, nil, fetchDatasetTask("t1", testImageHost, time.Minute), false},
 		{"no dataset, older worker", nil, nil, nil, fetchDatasetTask("t1", "", time.Minute), true},
 		{"no dataset, squashfs worker", boolP(true), []string{testImageHost}, sifSquashFS, fetchDatasetTask("t1", "", time.Minute), true},
+		{"fetch dataset without the flag, older worker", boolP(true), []string{testImageHost}, nil, withoutFlag(fetchDatasetTask("t1", testImageHost, time.Minute)), false},
+		{"fetch dataset without the flag, squashfs worker", boolP(true), []string{testImageHost}, sifSquashFS, withoutFlag(fetchDatasetTask("t1", testImageHost, time.Minute)), true},
 		{"Shock image, squashfs-only worker", boolP(true), []string{testImageHost}, []string{"squashfs"}, shockImageTask("t1", testImageHost, time.Minute), false},
 		{"Shock image, older fetching worker", boolP(true), []string{testImageHost}, nil, shockImageTask("t1", testImageHost, time.Minute), true},
 	}
@@ -107,6 +117,30 @@ func TestCheckoutTask_FetchDataset(t *testing.T) {
 				t.Errorf("checked out = %v, want %v", got != nil, tt.want)
 			}
 		})
+	}
+}
+
+// A JSON null artifact_formats is read as not reported by both GetWorker and
+// CheckoutTask: [sif] with artifact_fetch (a Shock image, no fetch dataset).
+func TestCheckoutTask_ArtifactFormatsJSONNull(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	mustCreateWorker(t, st, formatsWorker(boolP(true), []string{testImageHost}, sifSquashFS))
+	if _, err := st.db.ExecContext(ctx, `UPDATE workers SET artifact_formats = 'null' WHERE id = ?`, "wrk_test-1"); err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.GetWorker(ctx, "wrk_test-1")
+	if err != nil || w == nil || w.ArtifactFormats != nil {
+		t.Fatalf("GetWorker = %+v, %v; want artifact_formats nil", w, err)
+	}
+	mustCreateTask(t, st, fetchDatasetTask("ds", testImageHost, time.Hour))
+	mustCreateTask(t, st, shockImageTask("img", testImageHost, time.Minute))
+	got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer)
+	if err != nil || got == nil || got.ID != "img" {
+		t.Fatalf("checked out %v, %v; want img", got, err)
+	}
+	if got, err := st.CheckoutTask(ctx, "wrk_test-1", "", model.RuntimeApptainer); err != nil || got != nil {
+		t.Fatalf("second checkout = %v, %v; want nothing", got, err)
 	}
 }
 
@@ -155,6 +189,27 @@ func TestCheckoutTask_FetchDatasetHeadDoesNotStarve(t *testing.T) {
 				t.Fatalf("second checkout = %v, %v; want nothing", got, err)
 			}
 		})
+	}
+}
+
+// The store guard refuses a service task carrying a storage credential and
+// a fetch dataset, even with its Shock image on the credential's host (a
+// service identity's service fetches only its image for now).
+func TestStorageCredential_ServiceFetchDatasetGuard(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	st.ConfigureTokenEncryption(testTokenCipher(t), true)
+	if err := st.CreateSubmission(ctx, storageSubmission("sub_si", storageService, storageSecretA)); err != nil {
+		t.Fatalf("create submission: %v", err)
+	}
+	task := svcImageTask("svc_g", "sub_si", storageHost, storageSecretA)
+	task.RuntimeHints.RequiredDatasets = []model.DatasetRequirement{{ID: "w", Mode: model.DatasetModeFetch,
+		Source: "shock://" + storageHost + "/node/" + svcImageNode, Host: storageHost, NodeID: svcImageNode,
+		SHA256: "b528d9390e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80910000", SizeBytes: 1,
+		Format: model.ArtifactFormatSquashFS, Path: "/models/w", ImageSrc: "/"}}
+	task.RuntimeHints.ArtifactHost, task.RuntimeHints.NeedsSquashFS = storageHost, true
+	if err := st.CreateTask(ctx, task); !errors.Is(err, ErrStorageCredentialNotServiceImage) {
+		t.Fatalf("CreateTask err = %v, want %v", err, ErrStorageCredentialNotServiceImage)
 	}
 }
 

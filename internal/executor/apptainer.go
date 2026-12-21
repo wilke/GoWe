@@ -46,8 +46,8 @@ func newApptainerExecutorWithRunner(workDir string, logger *slog.Logger, runner 
 	}
 }
 
-// fetchDatasetRefusal is the answer of the server-side container executors
-// (apptainer, docker) to a task with a fetch dataset (gowe:ResourceData mode:
+// fetchDatasetRefusal is the answer of the server-side executors (apptainer,
+// docker, local) to a task with a fetch dataset (gowe:ResourceData mode:
 // fetch): only a GoWe worker fetches and mounts it. The scheduler pins such
 // a step to the worker executor; this is defence in depth. nil for any
 // other task.

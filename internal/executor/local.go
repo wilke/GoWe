@@ -57,6 +57,9 @@ func (e *LocalExecutor) Type() model.ExecutorType {
 // Submit executes the task synchronously as a local process.
 // It returns the task working directory as the externalID.
 func (e *LocalExecutor) Submit(ctx context.Context, task *model.Task) (string, error) {
+	if err := fetchDatasetRefusal(task); err != nil {
+		return "", err
+	}
 	taskDir := filepath.Join(e.workDir, task.ID)
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
 		return "", fmt.Errorf("task %s: create work dir: %w", task.ID, err)

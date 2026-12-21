@@ -96,8 +96,8 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// ...); optional, absent (an older worker) is stored as not
 		// reported, which counts as [sif] with artifact_fetch true.
 		// Checked, deduplicated and sorted (validArtifactFormats); an
-		// invalid list, or a non-empty one without artifact_fetch true, is
-		// a 400.
+		// invalid list is a 400, one without artifact_fetch true is stored
+		// as not reported (one WARN when non-empty).
 		ArtifactFormats []string `json:"artifact_formats"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
@@ -193,12 +193,20 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 				model.FieldError{Field: "shock_hosts", Message: err.Error()}))
 		return
 	}
-	artifactFormats, err := validArtifactFormats(req.ArtifactFormats, req.ArtifactFetch != nil && *req.ArtifactFetch)
+	artifactFormats, err := validArtifactFormats(req.ArtifactFormats)
 	if err != nil {
 		respondError(w, reqID, http.StatusBadRequest,
 			model.NewValidationError(err.Error(),
 				model.FieldError{Field: "artifact_formats", Message: err.Error()}))
 		return
+	}
+	if artifactFormats != nil && (req.ArtifactFetch == nil || !*req.ArtifactFetch) {
+		// Formats mean nothing without artifact_fetch: stored as not reported.
+		if len(artifactFormats) > 0 {
+			s.logger.Warn("worker registration: artifact_formats without artifact_fetch true ignored",
+				"name", req.Name, "artifact_formats", artifactFormats)
+		}
+		artifactFormats = nil
 	}
 
 	now := time.Now().UTC()
@@ -603,19 +611,15 @@ var artifactFormatPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 
 // validArtifactFormats checks a registration's artifact_formats and returns
 // them without duplicates, sorted. nil (not sent) stays nil; an empty list
-// stays empty. More than maxWorkerArtifactFormats entries, an invalid name,
-// or a non-empty list without artifact_fetch true (fetch) is an error.
-// Well-formed names the server does not know are kept: it only ever matches
-// the formats it knows.
-func validArtifactFormats(formats []string, fetch bool) ([]string, error) {
+// stays empty. More than maxWorkerArtifactFormats entries or an invalid
+// name is an error. Well-formed names the server does not know are kept: it
+// only ever matches the formats it knows.
+func validArtifactFormats(formats []string) ([]string, error) {
 	if formats == nil {
 		return nil, nil
 	}
 	if len(formats) > maxWorkerArtifactFormats {
 		return nil, fmt.Errorf("artifact_formats: at most %d formats, got %d", maxWorkerArtifactFormats, len(formats))
-	}
-	if len(formats) > 0 && !fetch {
-		return nil, errors.New("artifact_formats: given without artifact_fetch true")
 	}
 	out := make([]string, 0, len(formats))
 	for i, f := range formats {

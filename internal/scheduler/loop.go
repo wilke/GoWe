@@ -289,7 +289,7 @@ type taskRequirementKey struct {
 	RamMB       int64  // RuntimeHints.RamMB (0 = none)
 	HostTool    bool   // runs without a container (needsHostTools)
 	ImageHost   string // RuntimeHints.Image.Host ("" = no Shock image)
-	FetchHost   string // RuntimeHints.ArtifactHost of a task with NeedsSquashFS ("" = no fetch dataset)
+	FetchHost   string // RuntimeHints.SquashFSHost of a task that needs squashfs ("" = no fetch dataset)
 }
 
 // stuckTracker tracks per-requirement-key progress of QUEUED tasks.
@@ -2391,9 +2391,10 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 //   - Shock image: a task with RuntimeHints.Image needs a worker that can
 //     fetch from the image's host (model.Worker.CanFetchImageFrom,
 //     CheckoutTask's rule)
-//   - Fetch datasets: a task with RuntimeHints.NeedsSquashFS needs a worker
-//     that can fetch squashfs from RuntimeHints.ArtifactHost
-//     (model.Worker.CanFetchArtifact, CheckoutTask's rule)
+//   - Fetch datasets: a task with RuntimeHints.NeedsSquashFS or a fetch
+//     dataset needs a worker that can fetch squashfs from its host
+//     (RuntimeHints.SquashFSHost, model.Worker.CanFetchArtifact,
+//     CheckoutTask's rule)
 //
 // DockerRequirement (DockerImage) is NOT checked here because CWL treats it as
 // a hint — workers without container runtimes can still execute tools bare.
@@ -2428,11 +2429,7 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 		wantImageHost = hints.Image.Host
 	}
 	wantImage := hints != nil && hints.Image != nil
-	wantFetch := hints != nil && hints.NeedsSquashFS
-	wantFetchHost := ""
-	if wantFetch {
-		wantFetchHost = hints.ArtifactHost
-	}
+	wantFetchHost, wantFetch := hints.SquashFSHost()
 
 	// Fast path: no constraints beyond "any worker".
 	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage && !wantFetch {
@@ -3658,8 +3655,8 @@ func requirementKeyForTask(task *model.Task) taskRequirementKey {
 		if task.RuntimeHints.Image != nil {
 			key.ImageHost = task.RuntimeHints.Image.Host
 		}
-		if task.RuntimeHints.NeedsSquashFS {
-			key.FetchHost = task.RuntimeHints.ArtifactHost
+		if host, needs := task.RuntimeHints.SquashFSHost(); needs {
+			key.FetchHost = host
 		}
 		key.Cores = task.RuntimeHints.Cores
 		key.RamMB = task.RuntimeHints.RamMB

@@ -1799,7 +1799,7 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 	if err := checkImagePlacement(graph); err != nil {
 		return nil, err
 	}
-	if err := checkResourceDataPlacement(graph, graph.Namespaces); err != nil {
+	if err := checkResourceDataPlacement(graph, graph.Namespaces, false); err != nil {
 		return nil, err
 	}
 

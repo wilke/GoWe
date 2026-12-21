@@ -12,7 +12,8 @@ import (
 
 // A registration stores artifact_formats checked, without duplicates and
 // sorted; an older worker that sends none is stored as not reported (nil:
-// [sif] with artifact_fetch). Never echoed.
+// [sif] with artifact_fetch), and so is a list without artifact_fetch true.
+// Never echoed.
 func TestRegisterWorker_ArtifactFormats(t *testing.T) {
 	tests := []struct {
 		name string
@@ -20,7 +21,10 @@ func TestRegisterWorker_ArtifactFormats(t *testing.T) {
 		want []string
 	}{
 		{"not sent", `{"name":"w","runtime":"apptainer","artifact_fetch":true,"shock_hosts":["shock.example.org"]}`, nil},
-		{"empty without fetch", `{"name":"w","runtime":"apptainer","artifact_formats":[]}`, []string{}},
+		{"empty with fetch", `{"name":"w","runtime":"apptainer","artifact_fetch":true,"shock_hosts":["shock.example.org"],"artifact_formats":[]}`, []string{}},
+		{"without artifact_fetch: not reported", `{"name":"w","runtime":"apptainer","artifact_formats":["squashfs"]}`, nil},
+		{"artifact_fetch false: not reported", `{"name":"w","runtime":"apptainer","artifact_fetch":false,"artifact_formats":["sif"]}`, nil},
+		{"empty without fetch: not reported", `{"name":"w","runtime":"apptainer","artifact_formats":[]}`, nil},
 		{"sorted, deduplicated", `{"name":"w","runtime":"apptainer","artifact_fetch":true,"shock_hosts":["shock.example.org"],` +
 			`"artifact_formats":["squashfs","sif","squashfs","tar"]}`, []string{"sif", "squashfs", "tar"}},
 	}
@@ -53,9 +57,8 @@ func TestRegisterWorker_ArtifactFormats(t *testing.T) {
 	}
 }
 
-// An invalid artifact_formats list, or a non-empty one without
-// artifact_fetch true, is refused (400, naming the field) and no worker is
-// stored.
+// An invalid artifact_formats list is refused (400, naming the field), with
+// or without artifact_fetch, and no worker is stored.
 func TestRegisterWorker_ArtifactFormatsInvalid(t *testing.T) {
 	many := make([]string, maxWorkerArtifactFormats+1)
 	for i := range many {
@@ -63,13 +66,12 @@ func TestRegisterWorker_ArtifactFormatsInvalid(t *testing.T) {
 	}
 	fetch := `"artifact_fetch":true,"shock_hosts":["shock.example.org"],`
 	for name, body := range map[string]string{
-		"without artifact_fetch": `{"name":"w","runtime":"apptainer","artifact_formats":["squashfs"]}`,
-		"artifact_fetch false":   `{"name":"w","runtime":"apptainer","artifact_fetch":false,"artifact_formats":["sif"]}`,
-		"upper case":             `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":["SIF"]}`,
-		"empty name":             `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[""]}`,
-		"leading dot":            `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[".sif"]}`,
-		"too long":               `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":["` + strings.Repeat("a", 33) + `"]}`,
-		"too many":               `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[` + strings.Join(many, ",") + `]}`,
+		"upper case":               `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":["SIF"]}`,
+		"empty name":               `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[""]}`,
+		"leading dot":              `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[".sif"]}`,
+		"too long":                 `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":["` + strings.Repeat("a", 33) + `"]}`,
+		"too many":                 `{"name":"w","runtime":"apptainer",` + fetch + `"artifact_formats":[` + strings.Join(many, ",") + `]}`,
+		"malformed, without fetch": `{"name":"w","runtime":"apptainer","artifact_formats":["SIF"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, st := testServerWithStore()

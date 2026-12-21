@@ -187,8 +187,9 @@ fetch` (strict keys `id, mode, source, sha256, size_bytes, format, path, image_s
 `source` a Shock reference by the rules above, `format` exactly `squashfs`, `path` strictly
 below a reserved root, `/models` for now). The tool's Shock image and all its fetch datasets
 MUST name one Shock host, the tool MUST have a container, and the same placement rules as for
-`gowe:Image` apply (tool document only; a near-miss key spelling holding a fetch entry is
-refused; at registration, an entry with a fetch-only key and another `mode` is refused).
+`gowe:Image` apply (tool document only). At registration (create and replace) a near-miss key
+spelling holding a fetch entry and an entry with a fetch-only key and another `mode` are also
+refused; a stored workflow is not re-checked for them at submission.
 Submission refuses a job `gowe:ResourceData` with a fetch entry, or for a workflow whose
 tools have one, and a service identity's service workflow with a fetch dataset (400). The
 scheduler re-derives the entries from the final merged tool, requires them equal to the

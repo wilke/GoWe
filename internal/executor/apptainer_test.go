@@ -162,7 +162,7 @@ func TestApptainerExecutor_InvalidImageRefused(t *testing.T) {
 }
 
 // A task with a fetch dataset (in its hints or its tool) is refused by the
-// server-side apptainer and docker executors before anything runs.
+// server-side apptainer, docker and local executors before anything runs.
 func TestContainerExecutors_FetchDatasetRefused(t *testing.T) {
 	tool := map[string]any{"class": "CommandLineTool", "hints": map[string]any{"gowe:ResourceData": map[string]any{
 		"datasets": []any{map[string]any{"id": "w", "mode": "fetch"}}}}}
@@ -183,6 +183,9 @@ func TestContainerExecutors_FetchDatasetRefused(t *testing.T) {
 			}
 			if _, err := NewDockerExecutor(t.TempDir(), newTestLogger()).Submit(context.Background(), task); err == nil || !strings.Contains(err.Error(), "fetch dataset") {
 				t.Fatalf("docker Submit err = %v, want the fetch dataset refusal", err)
+			}
+			if _, err := NewLocalExecutor(t.TempDir(), newTestLogger()).Submit(context.Background(), task); err == nil || !strings.Contains(err.Error(), "fetch dataset") {
+				t.Fatalf("local Submit err = %v, want the fetch dataset refusal", err)
 			}
 		})
 	}

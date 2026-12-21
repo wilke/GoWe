@@ -330,6 +330,21 @@ func (h *RuntimeHints) FetchDatasets() []DatasetRequirement {
 	return out
 }
 
+// SquashFSHost reports whether the task needs a worker that fetches squashfs
+// data (NeedsSquashFS, or any fetch dataset, so a Go check does not depend
+// on the flag alone) and from which Shock host: ArtifactHost, else the
+// first fetch dataset's host. Nil-safe.
+func (h *RuntimeHints) SquashFSHost() (host string, needs bool) {
+	fetch := h.FetchDatasets()
+	if h == nil || (!h.NeedsSquashFS && len(fetch) == 0) {
+		return "", false
+	}
+	if h.ArtifactHost == "" && len(fetch) > 0 {
+		return fetch[0].Host, true
+	}
+	return h.ArtifactHost, true
+}
+
 // StagerOverrides allows per-task stager customization.
 type StagerOverrides struct {
 	// HTTPHeaders are additional headers for this task's HTTP requests.

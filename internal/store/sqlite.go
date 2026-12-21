@@ -1864,8 +1864,8 @@ var ErrStorageCredentialNotServiceImage = errors.New("a service task carries a s
 // task without one is not looked at (also when its submission row is
 // missing). A service task (gowe:Service) may carry one only to fetch its
 // container image: its RuntimeHints.Image must name the credential host,
-// and it may have no shock:// output destination and no shock:// location
-// in its job (ErrStorageCredentialNotServiceImage).
+// and it may have no shock:// output destination, no shock:// location in
+// its job and no fetch dataset (ErrStorageCredentialNotServiceImage).
 func (s *SQLStore) checkStorageCredentialRealm(ctx context.Context, q queryer, task *model.Task) error {
 	h := task.RuntimeHints
 	if h == nil || h.StagerOverrides == nil || h.StagerOverrides.StorageCredential == "" {
@@ -1880,6 +1880,8 @@ func (s *SQLStore) checkStorageCredentialRealm(ctx context.Context, q queryer, t
 				h.Image.Host, h.StagerOverrides.StorageCredentialHost)
 		case strings.HasPrefix(strings.ToLower(h.OutputDestination), "shock://") || model.JobHasShockLocation(task.Job):
 			return fmt.Errorf("task %s: %w (shock:// location or output destination)", task.ID, ErrStorageCredentialNotServiceImage)
+		case len(h.FetchDatasets()) > 0:
+			return fmt.Errorf("task %s: %w (fetch dataset)", task.ID, ErrStorageCredentialNotServiceImage)
 		}
 	}
 	var submittedBy sql.NullString
@@ -3661,7 +3663,8 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	workerGPUCap := (&model.Worker{GPUEnabled: workerGPUEnabled, GPUs: workerGPUs}).GPUCapacity()
 	// Shock artifact fetching (model.Worker.CanFetchArtifact on the stored
 	// columns). An undecodable host list fetches from no host; an
-	// undecodable format list fetches no format.
+	// undecodable format list fetches no format; a JSON null format list is
+	// not reported, as NULL (and as scanWorker reads it).
 	imageFetcher := &model.Worker{}
 	if workerArtifactFetch.Valid {
 		imageFetcher.ArtifactFetch = &workerArtifactFetch.Bool
@@ -3673,7 +3676,7 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		}
 	}
 	if workerFormatsJSON.Valid {
-		if err := json.Unmarshal([]byte(workerFormatsJSON.String), &imageFetcher.ArtifactFormats); err != nil || imageFetcher.ArtifactFormats == nil {
+		if err := json.Unmarshal([]byte(workerFormatsJSON.String), &imageFetcher.ArtifactFormats); err != nil {
 			s.logger.Warn("sql", "op", "checkout_task_parse_worker_artifact_formats", "worker_id", workerID, "error", err)
 			imageFetcher.ArtifactFormats = []string{}
 		}
@@ -4015,9 +4018,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			return 0, false
 		}
 		// Fetch datasets only to a worker that can fetch squashfs from the
-		// task's artifact host.
-		if task.RuntimeHints != nil && task.RuntimeHints.NeedsSquashFS &&
-			!imageFetcher.CanFetchArtifact(model.ArtifactFormatSquashFS, task.RuntimeHints.ArtifactHost) {
+		// task's artifact host (also without the flag, RuntimeHints.SquashFSHost).
+		if host, needs := task.RuntimeHints.SquashFSHost(); needs &&
+			!imageFetcher.CanFetchArtifact(model.ArtifactFormatSquashFS, host) {
 			return 0, false
 		}
 

@@ -446,22 +446,29 @@ func resourceDataKeyNearMiss(m map[string]any, namespaces map[string]string) str
 // the early 400 wherever one appears: a fetch entry is declared only in a
 // CommandLineTool's own document; on a workflow (it would be merged into
 // every tool), a workflow step or an ExpressionTool it is refused, and every
-// CommandLineTool must pass FetchDatasetsFromDocument. Everywhere, an entry
-// with a fetch-only key and another mode (checkFetchTypos) and a near-miss
-// spelling of the key holding a fetch entry (resourceDataKeyNearMiss) are
-// refused. namespaces are the top-level document's $namespaces.
-func checkResourceDataPlacement(graph *cwl.GraphDocument, namespaces map[string]string) error {
+// CommandLineTool must pass FetchDatasetsFromDocument. With registration
+// (CheckResourceDataRegistration), everywhere also an entry with a fetch-only
+// key and another mode (checkFetchTypos) and a near-miss spelling of the key
+// holding a fetch entry (resourceDataKeyNearMiss) are refused: only for a new
+// document, never for a stored one parsed again (submission, sub-workflow).
+// namespaces are the top-level document's $namespaces.
+func checkResourceDataPlacement(graph *cwl.GraphDocument, namespaces map[string]string, registration bool) error {
 	if graph == nil {
 		return nil
 	}
 	check := func(where string, allowFetch bool, ms ...map[string]any) error {
 		for _, m := range ms {
-			if k := resourceDataKeyNearMiss(m, namespaces); k != "" {
-				return resourceDataErr("%s: key %q is not recognized; write it exactly %q", where, k, resourceDataClass)
+			if registration {
+				if k := resourceDataKeyNearMiss(m, namespaces); k != "" {
+					return resourceDataErr("%s: key %q is not recognized; write it exactly %q", where, k, resourceDataClass)
+				}
 			}
 			if !allowFetch && hasFetchEntry(m) {
 				return resourceDataErr("a fetch dataset is declared on %s; declare it on the CommandLineTool", where)
 			}
+		}
+		if !registration {
+			return nil
 		}
 		return checkFetchTypos(where, ms...)
 	}
@@ -496,9 +503,20 @@ func checkResourceDataPlacement(graph *cwl.GraphDocument, namespaces map[string]
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(graph.SubWorkflows)) {
-		if err := checkResourceDataPlacement(graph.SubWorkflows[id], namespaces); err != nil {
+		if err := checkResourceDataPlacement(graph.SubWorkflows[id], namespaces, registration); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// CheckResourceDataRegistration applies the registration-only rules for
+// gowe:ResourceData (misspelt mode, near-miss key; see
+// checkResourceDataPlacement) to a document about to be registered or to
+// replace one; ToModel applies the rest. Errors wrap ErrInvalidResourceData.
+func CheckResourceDataRegistration(graph *cwl.GraphDocument) error {
+	if graph == nil {
+		return nil
+	}
+	return checkResourceDataPlacement(graph, graph.Namespaces, true)
 }

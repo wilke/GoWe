@@ -53,8 +53,37 @@ func toModelErr(t *testing.T, doc string) error {
 	if err != nil {
 		t.Fatalf("ParseGraph: %v", err)
 	}
-	_, err = p.ToModel(graph, "w")
-	return err
+	if _, err = p.ToModel(graph, "w"); err != nil {
+		return err
+	}
+	return CheckResourceDataRegistration(graph)
+}
+
+// The registration-only rules (misspelt mode, near-miss key) are not part of
+// ToModel, which also parses stored documents again (submission,
+// sub-workflow): a stored workflow with such an entry still parses, its
+// registration anew is refused.
+func TestToModel_FetchDatasetRegistrationOnly(t *testing.T) {
+	ok := fetchEntry("w", testDataSrc, testDataSHA, "/models/hub")
+	for name, doc := range map[string]string{
+		"typo in mode":                  fetchTool("hints", strings.Replace(ok, "mode: fetch", "mode: fecth", 1), dockerReqs),
+		"fetch key on a prestage entry": fetchTool("hints", "      - id: ref\n        mode: prestage\n        sha256: "+testDataSHA+"\n", dockerReqs),
+		"near-miss key":                 strings.Replace(fetchTool("hints", ok, dockerReqs), "gowe:ResourceData", "gowe:resourcedata", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testParser()
+			graph, err := p.ParseGraph([]byte(doc))
+			if err != nil {
+				t.Fatalf("ParseGraph: %v", err)
+			}
+			if _, err := p.ToModel(graph, "w"); err != nil {
+				t.Fatalf("ToModel: %v, want accepted", err)
+			}
+			if err := CheckResourceDataRegistration(graph); !errors.Is(err, ErrInvalidResourceData) {
+				t.Fatalf("CheckResourceDataRegistration = %v, want ErrInvalidResourceData", err)
+			}
+		})
+	}
 }
 
 // TestToModel_FetchDataset checks the registration grammar of a fetch

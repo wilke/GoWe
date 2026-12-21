@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 )
@@ -22,8 +23,9 @@ import (
 // CWL input (e.g. #199). Bumping it invalidates dedup against all
 // previously-registered rows, so the next registration of "unchanged"
 // content is guaranteed a fresh parse instead of risking a dedup hit that
-// resurrects a stale, pre-fix parse (#197/#201).
-const parseSchemaVersion = "2"
+// resurrects a stale, pre-fix parse (#197/#201). "3": fetch datasets
+// (gowe:ResourceData mode: fetch) are no longer read as cache datasets.
+const parseSchemaVersion = "3"
 
 // computeContentHash returns the dedup hash for a workflow registration:
 // sha256(version + "\n" + cwl). Including the parser schema version means a
@@ -206,6 +208,10 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	mw, err := s.parser.ToModel(graph, name)
 	if err != nil {
+		toModelErrorResponse(w, reqID, err)
+		return
+	}
+	if err := parser.CheckResourceDataRegistration(graph); err != nil {
 		toModelErrorResponse(w, reqID, err)
 		return
 	}
@@ -503,6 +509,10 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := s.parser.ToModel(graph, name)
 		if err != nil {
+			toModelErrorResponse(w, reqID, err)
+			return
+		}
+		if err := parser.CheckResourceDataRegistration(graph); err != nil {
 			toModelErrorResponse(w, reqID, err)
 			return
 		}
