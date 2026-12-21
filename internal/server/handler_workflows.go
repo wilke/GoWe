@@ -23,9 +23,8 @@ import (
 // CWL input (e.g. #199). Bumping it invalidates dedup against all
 // previously-registered rows, so the next registration of "unchanged"
 // content is guaranteed a fresh parse instead of risking a dedup hit that
-// resurrects a stale, pre-fix parse (#197/#201). "3": fetch datasets
-// (gowe:ResourceData mode: fetch) are no longer read as cache datasets.
-const parseSchemaVersion = "3"
+// resurrects a stale, pre-fix parse (#197/#201).
+const parseSchemaVersion = "2"
 
 // computeContentHash returns the dedup hash for a workflow registration:
 // sha256(version + "\n" + cwl). Including the parser schema version means a
