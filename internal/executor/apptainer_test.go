@@ -161,6 +161,33 @@ func TestApptainerExecutor_InvalidImageRefused(t *testing.T) {
 	}
 }
 
+// A task with a fetch dataset (in its hints or its tool) is refused by the
+// server-side apptainer and docker executors before anything runs.
+func TestContainerExecutors_FetchDatasetRefused(t *testing.T) {
+	tool := map[string]any{"class": "CommandLineTool", "hints": map[string]any{"gowe:ResourceData": map[string]any{
+		"datasets": []any{map[string]any{"id": "w", "mode": "fetch"}}}}}
+	tasks := map[string]*model.Task{
+		"hints": {ID: "task_fetch", Inputs: map[string]any{"_base_command": []any{"echo"}, "_docker_image": "alpine"},
+			RuntimeHints: &model.RuntimeHints{RequiredDatasets: []model.DatasetRequirement{{ID: "w", Mode: model.DatasetModeFetch}}}},
+		"tool": {ID: "task_fetch", Tool: tool, Inputs: map[string]any{"_base_command": []any{"echo"}, "_docker_image": "alpine"}},
+	}
+	for name, task := range tasks {
+		t.Run(name, func(t *testing.T) {
+			runner := &mockRunner{}
+			e := newApptainerExecutorWithRunner(t.TempDir(), newTestLogger(), runner)
+			if _, err := e.Submit(context.Background(), task); err == nil || !strings.Contains(err.Error(), "fetch dataset") {
+				t.Fatalf("apptainer Submit err = %v, want the fetch dataset refusal", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Errorf("apptainer was run: %v", runner.calls)
+			}
+			if _, err := NewDockerExecutor(t.TempDir(), newTestLogger()).Submit(context.Background(), task); err == nil || !strings.Contains(err.Error(), "fetch dataset") {
+				t.Fatalf("docker Submit err = %v, want the fetch dataset refusal", err)
+			}
+		})
+	}
+}
+
 func TestApptainerExecutor_MissingCommand(t *testing.T) {
 	runner := &mockRunner{}
 	e := newApptainerExecutorWithRunner(t.TempDir(), newTestLogger(), runner)

@@ -23,13 +23,13 @@ func isShockLocation(loc string) bool {
 
 // taskUsesShock reports whether a task has a shock:// location in its job,
 // its submission a shock:// output destination, or its tool a container
-// image stored as a Shock node (RuntimeHints.Image, fetched by the worker
-// with the task's credential).
+// image stored as a Shock node (RuntimeHints.Image) or a fetch dataset (both
+// fetched by the worker with the task's credential).
 func taskUsesShock(task *model.Task, sub *model.Submission) bool {
 	if sub != nil && isShockLocation(sub.OutputDestination) {
 		return true
 	}
-	if hasShockImage(task) {
+	if hasShockArtifacts(task) {
 		return true
 	}
 	found := false

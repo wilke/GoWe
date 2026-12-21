@@ -97,6 +97,9 @@ func (e *DockerExecutor) SetKeepWorkDir(keep bool) {
 // Each invocation gets a unique working directory that is cleaned up
 // after outputs are collected, unless keepWorkDir is enabled.
 func (e *DockerExecutor) Submit(ctx context.Context, task *model.Task) (string, error) {
+	if err := fetchDatasetRefusal(task); err != nil {
+		return "", err
+	}
 	taskDir := filepath.Join(e.workDir, task.ID)
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
 		return "", fmt.Errorf("task %s: create work dir: %w", task.ID, err)

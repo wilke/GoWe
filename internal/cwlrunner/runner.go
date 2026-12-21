@@ -426,6 +426,9 @@ func (r *Runner) executeToolWithStepID(ctx context.Context, graph *cwl.GraphDocu
 	if img := getDockerImage(tool, graph.Workflow); !r.NoContainer && staging.IsShockImageRef(img) {
 		return nil, shockImageRefusal(img)
 	}
+	if err := fetchDatasetRefusal(tool); err != nil {
+		return nil, err
+	}
 
 	// Get the work directory for this execution (increments stepCount).
 	r.stepMu.Lock()
@@ -685,6 +688,9 @@ func (r *Runner) executeScatterWithIterationMetrics(ctx context.Context, graph *
 // This is used by scatter executors to collect per-iteration results.
 func (r *Runner) executeToolInternal(ctx context.Context, graph *cwl.GraphDocument,
 	tool *cwl.CommandLineTool, inputs map[string]any) (*ExecutionResult, error) {
+	if err := fetchDatasetRefusal(tool); err != nil {
+		return nil, err
+	}
 
 	// Merge tool input defaults with resolved inputs.
 	mergedInputs, err := mergeToolDefaults(tool, inputs, r.cwlDir)
@@ -2279,6 +2285,16 @@ func hasDockerRequirement(tool *cwl.CommandLineTool, wf *cwl.Workflow) bool {
 // never passes the reference to a container runtime.
 func shockImageRefusal(ref string) error {
 	return fmt.Errorf("container image %q is a Shock node: only a GoWe worker can fetch and run it, cwl-runner cannot", ref)
+}
+
+// fetchDatasetRefusal is cwl-runner's answer to a tool with a fetch dataset
+// (gowe:ResourceData mode: fetch), with or without --no-container: only a
+// GoWe worker fetches and mounts it. nil for any other tool.
+func fetchDatasetRefusal(tool *cwl.CommandLineTool) error {
+	if parser.DocumentHasFetchEntry(tool.Hints, tool.Requirements) {
+		return fmt.Errorf("tool %s has a fetch dataset (gowe:ResourceData mode: fetch): only a GoWe worker can fetch and mount it, cwl-runner cannot", tool.ID)
+	}
+	return nil
 }
 
 // getDockerImage extracts the Docker image from requirements or hints.

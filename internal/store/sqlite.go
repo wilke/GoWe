@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -3008,10 +3009,14 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 	if err != nil {
 		return err
 	}
+	formatsJSON, err := nullableStringsJSON(w.ArtifactFormats)
+	if err != nil {
+		return err
+	}
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -3022,7 +3027,7 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
 		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare, nullableBool(w.HostTools),
-		nullableBool(w.ArtifactFetch), shockHostsJSON,
+		nullableBool(w.ArtifactFetch), shockHostsJSON, formatsJSON,
 	)
 	return err
 }
@@ -3043,7 +3048,7 @@ func nullableStringsJSON(v []string) (*string, error) {
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -3068,13 +3073,13 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var maxCPUs, maxMem sql.NullInt64
 	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem, hostTools, artifactFetch sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
-	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON *string
+	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON, formatsJSON *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
 		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare, &hostTools,
-		&artifactFetch, &shockHostsJSON); err != nil {
+		&artifactFetch, &shockHostsJSON, &formatsJSON); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -3133,6 +3138,11 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	// NULL = not reported (nil); "[]" = reported, empty.
 	if shockHostsJSON != nil {
 		if err = unmarshalJSON(*shockHostsJSON, &w.ShockHosts, "shock_hosts"); err != nil {
+			return nil, &corruptWorkerRowError{w.ID, err}
+		}
+	}
+	if formatsJSON != nil {
+		if err = unmarshalJSON(*formatsJSON, &w.ArtifactFormats, "artifact_formats"); err != nil {
 			return nil, &corruptWorkerRowError{w.ID, err}
 		}
 	}
@@ -3541,6 +3551,11 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 //     worker that registered artifact_fetch true and lists the image's host
 //     in shock_hosts (model.Worker.CanFetchImageFrom); NULL (an older
 //     worker) cannot. The worker's hosts are bound, never inlined.
+//   - Fetch datasets: a task with runtime_hints.needs_squashfs only to a
+//     worker that can fetch squashfs from runtime_hints.artifact_host
+//     (model.Worker.CanFetchArtifact: artifact_fetch true, the host in
+//     shock_hosts, squashfs in its effective formats; artifact_formats NULL
+//     counts as [sif], so an older worker never gets one).
 //   - Services: a service task (is_service) only to a service-mode worker,
 //     and a service-mode worker only service tasks, and only while the
 //     task's submission row exists and is not terminal (in SQL; checkEligible
@@ -3613,15 +3628,15 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerGPUsJSON sql.NullString
 	var workerServiceMode, workerGPUShare bool
 	var workerHostTools, workerArtifactFetch sql.NullBool
-	var workerShockHostsJSON sql.NullString
+	var workerShockHostsJSON, workerFormatsJSON sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
 		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share, host_tools,
-		        artifact_fetch, shock_hosts
+		        artifact_fetch, shock_hosts, artifact_formats
 		 FROM workers WHERE id = ?`, workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
 			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare, &workerHostTools,
-			&workerArtifactFetch, &workerShockHostsJSON); err != nil {
+			&workerArtifactFetch, &workerShockHostsJSON, &workerFormatsJSON); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
@@ -3644,8 +3659,9 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		}
 	}
 	workerGPUCap := (&model.Worker{GPUEnabled: workerGPUEnabled, GPUs: workerGPUs}).GPUCapacity()
-	// Shock image fetching (model.Worker.CanFetchImageFrom on the stored
-	// columns). An undecodable host list fetches from no host.
+	// Shock artifact fetching (model.Worker.CanFetchArtifact on the stored
+	// columns). An undecodable host list fetches from no host; an
+	// undecodable format list fetches no format.
 	imageFetcher := &model.Worker{}
 	if workerArtifactFetch.Valid {
 		imageFetcher.ArtifactFetch = &workerArtifactFetch.Bool
@@ -3656,9 +3672,22 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			imageFetcher.ShockHosts = nil
 		}
 	}
-	var fetchHosts []string // hosts this worker may fetch a Shock image from
+	if workerFormatsJSON.Valid {
+		if err := json.Unmarshal([]byte(workerFormatsJSON.String), &imageFetcher.ArtifactFormats); err != nil || imageFetcher.ArtifactFormats == nil {
+			s.logger.Warn("sql", "op", "checkout_task_parse_worker_artifact_formats", "worker_id", workerID, "error", err)
+			imageFetcher.ArtifactFormats = []string{}
+		}
+	}
+	// Hosts this worker may fetch a Shock image (sif) from, and fetch
+	// datasets (squashfs) from: its hosts when it fetches the format.
+	var fetchHosts, squashfsHosts []string
 	if imageFetcher.ArtifactFetch != nil && *imageFetcher.ArtifactFetch {
-		fetchHosts = imageFetcher.ShockHosts
+		if slices.Contains(imageFetcher.EffectiveArtifactFormats(), model.ArtifactFormatSIF) {
+			fetchHosts = imageFetcher.ShockHosts
+		}
+		if slices.Contains(imageFetcher.EffectiveArtifactFormats(), model.ArtifactFormatSquashFS) {
+			squashfsHosts = imageFetcher.ShockHosts
+		}
 	}
 
 	// Charges of the RUNNING tasks of this worker and of the workers sharing
@@ -3889,6 +3918,21 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			query += `
 		   AND ` + imageHost + ` = ''`
 		}
+		// Fetch datasets (needs_squashfs): only a worker that can fetch
+		// squashfs from the task's artifact host (bound, never inlined);
+		// any other worker takes only tasks without one. Same rule as the
+		// Go check below.
+		needsSquashFS := `COALESCE(` + trueHint("needs_squashfs") + `, FALSE)`
+		if len(squashfsHosts) > 0 {
+			query += `
+		   AND (NOT ` + needsSquashFS + ` OR COALESCE(` + textHint("artifact_host") + `, '') IN (` + strings.TrimSuffix(strings.Repeat("?, ", len(squashfsHosts)), ", ") + `))`
+			for _, h := range squashfsHosts {
+				args = append(args, h)
+			}
+		} else {
+			query += `
+		   AND NOT ` + needsSquashFS
+		}
 		// Container: model.Task.RunsInContainer in SQL, as the Go check
 		// below.
 		if noHostTools {
@@ -3968,6 +4012,12 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		}
 		// A Shock image only to a worker that can fetch from its host.
 		if task.RuntimeHints != nil && task.RuntimeHints.Image != nil && !imageFetcher.CanFetchImageFrom(task.RuntimeHints.Image.Host) {
+			return 0, false
+		}
+		// Fetch datasets only to a worker that can fetch squashfs from the
+		// task's artifact host.
+		if task.RuntimeHints != nil && task.RuntimeHints.NeedsSquashFS &&
+			!imageFetcher.CanFetchArtifact(model.ArtifactFormatSquashFS, task.RuntimeHints.ArtifactHost) {
 			return 0, false
 		}
 

@@ -34,6 +34,15 @@ func TestListServices_WaitReason(t *testing.T) {
 	fetches := func(hosts ...string) func(w *model.Worker) {
 		return func(w *model.Worker) { w.ArtifactFetch, w.ShockHosts = boolP(true), hosts }
 	}
+	needsSquashFS := func(tk *model.Task) *model.Task {
+		tk.RuntimeHints.ArtifactHost, tk.RuntimeHints.NeedsSquashFS = imgHost, true
+		return tk
+	}
+	fetchesSquashFS := func(hosts ...string) func(w *model.Worker) {
+		return func(w *model.Worker) {
+			w.ArtifactFetch, w.ShockHosts, w.ArtifactFormats = boolP(true), hosts, []string{"sif", "squashfs"}
+		}
+	}
 	tests := []struct {
 		name string
 		seed func(t *testing.T, st *SQLStore)
@@ -100,6 +109,41 @@ func TestListServices_WaitReason(t *testing.T) {
 				mustCreateWorker(t, st, svcWorker("wrk_fetch", true, fetches("other.example.org", imgHost)))
 			},
 			task: func() *model.Task { return needsImage(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: waitNeutral,
+		},
+		{
+			name: "fetch dataset: an older fetching worker (formats not reported) cannot fetch squashfs",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_old", true, fetches(imgHost)))
+			},
+			task: func() *model.Task { return needsSquashFS(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoFetchSq, grp, imgHost),
+		},
+		{
+			name: "fetch dataset: the squashfs worker is of another host",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_other", true, fetchesSquashFS("other.example.org")))
+			},
+			task: func() *model.Task { return needsSquashFS(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoFetchSq, grp, imgHost),
+		},
+		{
+			name: "fetch dataset: the squashfs worker has no free slot",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_sq", true, func(w *model.Worker) { fetchesSquashFS(imgHost)(w); w.Slots = intP(1) }))
+				seedRunningOn(t, st, "run1", "wrk_sq", true, 0, 0)
+				mustCreateWorker(t, st, svcWorker("wrk_old", true, func(w *model.Worker) { fetches(imgHost)(w); w.Slots = intP(4) }))
+			},
+			task: func() *model.Task { return needsSquashFS(svcQueued("svc", true, 0, 0, time.Minute)) },
+			want: fmt.Sprintf(waitNoSlot, grp+fmt.Sprintf(" with squashfs from Shock host %q", imgHost)),
+		},
+		{
+			name: "neutral: a worker can fetch squashfs from the host",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, svcWorker("wrk_old", true, fetches(imgHost)))
+				mustCreateWorker(t, st, svcWorker("wrk_sq", true, fetchesSquashFS("other.example.org", imgHost)))
+			},
+			task: func() *model.Task { return needsSquashFS(svcQueued("svc", true, 0, 0, time.Minute)) },
 			want: waitNeutral,
 		},
 		{

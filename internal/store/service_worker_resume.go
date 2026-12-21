@@ -55,7 +55,7 @@ type ServiceWorkerResume struct {
 // registration values (hostname, state, runtime, labels, last_seen, GPU
 // fields and inventory, datasets, version, key_id, capacities, slots, cgroup
 // flags, default task charges, peer_addr, incarnation: NULL when w's is
-// empty, gpu_share, host_tools, artifact_fetch, shock_hosts), repeating the row conditions in the UPDATE's WHERE clause; clears
+// empty, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats), repeating the row conditions in the UPDATE's WHERE clause; clears
 // service_lost_at of the row's RUNNING service tasks (as TouchWorker does)
 // and counts them. service_missing_at is kept: only a heartbeat that lists
 // the service clears it, so restarts cannot keep a dead service RUNNING. It
@@ -90,6 +90,10 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 		gpuShare = 1
 	}
 	shockHostsJSON, err := nullableStringsJSON(w.ShockHosts)
+	if err != nil {
+		return nil, fmt.Errorf("resume worker: %w", err)
+	}
+	formatsJSON, err := nullableStringsJSON(w.ArtifactFormats)
 	if err != nil {
 		return nil, fmt.Errorf("resume worker: %w", err)
 	}
@@ -148,7 +152,7 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 		`UPDATE workers SET hostname=?, state=?, runtime=?, labels=?, last_seen=?, gpu_enabled=?, gpu_device=?,
 		     datasets=?, version=?, key_id=?, max_cpus=?, max_mem_mb=?, host_cpus=?, host_mem_mb=?, slots=?,
 		     cgroup_cpu=?, cgroup_memory=?, gpus=?, default_task_cores=?, default_task_ram_mb=?, peer_addr=?,
-		     incarnation=?, gpu_share=?, host_tools=?, artifact_fetch=?, shock_hosts=?
+		     incarnation=?, gpu_share=?, host_tools=?, artifact_fetch=?, shock_hosts=?, artifact_formats=?
 		 WHERE `+rowCond,
 		append([]any{
 			w.Hostname, string(w.State), string(w.Runtime), string(labelsJSON), formatTime(w.LastSeen),
@@ -158,7 +162,7 @@ func (s *SQLStore) ResumeServiceWorker(ctx context.Context, w *model.Worker, exp
 			nullableBool(w.CgroupCPU), nullableBool(w.CgroupMemory), gpusJSON,
 			nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB), w.PeerAddr,
 			nullableText(w.Incarnation), gpuShare, nullableBool(w.HostTools),
-			nullableBool(w.ArtifactFetch), shockHostsJSON,
+			nullableBool(w.ArtifactFetch), shockHostsJSON, formatsJSON,
 		}, rowArgs...)...,
 	)
 	if err != nil {

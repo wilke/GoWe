@@ -605,6 +605,57 @@ name: "World"
 	}
 }
 
+// A tool with a fetch dataset (gowe:ResourceData mode: fetch) is refused by
+// cwl-runner, with or without --no-container: only a GoWe worker fetches
+// and mounts it.
+func TestRunner_Execute_FetchDatasetRefused(t *testing.T) {
+	cwlContent := `
+cwlVersion: v1.2
+class: CommandLineTool
+$namespaces:
+  gowe: https://github.com/wilke/GoWe#
+baseCommand: echo
+requirements:
+  DockerRequirement:
+    dockerPull: python.sif
+hints:
+  gowe:ResourceData:
+    datasets:
+      - id: weights
+        mode: fetch
+        source: "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"
+        sha256: a528d9390e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80910000
+        size_bytes: 1024
+        format: squashfs
+        path: /models/hub
+inputs: []
+outputs: []
+`
+	for _, noContainer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("no-container=%v", noContainer), func(t *testing.T) {
+			logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+			runner := NewRunner(logger)
+			runner.ContainerRuntime = "apptainer"
+			runner.NoContainer = noContainer
+			tmpDir := t.TempDir()
+			runner.OutDir = filepath.Join(tmpDir, "output")
+			cwlPath := filepath.Join(tmpDir, "tool.cwl")
+			jobPath := filepath.Join(tmpDir, "job.yml")
+			if err := os.WriteFile(cwlPath, []byte(cwlContent), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(jobPath, []byte("{}\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			err := runner.Execute(context.Background(), cwlPath, jobPath, &buf)
+			if err == nil || !strings.Contains(err.Error(), "has a fetch dataset") {
+				t.Fatalf("Execute() error = %v, want the fetch dataset refusal", err)
+			}
+		})
+	}
+}
+
 // A tool whose image is a Shock node is refused by cwl-runner with a clear
 // message, before any container runtime is called.
 func TestRunner_Execute_ShockImageRefused(t *testing.T) {

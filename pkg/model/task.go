@@ -146,9 +146,35 @@ type DatasetRequirement struct {
 	ID     string `json:"id"`
 	Path   string `json:"path,omitempty"`
 	Size   string `json:"size,omitempty"`
-	Mode   string `json:"mode"`             // "prestage" or "cache"
-	Source string `json:"source,omitempty"` // Future: shock://..., s3://...
+	Mode   string `json:"mode"`             // DatasetModePrestage, DatasetModeCache or DatasetModeFetch
+	Source string `json:"source,omitempty"` // a fetch entry's shock://<host>/node/<uuid>; else kept as text
+
+	// Set only for Mode DatasetModeFetch (a file fetched from Shock and
+	// mounted read-only at Path), by parser.FetchDatasetsFromDocument.
+	Host      string `json:"host,omitempty"`       // normalised Shock host (staging.NormalizeShockHost)
+	NodeID    string `json:"node_id,omitempty"`    // Shock node id (a lower-case UUID)
+	SHA256    string `json:"sha256,omitempty"`     // the file's SHA-256 (64 lower-case hex digits)
+	SizeBytes int64  `json:"size_bytes,omitempty"` // the file's size in bytes
+	Format    string `json:"format,omitempty"`     // ArtifactFormatSquashFS
+	ImageSrc  string `json:"image_src,omitempty"`  // directory of the image mounted at Path ("/" by default, stored explicitly)
 }
+
+// gowe:ResourceData dataset modes. prestage: the data must be on the
+// worker (required); cache: preferred; fetch: a file the worker fetches
+// from Shock (DatasetRequirement's fetch fields).
+const (
+	DatasetModePrestage = "prestage"
+	DatasetModeCache    = "cache"
+	DatasetModeFetch    = "fetch"
+)
+
+// Artifact formats a worker may report it can fetch from Shock
+// (Worker.ArtifactFormats): a container image (sif) and a SquashFS dataset
+// image (squashfs).
+const (
+	ArtifactFormatSIF      = "sif"
+	ArtifactFormatSquashFS = "squashfs"
+)
 
 // RuntimeHints provides executor-specific runtime configuration.
 type RuntimeHints struct {
@@ -275,6 +301,33 @@ type RuntimeHints struct {
 	// runs only on the worker executor and is checked out only by a worker
 	// that can fetch from Image.Host. Metadata; survives ScrubSecrets.
 	Image *ImageSpec `json:"image,omitempty"`
+
+	// ArtifactHost is the one Shock host of the task's Shock artifacts (its
+	// Shock image and its fetch datasets, RequiredDatasets with mode fetch),
+	// set by the scheduler at dispatch; "" when it has none. Metadata;
+	// survives ScrubSecrets.
+	ArtifactHost string `json:"artifact_host,omitempty"`
+
+	// NeedsSquashFS is set by the scheduler at dispatch when the task has a
+	// fetch dataset (format squashfs): CheckoutTask offers it only to a
+	// worker that can fetch squashfs from ArtifactHost
+	// (Worker.CanFetchArtifact). Metadata; survives ScrubSecrets.
+	NeedsSquashFS bool `json:"needs_squashfs,omitempty"`
+}
+
+// FetchDatasets returns the task's fetch datasets (RequiredDatasets with
+// mode fetch), in their order; nil when h is nil or has none.
+func (h *RuntimeHints) FetchDatasets() []DatasetRequirement {
+	if h == nil {
+		return nil
+	}
+	var out []DatasetRequirement
+	for _, ds := range h.RequiredDatasets {
+		if ds.Mode == DatasetModeFetch {
+			out = append(out, ds)
+		}
+	}
+	return out
 }
 
 // StagerOverrides allows per-task stager customization.

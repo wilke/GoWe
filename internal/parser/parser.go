@@ -706,14 +706,15 @@ func (p *Parser) wrapToolAsWorkflow(toolRaw map[string]any, version string) (*cw
 	}
 
 	// Copy hints from tool to step if present. A Shock image (its
-	// DockerRequirement and gowe:Image) stays the tool's own: a step never
-	// declares one (checkImagePlacement), and the tool is checked itself.
+	// DockerRequirement and gowe:Image) and a fetch dataset stay the tool's
+	// own: a step never declares one (checkImagePlacement,
+	// checkResourceDataPlacement), and the tool is checked itself.
 	if toolHints != nil {
 		wf.Steps["run_tool"] = cwl.Step{
 			Run:   "#" + toolID,
 			In:    stepIn,
 			Out:   stepOutIDs,
-			Hints: withoutShockImage(toolHints),
+			Hints: withoutFetchDatasets(withoutShockImage(toolHints)),
 		}
 	}
 
@@ -1798,6 +1799,9 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 	if err := checkImagePlacement(graph); err != nil {
 		return nil, err
 	}
+	if err := checkResourceDataPlacement(graph, graph.Namespaces); err != nil {
+		return nil, err
+	}
 
 	// Convert inputs.
 	for id, inp := range wf.Inputs {
@@ -2571,6 +2575,9 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 						continue // Skip datasets without a valid ID.
 					}
 					mode := strings.ToLower(strings.TrimSpace(stringField(dm, "mode")))
+					if mode == model.DatasetModeFetch {
+						continue // a fetch dataset (FetchDatasetsFromDocument), never a cache dataset
+					}
 					if mode != "prestage" {
 						mode = "cache" // Default unknown/empty modes to "cache".
 					}

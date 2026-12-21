@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/runtimearg"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
@@ -45,6 +46,18 @@ func newApptainerExecutorWithRunner(workDir string, logger *slog.Logger, runner 
 	}
 }
 
+// fetchDatasetRefusal is the answer of the server-side container executors
+// (apptainer, docker) to a task with a fetch dataset (gowe:ResourceData mode:
+// fetch): only a GoWe worker fetches and mounts it. The scheduler pins such
+// a step to the worker executor; this is defence in depth. nil for any
+// other task.
+func fetchDatasetRefusal(task *model.Task) error {
+	if len(task.RuntimeHints.FetchDatasets()) > 0 || (task.Tool != nil && parser.ToolHasFetchEntry(task.Tool)) {
+		return fmt.Errorf("task %s has a fetch dataset (gowe:ResourceData mode: fetch): only a GoWe worker can fetch and mount it", task.ID)
+	}
+	return nil
+}
+
 // SetImageDir sets the base directory for resolving relative .sif image paths.
 func (e *ApptainerExecutor) SetImageDir(dir string) {
 	e.imageDir = dir
@@ -57,6 +70,9 @@ func (e *ApptainerExecutor) Type() model.ExecutorType {
 
 // Submit runs the task synchronously inside an Apptainer container.
 func (e *ApptainerExecutor) Submit(ctx context.Context, task *model.Task) (string, error) {
+	if err := fetchDatasetRefusal(task); err != nil {
+		return "", err
+	}
 	image, ok := task.Inputs["_docker_image"].(string)
 	if !ok || image == "" {
 		return "", fmt.Errorf("task %s: _docker_image is missing or empty", task.ID)

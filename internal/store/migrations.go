@@ -718,6 +718,17 @@ var alterStatements = []struct {
 		column:   "shock_hosts",
 		alterSQL: "ALTER TABLE workers ADD COLUMN shock_hosts TEXT",
 	},
+	// artifact_formats: the JSON list of the artifact formats the worker can
+	// fetch from Shock ("sif", "squashfs", ...); NULL = not reported, which
+	// counts as ["sif"] with artifact_fetch = 1 (model.Worker.
+	// EffectiveArtifactFormats). CheckoutTask offers a task with a fetch
+	// dataset (runtime_hints.needs_squashfs) only to a worker whose formats
+	// include squashfs.
+	{
+		table:    "workers",
+		column:   "artifact_formats",
+		alterSQL: "ALTER TABLE workers ADD COLUMN artifact_formats TEXT",
+	},
 	// Queue order (#419). submissions.priority: the admin-set queue priority
 	// of a top-level submission (-100..100), copied to every submission of
 	// its tree. root_submission_id: the top-level ancestor (the row's own id

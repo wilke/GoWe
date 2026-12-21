@@ -510,3 +510,21 @@ func TestIsExecutionClass(t *testing.T) {
 		t.Error("DockerRequirement is not Execution")
 	}
 }
+
+// The tool hash of a tool without fetch datasets is unchanged by the fetch
+// dataset rules: gowe:ResourceData stays benign (golden value computed
+// before them).
+func TestResourceDataHashUnchanged(t *testing.T) {
+	tool := map[string]any{"class": "CommandLineTool", "baseCommand": "x",
+		"requirements": map[string]any{"DockerRequirement": map[string]any{"dockerPull": "python.sif"}},
+		"hints": map[string]any{"gowe:ResourceData": map[string]any{"datasets": []any{
+			map[string]any{"id": "ref", "mode": "prestage", "path": "/local_databases/ref"}}}}}
+	got, err := Digest(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "sha256:e528860ba2b6f025cc0146d44f9d04f712a883d84fa505d91fd57fbddc1cd09b"
+	if got != want {
+		t.Errorf("Digest = %s, want %s", got, want)
+	}
+}

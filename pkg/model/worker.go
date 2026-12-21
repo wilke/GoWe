@@ -88,6 +88,10 @@ type Worker struct {
 	// the worker may fetch from, as it registered them (its --shock-host
 	// list); nil = not reported.
 	ShockHosts []string `json:"shock_hosts,omitempty"`
+	// ArtifactFormats are the artifact formats the worker can fetch from
+	// Shock (ArtifactFormatSIF, ArtifactFormatSquashFS, ...), sorted, as it
+	// registered them; nil = not reported. See EffectiveArtifactFormats.
+	ArtifactFormats []string `json:"artifact_formats,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,
