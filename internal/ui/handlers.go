@@ -1160,11 +1160,8 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
 		return
 	}
-	if apiErr := tokencheck.ServiceFetchDataset(wf, model.IsServiceUsername(sub.SubmittedBy)); apiErr != nil {
-		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
-		return
-	}
-	// The UI never carries a storage token.
+	// The UI never carries a storage token: a service identity's service
+	// with a Shock image or fetch dataset is refused.
 	if apiErr := tokencheck.ServiceShockImage(wf, false, model.IsServiceUsername(sub.SubmittedBy)); apiErr != nil {
 		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+apiErr.Message)), http.StatusSeeOther)
 		return

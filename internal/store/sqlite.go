@@ -1851,10 +1851,11 @@ var ErrStorageCredentialNotSubmissions = errors.New("a task's storage credential
 
 // ErrStorageCredentialNotServiceImage is returned (wrapped) when a service
 // task (gowe:Service) carrying a storage credential would be stored
-// although the credential could serve anything but fetching its container
-// image: no Shock image, an image on another host than the credential's, or
-// a shock:// location or output destination.
-var ErrStorageCredentialNotServiceImage = errors.New("a service task carries a storage credential only to fetch its Shock container image on the credential's host")
+// although the credential could serve anything but fetching its Shock
+// artifacts (its Shock container image and its fetch datasets): no Shock
+// artifact, an artifact on another host than the credential's, or a
+// shock:// location or output destination.
+var ErrStorageCredentialNotServiceImage = errors.New("a service task carries a storage credential only to fetch its Shock artifacts (container image, fetch datasets) on the credential's host")
 
 // checkStorageCredentialRealm refuses to persist a task that carries a
 // storage credential unless its submission (read on q, the write's
@@ -1863,25 +1864,32 @@ var ErrStorageCredentialNotServiceImage = errors.New("a service task carries a s
 // credential, and has the task's credential host as its storage_host. A
 // task without one is not looked at (also when its submission row is
 // missing). A service task (gowe:Service) may carry one only to fetch its
-// container image: its RuntimeHints.Image must name the credential host,
-// and it may have no shock:// output destination, no shock:// location in
-// its job and no fetch dataset (ErrStorageCredentialNotServiceImage).
+// Shock artifacts: it must have a RuntimeHints.Image or a fetch dataset,
+// each of them must name the credential host, and it may have no shock://
+// output destination and no shock:// location in its job
+// (ErrStorageCredentialNotServiceImage).
 func (s *SQLStore) checkStorageCredentialRealm(ctx context.Context, q queryer, task *model.Task) error {
 	h := task.RuntimeHints
 	if h == nil || h.StagerOverrides == nil || h.StagerOverrides.StorageCredential == "" {
 		return nil
 	}
 	if task.IsService || h.Service != nil {
+		credHost := h.StagerOverrides.StorageCredentialHost
+		fetch := h.FetchDatasets()
 		switch {
-		case h.Image == nil:
-			return fmt.Errorf("task %s: %w (no Shock image)", task.ID, ErrStorageCredentialNotServiceImage)
-		case h.Image.Host != h.StagerOverrides.StorageCredentialHost:
+		case h.Image == nil && len(fetch) == 0:
+			return fmt.Errorf("task %s: %w (no Shock image or fetch dataset)", task.ID, ErrStorageCredentialNotServiceImage)
+		case h.Image != nil && h.Image.Host != credHost:
 			return fmt.Errorf("task %s: %w (image host %q, credential host %q)", task.ID, ErrStorageCredentialNotServiceImage,
-				h.Image.Host, h.StagerOverrides.StorageCredentialHost)
+				h.Image.Host, credHost)
 		case strings.HasPrefix(strings.ToLower(h.OutputDestination), "shock://") || model.JobHasShockLocation(task.Job):
 			return fmt.Errorf("task %s: %w (shock:// location or output destination)", task.ID, ErrStorageCredentialNotServiceImage)
-		case len(h.FetchDatasets()) > 0:
-			return fmt.Errorf("task %s: %w (fetch dataset)", task.ID, ErrStorageCredentialNotServiceImage)
+		}
+		for _, ds := range fetch {
+			if ds.Host != credHost {
+				return fmt.Errorf("task %s: %w (fetch dataset %q host %q, credential host %q)", task.ID, ErrStorageCredentialNotServiceImage,
+					ds.ID, ds.Host, credHost)
+			}
 		}
 	}
 	var submittedBy sql.NullString

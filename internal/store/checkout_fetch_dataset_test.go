@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -189,27 +188,6 @@ func TestCheckoutTask_FetchDatasetHeadDoesNotStarve(t *testing.T) {
 				t.Fatalf("second checkout = %v, %v; want nothing", got, err)
 			}
 		})
-	}
-}
-
-// The store guard refuses a service task carrying a storage credential and
-// a fetch dataset, even with its Shock image on the credential's host (a
-// service identity's service fetches only its image for now).
-func TestStorageCredential_ServiceFetchDatasetGuard(t *testing.T) {
-	ctx := context.Background()
-	st := testStore(t)
-	st.ConfigureTokenEncryption(testTokenCipher(t), true)
-	if err := st.CreateSubmission(ctx, storageSubmission("sub_si", storageService, storageSecretA)); err != nil {
-		t.Fatalf("create submission: %v", err)
-	}
-	task := svcImageTask("svc_g", "sub_si", storageHost, storageSecretA)
-	task.RuntimeHints.RequiredDatasets = []model.DatasetRequirement{{ID: "w", Mode: model.DatasetModeFetch,
-		Source: "shock://" + storageHost + "/node/" + svcImageNode, Host: storageHost, NodeID: svcImageNode,
-		SHA256: "b528d9390e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80910000", SizeBytes: 1,
-		Format: model.ArtifactFormatSquashFS, Path: "/models/w", ImageSrc: "/"}}
-	task.RuntimeHints.ArtifactHost, task.RuntimeHints.NeedsSquashFS = storageHost, true
-	if err := st.CreateTask(ctx, task); !errors.Is(err, ErrStorageCredentialNotServiceImage) {
-		t.Fatalf("CreateTask err = %v, want %v", err, ErrStorageCredentialNotServiceImage)
 	}
 }
 

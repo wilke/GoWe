@@ -522,22 +522,63 @@ func TestExecuteTask_FetchDatasetNotRouted(t *testing.T) {
 	}
 }
 
-// Until a storage credential may fetch a service's datasets, a service
-// with both is refused; a user's service with a dataset is not.
+// A service carrying a storage credential with a fetch dataset is accepted
+// when every Shock artifact (the dataset, and the image when it is a Shock
+// node) is on the credential's host and nothing else stages through Shock;
+// a user's service with a dataset is not looked at.
 func TestServiceRefusal_StorageCredentialFetchDataset(t *testing.T) {
-	ds := model.DatasetRequirement{ID: "w", Mode: model.DatasetModeFetch, Host: "shock.example.org", NodeID: artifactTestNode, SHA256: strings.Repeat("a", 64)}
-	task := &model.Task{RuntimeHints: &model.RuntimeHints{
-		Service:          &model.ServiceSpec{PortInput: "port"},
-		Image:            &model.ImageSpec{Host: "shock.example.org", NodeID: artifactTestNode, SHA256: strings.Repeat("b", 64)},
-		RequiredDatasets: []model.DatasetRequirement{ds},
-		StagerOverrides:  &model.StagerOverrides{StorageCredential: storageTestCred, StorageCredentialHost: "shock.example.org"},
-	}}
-	if err := serviceRefusal(task); err == nil || !strings.Contains(err.Error(), "not a fetch dataset") {
-		t.Errorf("storage credential with a fetch dataset: %v", err)
+	const host = "shock.example.org"
+	ds := func(h string) []model.DatasetRequirement {
+		return []model.DatasetRequirement{{ID: "w", Mode: model.DatasetModeFetch, Host: h, NodeID: artifactTestNode, SHA256: strings.Repeat("a", 64)}}
 	}
-	task.RuntimeHints.StagerOverrides = &model.StagerOverrides{HTTPCredential: &model.HTTPCredential{Type: "bearer", Token: testToken}}
-	if err := serviceRefusal(task); err != nil {
-		t.Errorf("a user's service with a fetch dataset: %v", err)
+	image := func(h string) *model.ImageSpec {
+		return &model.ImageSpec{Host: h, NodeID: artifactTestNode, SHA256: strings.Repeat("b", 64)}
+	}
+	storage := &model.StagerOverrides{StorageCredential: storageTestCred, StorageCredentialHost: host}
+	user := &model.StagerOverrides{HTTPCredential: &model.HTTPCredential{Type: "bearer", Token: testToken}}
+	shockFile := map[string]any{"class": "File", "path": "SHOCK://" + host + "/node/" + artifactTestNode}
+	tests := []struct {
+		name    string
+		image   *model.ImageSpec
+		ds      []model.DatasetRequirement
+		job     map[string]any
+		dest    string
+		so      *model.StagerOverrides
+		wantErr string
+	}{
+		{name: "local image, dataset on the credential's host", ds: ds(host), so: storage},
+		{name: "Shock image and dataset on the credential's host", image: image(host), ds: ds(host), so: storage},
+		{name: "dataset on another host", ds: ds("other.example.org"), so: storage, wantErr: `fetch dataset "w" is on Shock host "other.example.org"`},
+		{name: "Shock image on the host, dataset on another", image: image(host), ds: ds("other.example.org"), so: storage, wantErr: `fetch dataset "w" is on Shock host "other.example.org"`},
+		{name: "no Shock artifact", so: storage, wantErr: "has none"},
+		{name: "dataset, shock:// path in the job", ds: ds(host), job: map[string]any{"d": shockFile}, so: storage, wantErr: "cannot stage through Shock"},
+		{name: "dataset, Shock destination", ds: ds(host), dest: "Shock://" + host, so: storage, wantErr: "cannot stage through Shock"},
+		{name: "user's service, dataset", ds: ds(host), so: user},
+		{name: "user's service, dataset on another host", ds: ds("other.example.org"), so: user},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := &model.Task{Job: tt.job, RuntimeHints: &model.RuntimeHints{
+				Service:           &model.ServiceSpec{PortInput: "port"},
+				Image:             tt.image,
+				RequiredDatasets:  tt.ds,
+				OutputDestination: tt.dest,
+				StagerOverrides:   tt.so,
+			}}
+			err := serviceRefusal(task)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("serviceRefusal = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("serviceRefusal = %v, want %q", err, tt.wantErr)
+			}
+			if strings.Contains(err.Error(), storageTestCred) {
+				t.Errorf("refusal contains the credential: %v", err)
+			}
+		})
 	}
 }
 

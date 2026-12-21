@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/me/gowe/internal/toolexec"
@@ -82,9 +83,9 @@ func TestService_FetchDataset(t *testing.T) {
 
 // The storage credential is scrubbed right after the whole artifact step,
 // also for a service with a local image and a fetch dataset, whatever the
-// outcome: neither the stage-in nor the launch sees it. (Until a storage
-// credential may fetch a service's datasets, serviceRefusal refuses such a
-// task first; the hook puts the credential on after that check.)
+// outcome: neither the stage-in nor the launch sees it. (The hook puts the
+// credential on after serviceRefusal and shockRefusal, next to the user
+// token copy.)
 func TestService_ArtifactStepScrubsStorageCredential(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc")
@@ -146,4 +147,73 @@ func TestService_ArtifactStepScrubsStorageCredential(t *testing.T) {
 			_ = run.stop()
 		})
 	}
+}
+
+// A service identity's service with a local image and a fetch dataset: the
+// storage credential (its only credential) fetches the dataset, sent only
+// to the host it is bound to, and is gone before the stage-in; the dataset
+// is mounted and the service becomes ready.
+func TestService_LocalImageDatasetStorageCredential(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+	shrinkServiceTimers(t)
+	stub := installFakeModelApptainer(t)
+	shock, _, host := newArtifactShock(t)
+	ds := shock.addDataset(host, 1, "weights", "/models/hub", squashContent("W", 1000))
+	task := withFetchDatasets(t, serviceTask("svc_ds_cred", "healthy", nil), ds)
+	task.RuntimeHints.StagerOverrides = &model.StagerOverrides{StorageCredential: storageTestCred, StorageCredentialHost: host}
+
+	var beforePrepare atomic.Pointer[model.StagerOverrides]
+	var prepared atomic.Bool
+	setHook(t, &testHookBeforeServicePrepare, func(tk *model.Task) {
+		if so := tk.RuntimeHints.StagerOverrides; so != nil {
+			cp := *so
+			beforePrepare.Store(&cp)
+		}
+		prepared.Store(true)
+	})
+
+	fs := newFakeServer(t, regRespService, task)
+	w := serviceTestWorker(t, fs, 1, &syncBuffer{})
+	w.shock = staging.NewShockStager(staging.ShockConfig{DefaultHost: host, Hosts: []string{host, "other.example.org"}, UseHTTP: true})
+	w.artifacts = newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
+	w.inputRoots = toolexec.DenyRoots(w.artifacts.dir)
+	run := startWorker(t, w)
+
+	waitLong(t, "ready", func() bool { s, _ := registryState(w, "svc_ds_cred"); return s == model.ServiceStateReady })
+	shock.mu.Lock()
+	auths, hosts := append([]string(nil), shock.auth...), append([]string(nil), shock.hosts...)
+	shock.mu.Unlock()
+	if len(auths) == 0 {
+		t.Error("no Shock request")
+	}
+	for i, a := range auths {
+		if a != "OAuth "+storageTestCred || hosts[i] != host {
+			t.Errorf("Shock request %d: auth %q to %q, want the storage credential to %s", i, a, hosts[i], host)
+		}
+	}
+	if !prepared.Load() {
+		t.Fatal("stage-in hook did not run")
+	}
+	if so := beforePrepare.Load(); so != nil && (so.StorageCredential != "" || so.StorageCredentialHost != "") {
+		t.Errorf("the storage credential is still on the task at the stage-in: %+v", so)
+	}
+	args, _ := filepath.Glob(filepath.Join(stub, "args.*"))
+	mounted := false
+	for _, a := range args {
+		if b, err := os.ReadFile(a); err == nil && slices.Contains(strings.Split(string(b), "\n"), datasetMountArg(w, ds)) {
+			mounted = true
+		}
+	}
+	if !mounted {
+		t.Errorf("no apptainer call mounts %s", datasetMountArg(w, ds))
+	}
+
+	fs.setCancelTasks("svc_ds_cred")
+	waitLong(t, "report", func() bool { _, ok := fs.result("svc_ds_cred"); return ok })
+	if res, _ := fs.result("svc_ds_cred"); strings.Contains(res.Stderr, storageTestCred) {
+		t.Error("the report names the storage credential")
+	}
+	_ = run.stop()
 }

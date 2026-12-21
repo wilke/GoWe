@@ -15,8 +15,9 @@ import (
 )
 
 // A service carrying a storage credential (a service identity's
-// storage_token) is accepted only for a Shock image on the credential's
-// host, staging nothing else through Shock.
+// storage_token) is accepted only for Shock artifacts on the credential's
+// host, staging nothing else through Shock (here: a Shock image; fetch
+// datasets in TestServiceRefusal_StorageCredentialFetchDataset).
 func TestServiceRefusal_ImageCredential(t *testing.T) {
 	const host = "shock.example.org"
 	image := &model.ImageSpec{Host: host, NodeID: artifactTestNode, SHA256: strings.Repeat("a", 64)}
@@ -30,7 +31,7 @@ func TestServiceRefusal_ImageCredential(t *testing.T) {
 		wantErr string
 	}{
 		{name: "image on the credential's host", image: image, credOK: true},
-		{name: "no image", wantErr: "not one", credOK: true},
+		{name: "no image", wantErr: "has none", credOK: true},
 		{name: "image on another host", image: &model.ImageSpec{Host: "other.example.org", NodeID: artifactTestNode}, credOK: true, wantErr: `"other.example.org"`},
 		{name: "credential bound to another host", image: image, wantErr: "not \"other.example.org\""},
 		{name: "shock:// path in the job", image: image, job: map[string]any{"d": shockFile}, credOK: true, wantErr: "cannot stage through Shock"},

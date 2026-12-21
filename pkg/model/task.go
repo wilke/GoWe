@@ -473,9 +473,9 @@ func (h *RuntimeHints) ScrubCredentials() {
 
 // ScrubStorageCredential removes only the storage credential and its host
 // from the hints in place (the other credentials and the secrets stay). A
-// service's storage credential fetches its Shock container image only: the
-// worker drops it right after that step, and the store removes it from the
-// task row at checkout.
+// service's storage credential fetches its Shock artifacts (container
+// image, fetch datasets) only: the worker drops it right after that step,
+// and the store removes it from the task row at checkout.
 func (h *RuntimeHints) ScrubStorageCredential() {
 	if h == nil || h.StagerOverrides == nil {
 		return
