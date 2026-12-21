@@ -79,7 +79,9 @@ func (f tokenFinding) detail() model.FieldError {
 // Before any of that, a service workflow (model.ValidateServiceWorkflow)
 // whose inputs hold the key cwl:requirements at all is refused (see
 // ServiceJobRequirements), and so is a cwl:requirements entry of class
-// gowe:Image for any workflow (see JobImageRequirement). A workflow whose
+// gowe:Image for any workflow (see JobImageRequirement), and one of class
+// gowe:ResourceData that holds a fetch entry or comes with a workflow whose
+// tools have one (see jobResourceDataRequirement). A workflow whose
 // image reference the parser
 // refuses (parser.ErrInvalidContainerImage, e.g. stored before that rule)
 // is refused with that reason (a validation error, HTTP 400).
@@ -93,12 +95,15 @@ func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[stri
 	if apiErr := JobImageRequirement(inputs); apiErr != nil {
 		return apiErr, nil
 	}
+	if apiErr := c.jobResourceDataRequirement(wf, inputs); apiErr != nil {
+		return apiErr, nil
+	}
 	if wf == nil || wf.RawCWL == "" {
 		return nil, nil
 	}
 	var overrides, unblessed, invalid []tokenFinding
 	var warnings []model.FieldError
-	var imageErr error // first ToModel refusal of an image reference
+	var imageErr error // first ToModel refusal of an image reference or a fetch dataset
 
 	jobReqs, _ := inputs["cwl:requirements"].([]any)
 	jobReqsPresent := inputs["cwl:requirements"] != nil
@@ -123,7 +128,7 @@ func (c *Checker) Check(ctx context.Context, wf *model.Workflow, inputs map[stri
 					groups[st.ID] = st.Hints.WorkerGroup
 				}
 			}
-		case errors.Is(err, parser.ErrInvalidContainerImage):
+		case errors.Is(err, parser.ErrInvalidContainerImage), errors.Is(err, parser.ErrInvalidResourceData):
 			// A workflow stored before the image rules: refused below
 			// rather than checked with default worker groups.
 			if imageErr == nil {
@@ -300,6 +305,75 @@ func JobImageRequirement(inputs map[string]any) *model.APIError {
 		}
 	}
 	return nil
+}
+
+// JobResourceDataRequirementRefused is the message of
+// jobResourceDataRequirement.
+const JobResourceDataRequirementRefused = "cwl:requirements may not contain gowe:ResourceData with a fetch dataset, nor gowe:ResourceData for a workflow whose tools have one: a fetch dataset is declared only by the tool document"
+
+// jobResourceDataRequirement refuses (a validation error, HTTP 400) a
+// submission whose cwl:requirements list holds an entry of class
+// gowe:ResourceData (the literal class, the only one the job merge and the
+// parser match) that has a fetch entry (mode: fetch), or that comes with a
+// workflow any of whose CommandLineTools (at any depth) declares one: the
+// job merge would replace the tool's datasets. The scheduler's comparison
+// of the merged tool with the registered one at dispatch stays the
+// backstop. nil otherwise, also when the workflow's CWL cannot be parsed
+// (dispatch decides).
+func (c *Checker) jobResourceDataRequirement(wf *model.Workflow, inputs map[string]any) *model.APIError {
+	reqs, _ := inputs["cwl:requirements"].([]any)
+	found := false
+	for _, r := range reqs {
+		m, ok := r.(map[string]any)
+		if !ok || m["class"] != "gowe:ResourceData" {
+			continue
+		}
+		found = true
+		list, _ := m["datasets"].([]any)
+		for _, d := range list {
+			if dm, ok := d.(map[string]any); ok && parser.IsFetchDatasetEntry(dm) {
+				return jobResourceDataRefusal()
+			}
+		}
+	}
+	if !found || wf == nil || wf.RawCWL == "" || c.Parser == nil {
+		return nil
+	}
+	if graph, err := c.Parser.ParseGraph([]byte(wf.RawCWL)); err == nil && parser.GraphHasFetchEntry(graph) {
+		return jobResourceDataRefusal()
+	}
+	return nil
+}
+
+func jobResourceDataRefusal() *model.APIError {
+	return model.NewValidationError(JobResourceDataRequirementRefused,
+		model.FieldError{Field: "inputs.cwl:requirements", Message: JobResourceDataRequirementRefused})
+}
+
+// ServiceFetchDataset refuses (a validation error, HTTP 400,
+// model.ServiceFetchDatasetRefused) the submission of a service workflow
+// (model.ValidateServiceWorkflow) by a service identity (serviceIdentity)
+// whose service step's tool (as the scheduler merges it, without job
+// requirements) declares a fetch dataset, with or without a storage_token:
+// a service identity's storage credential only fetches the service's Shock
+// container image. The scheduler refuses it again at dispatch
+// (authoritative). nil for any other submission, a user's service included.
+func ServiceFetchDataset(wf *model.Workflow, serviceIdentity bool) *model.APIError {
+	if !serviceIdentity {
+		return nil
+	}
+	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
+		return nil
+	}
+	if wf == nil || wf.RawCWL == "" || len(wf.Steps) != 1 {
+		return nil
+	}
+	res, err := toolhash.DigestForStep(wf.RawCWL, wf.Steps[0].ID, nil)
+	if err != nil || res == nil || !parser.ToolHasFetchEntry(res.Tool) {
+		return nil
+	}
+	return model.NewValidationError(model.ServiceFetchDatasetRefused,
+		model.FieldError{Field: "workflow_id", Message: model.ServiceFetchDatasetRefused})
 }
 
 // ServiceStorageToken refuses (a validation error, HTTP 400,

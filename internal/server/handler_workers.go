@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -91,6 +92,13 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// invalid list is a 400.
 		ArtifactFetch *bool    `json:"artifact_fetch"`
 		ShockHosts    []string `json:"shock_hosts"`
+		// The artifact formats it can fetch from Shock (sif, squashfs,
+		// ...); optional, absent (an older worker) is stored as not
+		// reported, which counts as [sif] with artifact_fetch true.
+		// Checked, deduplicated and sorted (validArtifactFormats); an
+		// invalid list is a 400, one without artifact_fetch true is stored
+		// as not reported (one WARN when non-empty).
+		ArtifactFormats []string `json:"artifact_formats"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -185,6 +193,21 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 				model.FieldError{Field: "shock_hosts", Message: err.Error()}))
 		return
 	}
+	artifactFormats, err := validArtifactFormats(req.ArtifactFormats)
+	if err != nil {
+		respondError(w, reqID, http.StatusBadRequest,
+			model.NewValidationError(err.Error(),
+				model.FieldError{Field: "artifact_formats", Message: err.Error()}))
+		return
+	}
+	if artifactFormats != nil && (req.ArtifactFetch == nil || !*req.ArtifactFetch) {
+		// Formats mean nothing without artifact_fetch: stored as not reported.
+		if len(artifactFormats) > 0 {
+			s.logger.Warn("worker registration: artifact_formats without artifact_fetch true ignored",
+				"name", req.Name, "artifact_formats", artifactFormats)
+		}
+		artifactFormats = nil
+	}
 
 	now := time.Now().UTC()
 	worker := &model.Worker{
@@ -207,6 +230,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		ArtifactFetch: req.ArtifactFetch,
 		ShockHosts:    shockHosts,
 	}
+	worker.ArtifactFormats = artifactFormats
 	// Self-reported capacity; non-positive or above the sane range means "not
 	// reported" (legacy), so per-host claimed sums cannot overflow.
 	if req.MaxCPUs != nil && *req.MaxCPUs > 0 && *req.MaxCPUs <= maxWorkerHostCPUs {
@@ -345,7 +369,8 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 			"default_task_cores", capLog(worker.DefaultTaskCores), "default_task_ram_mb", capLog(worker.DefaultTaskRamMB),
 			"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
 			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode, "gpu_share", worker.GPUShare,
-			"artifact_fetch", worker.ArtifactFetch != nil && *worker.ArtifactFetch, "shock_hosts", worker.ShockHosts)
+			"artifact_fetch", worker.ArtifactFetch != nil && *worker.ArtifactFetch, "shock_hosts", worker.ShockHosts,
+			"artifact_formats", worker.ArtifactFormats)
 	} else {
 		// Key ids only, never key material or the incarnation.
 		s.logger.Info("service-mode worker resumed under its worker id",
@@ -359,8 +384,9 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	resp := *worker
 	resp.PeerAddr = ""
 	// Not echoed: the answer is no confirmation that the server will hand
-	// out Shock image tasks (the worker routes still show the columns).
-	resp.ArtifactFetch, resp.ShockHosts = nil, nil
+	// out Shock image or dataset tasks (the worker routes still show the
+	// columns).
+	resp.ArtifactFetch, resp.ShockHosts, resp.ArtifactFormats = nil, nil, nil
 	if resume != nil || worker.Incarnation != "" {
 		respondCreated(w, reqID, &registeredWorkerResponse{
 			Worker: resp, Resumed: resume != nil, IssuedIncarnation: worker.Incarnation,
@@ -572,6 +598,39 @@ func validShockHosts(hosts []string) ([]string, error) {
 			out = append(out, n)
 		}
 	}
+	return out, nil
+}
+
+// Limits on a registration's artifact_formats.
+const maxWorkerArtifactFormats = 16
+
+// artifactFormatPattern is one artifact format name: 1 to 32 characters,
+// lower-case letters, digits, '.', '_' and '-', starting with a letter or
+// digit.
+var artifactFormatPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
+// validArtifactFormats checks a registration's artifact_formats and returns
+// them without duplicates, sorted. nil (not sent) stays nil; an empty list
+// stays empty. More than maxWorkerArtifactFormats entries or an invalid
+// name is an error. Well-formed names the server does not know are kept: it
+// only ever matches the formats it knows.
+func validArtifactFormats(formats []string) ([]string, error) {
+	if formats == nil {
+		return nil, nil
+	}
+	if len(formats) > maxWorkerArtifactFormats {
+		return nil, fmt.Errorf("artifact_formats: at most %d formats, got %d", maxWorkerArtifactFormats, len(formats))
+	}
+	out := make([]string, 0, len(formats))
+	for i, f := range formats {
+		if !artifactFormatPattern.MatchString(f) {
+			return nil, fmt.Errorf("artifact_formats[%d]: %q is not a format name (1 to 32 characters of [a-z0-9._-], starting with a letter or digit)", i, f)
+		}
+		if !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
 	return out, nil
 }
 

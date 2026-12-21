@@ -20,9 +20,31 @@ type ImageSpec struct {
 }
 
 // CanFetchImageFrom reports whether w can fetch a container image from the
-// Shock host (normalised): it registered artifact_fetch true and lists host
-// among its shock_hosts. A worker that reported neither (nil, an older
+// Shock host (normalised): CanFetchArtifact(ArtifactFormatSIF, host). A
+// worker that reported neither artifact_fetch nor its hosts (nil, an older
 // worker) cannot.
 func (w *Worker) CanFetchImageFrom(host string) bool {
-	return w.ArtifactFetch != nil && *w.ArtifactFetch && slices.Contains(w.ShockHosts, host)
+	return w.CanFetchArtifact(ArtifactFormatSIF, host)
+}
+
+// EffectiveArtifactFormats returns the artifact formats w can fetch: the
+// reported ArtifactFormats when not nil; else [sif] when it registered
+// artifact_fetch true (a worker older than the field fetches container
+// images only); else none.
+func (w *Worker) EffectiveArtifactFormats() []string {
+	if w.ArtifactFormats != nil {
+		return w.ArtifactFormats
+	}
+	if w.ArtifactFetch != nil && *w.ArtifactFetch {
+		return []string{ArtifactFormatSIF}
+	}
+	return nil
+}
+
+// CanFetchArtifact reports whether w can fetch an artifact of format from
+// the Shock host (normalised): it registered artifact_fetch true, lists host
+// among its shock_hosts, and format is among its effective formats.
+func (w *Worker) CanFetchArtifact(format, host string) bool {
+	return w.ArtifactFetch != nil && *w.ArtifactFetch && slices.Contains(w.ShockHosts, host) &&
+		slices.Contains(w.EffectiveArtifactFormats(), format)
 }

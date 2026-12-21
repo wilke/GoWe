@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/groupacl"
+	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/pkg/cwl"
 	"github.com/me/gowe/pkg/model"
 )
@@ -206,6 +207,10 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	mw, err := s.parser.ToModel(graph, name)
 	if err != nil {
+		toModelErrorResponse(w, reqID, err)
+		return
+	}
+	if err := parser.CheckResourceDataRegistration(graph); err != nil {
 		toModelErrorResponse(w, reqID, err)
 		return
 	}
@@ -503,6 +508,10 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := s.parser.ToModel(graph, name)
 		if err != nil {
+			toModelErrorResponse(w, reqID, err)
+			return
+		}
+		if err := parser.CheckResourceDataRegistration(graph); err != nil {
 			toModelErrorResponse(w, reqID, err)
 			return
 		}

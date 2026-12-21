@@ -386,8 +386,8 @@ hints:
 | `id` | string | Yes | Dataset identifier — must match a worker's dataset ID |
 | `path` | string | No | Expected mount path inside the container |
 | `size` | string | No | Approximate size (informational, e.g. `50GB`, `2TB`) |
-| `mode` | string | No | Scheduling mode: `prestage` or `cache` (default: `cache`) |
-| `source` | string | No | Future: source URL for on-demand caching (`shock://...`, `s3://...`) |
+| `mode` | string | No | Scheduling mode: `prestage`, `cache` (default) or `fetch` (see [Fetch Datasets](#fetch-datasets-mode-fetch)) |
+| `source` | string | No | Not used for `prestage`/`cache`; the Shock node of a `fetch` dataset |
 
 ### Scheduling Modes
 
@@ -395,6 +395,62 @@ hints:
 |------|----------|----------|
 | `prestage` | Scheduler **requires** a worker with this dataset. Task waits if no matching worker is available. | Large databases that can't be transferred (AlphaFold ~2TB) |
 | `cache` | Scheduler **prefers** workers with this dataset but dispatches elsewhere if none available. | Model weights that could theoretically be pulled on-demand |
+
+### Fetch Datasets (`mode: fetch`)
+
+A dataset may instead be a SquashFS file stored as a Shock node, which the worker fetches and mounts read-only into the container:
+
+```yaml
+requirements:
+  DockerRequirement:
+    dockerPull: vllm.sif
+hints:
+  gowe:ResourceData:
+    datasets:
+      - id: genslm-6b
+        mode: fetch
+        source: "shock://shock.example.org/node/0f6c8c1e-2d0a-4f3b-9c55-1a2b3c4d5e6f"
+        sha256: a528d939…            # 64 lower-case hex digits
+        size_bytes: 25500000000
+        format: squashfs
+        path: /models/hub/models--org--name
+        image_src: /models--org--name
+```
+
+> **Not runnable yet.** This release accepts, checks and routes such a tool, but no worker can run it until the worker release that fetches datasets: no worker reports the `squashfs` format, so the task waits `QUEUED` (the services list shows `… can fetch squashfs data from Shock host "…"` for a service).
+
+**Entry** (strict keys; any other key, or `size`, is an error):
+
+| Field | Required | Value |
+|-------|----------|-------|
+| `id` | yes | 1 to 64 characters of `[A-Za-z0-9._-]`, unique among the tool's datasets |
+| `mode` | yes | `fetch` (any letter case, spaces trimmed) |
+| `source` | yes | exactly `shock://<host>/node/<uuid>`, by the rules of a [Shock image reference](#goweimage--container-image-stored-in-shock) |
+| `sha256` | yes | the file's SHA-256, 64 lower-case hex digits |
+| `size_bytes` | yes | the file's size, an integer from 1 to 2^53 |
+| `format` | yes | `squashfs` (the only format so far) |
+| `path` | yes | the container directory the image is mounted at (rule below) |
+| `image_src` | no | the directory of the image mounted at `path`, default `/` |
+
+**`path`** must be absolute and clean (no trailing `/`, `.` or `..`), at most 1024 bytes, every component 1 to 255 characters of `[A-Za-z0-9._-]`, and lie strictly below a reserved root: `/models` for now (e.g. `/models/hub/...`). `image_src` follows the same character rule (`/` allowed). The worker will also refuse a `path` that collides with its own mounts; that is a correctness check, not a security boundary.
+
+**`image_src`.** `image_src: /` mounts the image's root at `path`. For a Hugging Face cache image with one folder `models--org--name` at its root, mount that folder at the cache path it has in the hub: `path: /models/hub/models--org--name` with `image_src: /models--org--name` (several models then compose under one `/models/hub`); with `image_src: /` at that `path` the tree would appear one level too deep.
+
+**Registration** refuses (400, invalid gowe:ResourceData):
+- any violation of the rules above; more than 8 fetch datasets in one tool; two with the same `sha256`, or whose `path`s are equal or nested; a `sha256` equal to the tool's `gowe:Image`;
+- fetch entries under both `hints` and `requirements`;
+- a tool whose Shock image and fetch datasets name more than one Shock host: one tool, one host;
+- a tool without a container (`DockerRequirement.dockerPull`), or with `gowe:Execution.inject_bvbrc_token`;
+- a fetch entry anywhere but in a `CommandLineTool`'s own document (on a workflow, a step or an ExpressionTool, at any depth), and a near-miss spelling of the key (`gowe:resourcedata`, the full URI, another prefix of the GoWe namespace) holding one;
+- an entry with a fetch-only key (`sha256`, `size_bytes`, `format`, `image_src`) and another `mode` (a misspelt `mode: fecth` would otherwise make it a cache dataset).
+
+The near-miss key and the fetch-only-key rules apply only when a document is registered or replaced: a workflow already stored with such an entry still submits.
+
+**Submission** refuses (400, REST and web UI) a job `cwl:requirements` entry of class `gowe:ResourceData` that holds a fetch entry, or that comes with a workflow whose tools have one; and a service identity's service workflow (`gowe:Service`) with a fetch dataset, with or without a `storage_token`.
+
+**Dispatch.** The scheduler reads the fetch datasets from the final merged tool and requires them equal to those of the tool as registered (a workflow, step or job requirement may not add, change or remove one); any inconsistency fails the step before a task exists. The step runs only on the `worker` executor (as with a Shock image), the preflight does not apply, and token injection is denied. A user's task gets the submitter's token for the fetch (at least 1 h left); a service identity's batch task gets its storage credential only when every Shock artifact is on `storage_host`.
+
+**Checkout.** The task (`required_datasets` entry with `mode: fetch`, `artifact_host`, `needs_squashfs`) goes only to a worker that registered `artifact_fetch: true`, the host in `shock_hosts` and `squashfs` in `artifact_formats` (a worker that reported no formats fetches container images only). `cwl-runner` and the server's own container executors refuse such a tool. Do not downgrade the server while such tasks are queued: an older server hands them to any worker.
 
 ### Worker Side
 

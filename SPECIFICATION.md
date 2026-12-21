@@ -182,6 +182,23 @@ executor and is checked out only by a worker that registered `artifact_fetch: tr
 image's host in `shock_hosts` (§8.3). No released worker registers that capability yet: the
 task waits `QUEUED`. See [docs/cwl-hints.md](docs/cwl-hints.md#goweimage--container-image-stored-in-shock).
 
+A tool MAY also declare up to 8 fetch datasets: `gowe:ResourceData` entries with `mode:
+fetch` (strict keys `id, mode, source, sha256, size_bytes, format, path, image_src`;
+`source` a Shock reference by the rules above, `format` exactly `squashfs`, `path` strictly
+below a reserved root, `/models` for now). The tool's Shock image and all its fetch datasets
+MUST name one Shock host, the tool MUST have a container, and the same placement rules as for
+`gowe:Image` apply (tool document only). At registration (create and replace) a near-miss key
+spelling holding a fetch entry and an entry with a fetch-only key and another `mode` are also
+refused; a stored workflow is not re-checked for them at submission.
+Submission refuses a job `gowe:ResourceData` with a fetch entry, or for a workflow whose
+tools have one, and a service identity's service workflow with a fetch dataset (400). The
+scheduler re-derives the entries from the final merged tool, requires them equal to the
+registered tool's, appends them to `RuntimeHints.RequiredDatasets` and sets
+`RuntimeHints.ArtifactHost` and `NeedsSquashFS`; such a task is pinned to the `worker`
+executor like a Shock image and checked out only by a worker that also reports `squashfs` in
+`artifact_formats` (§8.3). No released worker does yet. See
+[docs/cwl-hints.md](docs/cwl-hints.md#fetch-datasets-mode-fetch).
+
 ---
 
 ## 6. Execution model (normative)
@@ -434,6 +451,14 @@ offers its task only to a worker with `workers.artifact_fetch = 1` whose `worker
 list the image's normalised host (both nullable; `NULL` = not reported = cannot fetch). Stuck
 detection and the services list's wait reasons apply the same rule. `cwl-runner` refuses
 such a tool.
+
+A task with a fetch dataset (`RuntimeHints.NeedsSquashFS`) follows the same pin, and
+`CheckoutTask` offers it only to a worker with `artifact_fetch = 1`, `RuntimeHints.ArtifactHost`
+in `shock_hosts` and `squashfs` among its effective formats: `workers.artifact_formats`
+(nullable JSON list, validated at registration, not echoed; `NULL` with `artifact_fetch = 1`
+means `[sif]`). A worker whose effective formats lack `sif` gets no Shock image. Fetch datasets
+count as Shock locations of a non-service task exactly like the image; `cwl-runner` and the
+server's container executors refuse such a tool.
 
 The image counts as a Shock location of its task wherever the scheduler decides that a task
 touches Shock (staging token and its 1-hour lifetime rule, storage credential of a service

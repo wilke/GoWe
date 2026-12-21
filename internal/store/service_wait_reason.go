@@ -22,6 +22,7 @@ const (
 	waitNoWorker   = "no online service-mode worker in group %q"
 	waitNoDataset  = "no online service-mode worker of group %q has dataset(s) %s"
 	waitNoFetch    = "no %s can fetch a container image from Shock host %q"
+	waitNoFetchSq  = "no %s can fetch squashfs data from Shock host %q"
 	waitNoShare    = "declares gpu_memory but no %s shares GPUs (--gpu-share)"
 	waitNoCapacity = "no %s has %d usable GPU(s)"
 	waitNoSlot     = "no %s has a free slot"
@@ -211,7 +212,7 @@ func gpuCapacity(w *model.Worker, memMB int64) int {
 
 // serviceWaitReason is the wait reason of one queued service. It narrows
 // the online service-mode workers of its group step by step (prestage
-// datasets, a Shock image's host, GPU sharing for a gpu_memory service, GPU
+// datasets, a Shock image's host, fetch datasets' host, GPU sharing for a gpu_memory service, GPU
 // capacity, a free slot) and names the first step that leaves none, describing exactly the
 // set that step looked at; then the GPUs free on what is left. When nothing
 // blocks it, the neutral waitNeutral.
@@ -267,6 +268,14 @@ func serviceWaitReason(wt serviceWait, cands []*waitWorker, gpuOf func(*waitWork
 			return fmt.Sprintf(waitNoFetch, desc(), img.Host), nil
 		}
 		quals = append(quals, fmt.Sprintf("Shock host %q", img.Host))
+	}
+	if h.NeedsSquashFS {
+		host := h.ArtifactHost
+		cands = keep(func(ww *waitWorker) bool { return ww.w.CanFetchArtifact(model.ArtifactFormatSquashFS, host) })
+		if len(cands) == 0 {
+			return fmt.Sprintf(waitNoFetchSq, desc(), host), nil
+		}
+		quals = append(quals, fmt.Sprintf("squashfs from Shock host %q", host))
 	}
 	memMB := h.GPUMemoryMB
 	if memMB > 0 {

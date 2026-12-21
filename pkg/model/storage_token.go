@@ -64,6 +64,12 @@ const (
 	// stored in Shock fails before dispatch when the submission carries no
 	// storage token (never sent, or purged).
 	ServiceShockImageRefused = "a service identity's gowe:Service whose container image is stored in Shock needs the submission's storage_token and storage_host (the image's Shock host) to fetch it; submit the job again with both"
+
+	// ServiceFetchDatasetRefused is the reason a service workflow
+	// (gowe:Service) of a service identity whose tool has a fetch dataset
+	// (gowe:ResourceData mode: fetch) is refused at submission (400) and its
+	// service step fails before dispatch, with or without a storage_token.
+	ServiceFetchDatasetRefused = "a service workflow (gowe:Service) of a service identity cannot have a fetch dataset (gowe:ResourceData mode: fetch) yet: its storage credential only fetches the service's Shock container image; submit it as a user, or prestage the data on the worker (mode: prestage)"
 )
 
 // JobHasShockLocation reports whether v (a job, or any value in it) holds a
