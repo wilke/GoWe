@@ -137,6 +137,10 @@ type RegisterOptions struct {
 	// (model.ArtifactFormatSIF, model.ArtifactFormatSquashFS), sent only
 	// with ArtifactFetch; nil or empty is not sent.
 	ArtifactFormats []string
+	// RouteLabels and ExclusiveLabels are the worker labels (--label,
+	// --exclusive-label); nil or empty is not sent.
+	RouteLabels     []string
+	ExclusiveLabels []string
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -215,6 +219,12 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		}
 		if len(opts[0].ShockHosts) > 0 {
 			reg["shock_hosts"] = opts[0].ShockHosts
+		}
+		if len(opts[0].RouteLabels) > 0 {
+			reg["route_labels"] = opts[0].RouteLabels
+		}
+		if len(opts[0].ExclusiveLabels) > 0 {
+			reg["exclusive_labels"] = opts[0].ExclusiveLabels
 		}
 	}
 	body, err := json.Marshal(reg)

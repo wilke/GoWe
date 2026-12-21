@@ -99,6 +99,14 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		// invalid list is a 400, one without artifact_fetch true is stored
 		// as not reported (one WARN when non-empty).
 		ArtifactFormats []string `json:"artifact_formats"`
+		// Worker labels (--label, --exclusive-label); optional, absent =
+		// none. Checked by model.ValidateWorkerLabels (grammar, at most
+		// model.MaxLabels, unique keys, exclusive ⊆ route): invalid = 400.
+		// Non-empty labels need a key that names the group explicitly
+		// (keyMayRunServices), else 403, and no service_mode (400). Echoed
+		// in the answer: the worker's sign that the server knows them.
+		RouteLabels     []string `json:"route_labels"`
+		ExclusiveLabels []string `json:"exclusive_labels"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerRegisterBody)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -149,6 +157,31 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 				"this key's group list is empty (any group), which does not allow service_mode", group),
 		})
 		return
+	}
+
+	// Worker labels: valid lists, never on a service-mode worker, and only
+	// with a key that names the group explicitly (a label attracts the
+	// group's labelled tasks, with their staging tokens; a key with an empty
+	// group list may not claim one).
+	routeLabels, exclusiveLabels, err := model.ValidateWorkerLabels(req.RouteLabels, req.ExclusiveLabels)
+	if err != nil {
+		respondError(w, reqID, http.StatusBadRequest,
+			model.NewValidationError(err.Error(),
+				model.FieldError{Field: "route_labels", Message: err.Error()}))
+		return
+	}
+	if len(routeLabels) > 0 {
+		if req.ServiceMode {
+			msg := "a service-mode worker takes no labels (route_labels, exclusive_labels)"
+			respondError(w, reqID, http.StatusBadRequest,
+				model.NewValidationError(msg, model.FieldError{Field: "route_labels", Message: msg}))
+			return
+		}
+		if !keyMayRunServices(workerAuth, group) {
+			msg := fmt.Sprintf("worker labels need worker authentication and a worker key whose groups explicitly name group %q", group)
+			respondError(w, reqID, http.StatusForbidden, &model.APIError{Code: model.ErrForbidden, Message: msg})
+			return
+		}
 	}
 
 	runtimeStr := req.Runtime
@@ -231,6 +264,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		ShockHosts:    shockHosts,
 	}
 	worker.ArtifactFormats = artifactFormats
+	worker.RouteLabels, worker.ExclusiveLabels = routeLabels, exclusiveLabels
 	// Self-reported capacity; non-positive or above the sane range means "not
 	// reported" (legacy), so per-host claimed sums cannot overflow.
 	if req.MaxCPUs != nil && *req.MaxCPUs > 0 && *req.MaxCPUs <= maxWorkerHostCPUs {
@@ -370,7 +404,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 			"host_id", worker.HostID, "host_cpus", capLog(worker.HostCPUs), "host_mem_mb", capLog(worker.HostMemMB), "gpus", len(worker.GPUs),
 			"peer_addr", worker.PeerAddr, "service_mode", worker.ServiceMode, "gpu_share", worker.GPUShare,
 			"artifact_fetch", worker.ArtifactFetch != nil && *worker.ArtifactFetch, "shock_hosts", worker.ShockHosts,
-			"artifact_formats", worker.ArtifactFormats)
+			"artifact_formats", worker.ArtifactFormats, "route_labels", worker.RouteLabels, "exclusive_labels", worker.ExclusiveLabels)
 	} else {
 		// Key ids only, never key material or the incarnation.
 		s.logger.Info("service-mode worker resumed under its worker id",
@@ -387,6 +421,9 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 	// out Shock image or dataset tasks (the worker routes still show the
 	// columns).
 	resp.ArtifactFetch, resp.ShockHosts, resp.ArtifactFormats = nil, nil, nil
+	// The labels stay in the answer (resp.RouteLabels, ExclusiveLabels): the
+	// worker's sign that this server knows them (an exclusive worker refuses
+	// to start without the echo).
 	if resume != nil || worker.Incarnation != "" {
 		respondCreated(w, reqID, &registeredWorkerResponse{
 			Worker: resp, Resumed: resume != nil, IssuedIncarnation: worker.Incarnation,

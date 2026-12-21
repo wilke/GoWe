@@ -77,6 +77,9 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 	}
 	childWf.RawCWL = childRawCWL
 	childWf.Class = "Workflow"
+	if err := fillChildStepLabels(p, childWf); err != nil {
+		return nil, err
+	}
 
 	// Compute content hash for deduplication.
 	hashInput := childWf.RawCWL + "|" + parentTask.StepID
@@ -87,6 +90,14 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 	existingWf, err := l.store.GetWorkflowByHash(ctx, childWf.ContentHash)
 	if err != nil {
 		return nil, fmt.Errorf("check existing workflow: %w", err)
+	}
+	// A row stored by a server that ignored gowe:Execution.labels has the
+	// same hash but no labels: no hit, a fresh row is stored (the newest row
+	// of a hash wins the next lookup), as the registration handler does.
+	if existingWf != nil && !model.SameStepLabels(existingWf, childWf) {
+		l.logger.Info("child workflow dedup skipped: the stored row has other worker labels than the new parse",
+			"id", existingWf.ID, "hash", childWf.ContentHash[:12])
+		existingWf = nil
 	}
 	if existingWf != nil {
 		childWf = existingWf
@@ -191,4 +202,32 @@ func subWorkflowMarker(subWfID string) map[string]any {
 		"class": "Workflow",
 		"id":    subWfID,
 	}
+}
+
+// fillChildStepLabels sets the worker labels of every step of a child
+// workflow from its RawCWL, with the rule the dispatch's stale-registration
+// check (staleLabelsError) reads: ToModel of the sub-workflow's graph sees
+// only the tools defined inside it, so a step running a tool of the parent's
+// $graph would otherwise lose its gowe:Execution.labels (and fail at
+// dispatch as stale).
+func fillChildStepLabels(p *parser.Parser, childWf *model.Workflow) error {
+	graph, err := p.ParseGraph([]byte(childWf.RawCWL))
+	if err != nil {
+		return fmt.Errorf("parse child RawCWL: %w", err)
+	}
+	for i := range childWf.Steps {
+		st := &childWf.Steps[i]
+		labels, has, err := parser.RegisteredStepLabels(graph, st.ID, st.ToolRef)
+		if err != nil {
+			return fmt.Errorf("child step %s: %w", st.ID, err)
+		}
+		if !has {
+			continue
+		}
+		if st.Hints == nil {
+			st.Hints = &model.StepHints{}
+		}
+		st.Hints.Labels = labels
+	}
+	return nil
 }

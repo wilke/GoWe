@@ -36,6 +36,7 @@ hints:
 |-------|------|-------------|
 | `executor` | string | Execution backend: `local`, `worker`, `bvbrc` |
 | `worker_group` | string | Target worker group for task routing (e.g., `gpu`, `esmfold`) |
+| `labels` | list of `key=value` | Worker labels the tool's tasks require (all of them); see [Worker labels](#worker-labels) |
 | `bvbrc_app_id` | string | BV-BRC application ID (implies `executor: bvbrc`) |
 | `docker_image` | string | Container image override (takes priority over `DockerRequirement.dockerPull`) |
 | `gpu` | boolean | `true`: the tool needs one GPU (a `--gpu` worker) |
@@ -194,6 +195,41 @@ hints:
 Only workers started with `--group esmfold` will pick up this task. Workers in the `default` group will skip it. This can also be combined with `gowe:ResourceData` for dataset affinity.
 
 The `--group` CLI flag on `gowe submit` sets a submission-level fallback: step-level `worker_group` hints take priority over the submission-level group.
+
+### Worker labels
+
+`gowe:Execution.labels` names **worker labels** a tool's tasks require. A task goes only to a worker of its
+group that was started with every one of them (`gowe-worker --label key=value` or `--exclusive-label key=value`).
+These are worker labels, not the labels of a submission (`gowe submit --label`), which never route a task.
+
+```yaml
+hints:
+  gowe:Execution:
+    worker_group: qdrant
+    labels: [role=qdrant-loader]
+```
+
+- **Grammar.** Each label is `key=value`; key and value each match `^[a-z0-9][a-z0-9._-]{0,62}$` (lower case).
+  The key `host` and every key starting with `gowe` are reserved. At most 6 labels, unique keys. Anything else
+  fails registration (400), and so does an empty list (`labels: []`: omit the key instead).
+- **Placement.** On a CommandLineTool's hints, or on the hints of a step that runs a CommandLineTool; the step's
+  list replaces the tool's as a whole (as `worker_group`). Refused (400) on a Workflow, on a step that runs a
+  sub-workflow or an ExpressionTool, on a `gowe:Service` tool or its step, and together with an `executor` other
+  than `worker` / `container`.
+- **Routing.** A step with labels always runs on the worker executor (a server `--force-executor` other than
+  `worker` fails the step) and skips the dispatch preflight. Its task **waits QUEUED, with no fallback**, until
+  a worker with the labels takes it; the stuck-task detector only warns about it, even with
+  `--stuck-task-action=fail`. The active tasks list (`GET /api/v1/tasks/active`, UI `/tasks`) shows a wait
+  reason, e.g. `no online worker in group "qdrant" has label(s) role=qdrant-loader`.
+- **Workers.** A worker with `--label` also takes tasks without labels, and gives the tasks of its labels **no
+  priority** over the others. A worker with `--exclusive-label` takes only tasks that require every exclusive
+  label (and never a task without labels); it is no capacity for the group's other tasks.
+- **Upgrade.** A workflow registered before the server knew `labels` keeps its old routing data: its labelled
+  steps fail with "register the workflow again". Register the same text again after the upgrade (no `force`
+  needed): registration skips the deduplication against a stored row whose step labels differ from the new
+  parse and stores a new workflow with the labels. Then submit against the new workflow: by name (the newest
+  row of a name is used) or by its new id; submissions against the old id keep failing. A sub-workflow's child
+  row stored by an older server is replaced the same way at the next submission.
 
 **Override container image:**
 

@@ -92,6 +92,13 @@ type Worker struct {
 	// Shock (ArtifactFormatSIF, ArtifactFormatSquashFS, ...), sorted, as it
 	// registered them; nil = not reported. See EffectiveArtifactFormats.
 	ArtifactFormats []string `json:"artifact_formats,omitempty"`
+	// RouteLabels are the worker labels it registered (--label and
+	// --exclusive-label, ValidateWorkerLabels), sorted; nil = none.
+	// ExclusiveLabels are those of them it registered as exclusive
+	// (--exclusive-label): it then takes only tasks that require every one
+	// of them (AcceptedSets). Not the degraded-mode Labels map.
+	RouteLabels     []string `json:"route_labels,omitempty"`
+	ExclusiveLabels []string `json:"exclusive_labels,omitempty"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,

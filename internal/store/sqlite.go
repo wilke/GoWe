@@ -3023,10 +3023,19 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 	if err != nil {
 		return err
 	}
+	// Labels: NULL when none (an empty list is not stored).
+	routeJSON, err := nullableStringsJSON(nilIfEmpty(w.RouteLabels))
+	if err != nil {
+		return err
+	}
+	exclusiveJSON, err := nullableStringsJSON(nilIfEmpty(w.ExclusiveLabels))
+	if err != nil {
+		return err
+	}
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -3037,9 +3046,17 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 		usageJSON, formatTimePtr(w.UsageAt),
 		nullableInt(w.DefaultTaskCores), nullableInt(w.DefaultTaskRamMB),
 		w.PeerAddr, serviceMode, nullableText(w.Incarnation), gpuShare, nullableBool(w.HostTools),
-		nullableBool(w.ArtifactFetch), shockHostsJSON, formatsJSON,
+		nullableBool(w.ArtifactFetch), shockHostsJSON, formatsJSON, routeJSON, exclusiveJSON,
 	)
 	return err
+}
+
+// nilIfEmpty returns nil for an empty list, else the list.
+func nilIfEmpty(v []string) []string {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
 }
 
 // nullableStringsJSON encodes a string list for a nullable JSON column: nil
@@ -3058,7 +3075,7 @@ func nullableStringsJSON(v []string) (*string, error) {
 
 // workerColumns is the single column list for workers reads/inserts; its order
 // must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats"
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -3083,13 +3100,13 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var maxCPUs, maxMem sql.NullInt64
 	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem, hostTools, artifactFetch sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
-	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON, formatsJSON *string
+	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON, formatsJSON, routeJSON, exclusiveJSON *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
 		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare, &hostTools,
-		&artifactFetch, &shockHostsJSON, &formatsJSON); err != nil {
+		&artifactFetch, &shockHostsJSON, &formatsJSON, &routeJSON, &exclusiveJSON); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -3153,6 +3170,16 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	}
 	if formatsJSON != nil {
 		if err = unmarshalJSON(*formatsJSON, &w.ArtifactFormats, "artifact_formats"); err != nil {
+			return nil, &corruptWorkerRowError{w.ID, err}
+		}
+	}
+	if routeJSON != nil {
+		if err = unmarshalJSON(*routeJSON, &w.RouteLabels, "route_labels"); err != nil {
+			return nil, &corruptWorkerRowError{w.ID, err}
+		}
+	}
+	if exclusiveJSON != nil {
+		if err = unmarshalJSON(*exclusiveJSON, &w.ExclusiveLabels, "exclusive_labels"); err != nil {
 			return nil, &corruptWorkerRowError{w.ID, err}
 		}
 	}
@@ -3566,6 +3593,11 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 //     (model.Worker.CanFetchArtifact: artifact_fetch true, the host in
 //     shock_hosts, squashfs in its effective formats; artifact_formats NULL
 //     counts as [sif], so an older worker never gets one).
+//   - Labels: a task whose runtime_hints.labels (canonical, "" = none) is one
+//     of model.AcceptedSets of the worker's route_labels / exclusive_labels
+//     (bound); a worker without labels takes only tasks without labels, an
+//     exclusive worker only tasks that require its exclusive labels, a
+//     service-mode worker only tasks without labels.
 //   - Services: a service task (is_service) only to a service-mode worker,
 //     and a service-mode worker only service tasks, and only while the
 //     task's submission row exists and is not terminal (in SQL; checkEligible
@@ -3639,14 +3671,15 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerServiceMode, workerGPUShare bool
 	var workerHostTools, workerArtifactFetch sql.NullBool
 	var workerShockHostsJSON, workerFormatsJSON sql.NullString
+	var workerRouteJSON, workerExclusiveJSON sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
 		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share, host_tools,
-		        artifact_fetch, shock_hosts, artifact_formats
+		        artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels
 		 FROM workers WHERE id = ?`, workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
 			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare, &workerHostTools,
-			&workerArtifactFetch, &workerShockHostsJSON, &workerFormatsJSON); err != nil {
+			&workerArtifactFetch, &workerShockHostsJSON, &workerFormatsJSON, &workerRouteJSON, &workerExclusiveJSON); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
@@ -3689,6 +3722,29 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			imageFetcher.ArtifactFormats = []string{}
 		}
 	}
+	// Labels: the canonical label strings of the tasks this worker accepts
+	// (model.AcceptedSets; a worker without labels: only ""). A service-mode
+	// worker has none. An undecodable list hands out nothing: an exclusive
+	// worker must never take an unlabeled task.
+	acceptedLabels := []string{""}
+	if !workerServiceMode {
+		var route, exclusive []string
+		for _, col := range []struct {
+			name string
+			v    sql.NullString
+			dest *[]string
+		}{{"route_labels", workerRouteJSON, &route}, {"exclusive_labels", workerExclusiveJSON, &exclusive}} {
+			if !col.v.Valid || col.v.String == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(col.v.String), col.dest); err != nil {
+				s.logger.Warn("sql", "op", "checkout_task_parse_worker_"+col.name, "worker_id", workerID, "error", err)
+				return nil, nil
+			}
+		}
+		acceptedLabels = model.AcceptedSets(route, exclusive)
+	}
+
 	// Hosts this worker may fetch a Shock image (sif) from, and fetch
 	// datasets (squashfs) from: its hosts when it fetches the format.
 	var fetchHosts, squashfsHosts []string
@@ -3929,6 +3985,14 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 			query += `
 		   AND ` + imageHost + ` = ''`
 		}
+		// Labels: the task's required labels (canonical) must be one of the
+		// sets this worker accepts (bound, never inlined). Same rule as the
+		// Go check below.
+		query += `
+		   AND COALESCE(` + textHint("labels") + `, '') IN (` + strings.TrimSuffix(strings.Repeat("CAST(? AS TEXT), ", len(acceptedLabels)), ", ") + `)`
+		for _, l := range acceptedLabels {
+			args = append(args, l)
+		}
 		// Fetch datasets (needs_squashfs): only a worker that can fetch
 		// squashfs from the task's artifact host (bound, never inlined);
 		// any other worker takes only tasks without one. Same rule as the
@@ -4029,6 +4093,15 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 		// task's artifact host (also without the flag, RuntimeHints.SquashFSHost).
 		if host, needs := task.RuntimeHints.SquashFSHost(); needs &&
 			!imageFetcher.CanFetchArtifact(model.ArtifactFormatSquashFS, host) {
+			return 0, false
+		}
+
+		// Labels: the same accepted sets as the query.
+		taskLabels := ""
+		if task.RuntimeHints != nil {
+			taskLabels = task.RuntimeHints.Labels
+		}
+		if !slices.Contains(acceptedLabels, taskLabels) {
 			return 0, false
 		}
 

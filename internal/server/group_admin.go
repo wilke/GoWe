@@ -819,19 +819,21 @@ func (s *Server) listGroupWorkers(ctx context.Context, actor ui.GroupActor, grou
 			keyID = groupWorkerOtherKey
 		}
 		out = append(out, ui.GroupWorker{
-			ID:           wk.ID,
-			Name:         wk.Name,
-			Hostname:     wk.Hostname,
-			PeerAddr:     wk.PeerAddr,
-			State:        wk.State,
-			LastSeen:     wk.LastSeen,
-			RegisteredAt: wk.RegisteredAt,
-			Version:      wk.Version,
-			Runtime:      wk.Runtime,
-			GPUEnabled:   wk.GPUEnabled,
-			CurrentTask:  wk.CurrentTask,
-			KeyID:        keyID,
-			Removable:    workerRemovable(wk, workerRemovalSilence, now),
+			ID:              wk.ID,
+			Name:            wk.Name,
+			Hostname:        wk.Hostname,
+			PeerAddr:        wk.PeerAddr,
+			State:           wk.State,
+			LastSeen:        wk.LastSeen,
+			RegisteredAt:    wk.RegisteredAt,
+			Version:         wk.Version,
+			Runtime:         wk.Runtime,
+			GPUEnabled:      wk.GPUEnabled,
+			CurrentTask:     wk.CurrentTask,
+			RouteLabels:     wk.RouteLabels,
+			ExclusiveLabels: wk.ExclusiveLabels,
+			KeyID:           keyID,
+			Removable:       workerRemovable(wk, workerRemovalSilence, now),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {

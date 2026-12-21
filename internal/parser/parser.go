@@ -1799,6 +1799,9 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 	if err := checkImagePlacement(graph); err != nil {
 		return nil, err
 	}
+	if err := checkLabelsPlacement(graph); err != nil {
+		return nil, err
+	}
 	if err := checkResourceDataPlacement(graph, graph.Namespaces, false); err != nil {
 		return nil, err
 	}
@@ -1937,6 +1940,14 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 		if ms.Hints != nil && ms.Hints.GPUMemoryMB > 0 && ms.Hints.Service == nil {
 			return nil, fmt.Errorf("step %s: %w: gowe:Execution.gpu_memory is only valid on a gowe:Service tool", stepID, ErrInvalidExecutionHint)
 		}
+		// Labels (the step's, else the tool's) need the worker executor and
+		// are not for a service.
+		if err := checkLabelsExecutor(ms.Hints); err != nil {
+			return nil, fmt.Errorf("step %s: %w", stepID, err)
+		}
+		if ms.Hints != nil && ms.Hints.Labels != "" && ms.Hints.Service != nil {
+			return nil, fmt.Errorf("step %s: %w", stepID, labelsErr("is declared for a gowe:Service; a service takes no labels"))
+		}
 
 		// Compute DependsOn from source references.
 		ms.DependsOn = computeDependsOn(ms.In, inputIDs)
@@ -2017,6 +2028,12 @@ func convertTool(ct *cwl.CommandLineTool, namespaces map[string]string) (*model.
 	hints, err := extractStepHintsNS(ct.Hints, ct.Requirements, namespaces)
 	if err != nil {
 		return nil, fmt.Errorf("tool %s: %w", ct.ID, err)
+	}
+	if err := checkLabelsExecutor(hints); err != nil {
+		return nil, fmt.Errorf("tool %s: %w", ct.ID, err)
+	}
+	if hints != nil && hints.Labels != "" && hints.Service != nil {
+		return nil, fmt.Errorf("tool %s: %w", ct.ID, labelsErr("is declared on a gowe:Service; a service takes no labels"))
 	}
 	if hints != nil && hints.Service != nil {
 		if err := model.CheckServicePortInput(t, hints.Service); err != nil {
@@ -2405,7 +2422,7 @@ func rejectExecutionUnderRequirements(where string, requirements map[string]any)
 //     request the user's token.
 //   - DockerImage: the tool wins when both set one (the blessing covers the
 //     tool's image; a step must not swap it).
-//   - ExecutorType, WorkerGroup, BVBRCAppID, RequiresGPU,
+//   - ExecutorType, WorkerGroup, Labels, BVBRCAppID, RequiresGPU,
 //     RequiredDatasets and the #260 secret opt-ins: the step wins when it
 //     sets them, otherwise the tool's value stands.
 //   - GPUs: the larger count (a step's plain gpu: true must not lower a
@@ -2438,6 +2455,9 @@ func mergeStepHints(tool, step *model.StepHints) *model.StepHints {
 	}
 	if step.WorkerGroup != "" {
 		out.WorkerGroup = step.WorkerGroup
+	}
+	if step.Labels != "" {
+		out.Labels = step.Labels
 	}
 	if step.RequiresGPU {
 		out.RequiresGPU = true
@@ -2533,6 +2553,11 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 			h.InjectSecrets = true
 		}
 	}
+	labels, _, err := executionLabels(hints)
+	if err != nil {
+		return nil, err
+	}
+	h.Labels = labels
 
 	image, err := checkContainerImages(hints, requirements)
 	if err != nil {
@@ -2609,7 +2634,7 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 		return nil, err
 	}
 
-	if h.BVBRCAppID == "" && h.ExecutorType == "" && h.DockerImage == "" && h.WorkerGroup == "" &&
+	if h.BVBRCAppID == "" && h.ExecutorType == "" && h.DockerImage == "" && h.WorkerGroup == "" && h.Labels == "" &&
 		len(h.RequiredDatasets) == 0 && len(h.SecretEnv) == 0 && !h.InjectSecrets && !h.InjectBVBRCToken &&
 		!h.RequiresGPU && h.GPUs == 0 && h.GPUMemoryMB == 0 && h.Service == nil {
 		return nil, nil

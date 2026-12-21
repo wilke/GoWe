@@ -3056,6 +3056,7 @@ var templates = map[string]string{
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Executor</th>
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Worker</th>
                     <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Waited / Running</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Wait reason</th>
                     <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Status</th>
                 </tr>
             </thead>
@@ -3073,6 +3074,7 @@ var templates = map[string]string{
                     <td class="px-4 py-3 text-xs text-gray-500">{{.ExecutorType}}</td>
                     <td class="px-4 py-3 text-xs text-gray-500">{{.WorkerName}}</td>
                     <td class="px-4 py-3 text-xs text-gray-500" title="created {{formatTime .CreatedAt}}">{{if eq .State.String "RUNNING"}}running {{else}}waiting {{end}}{{.Age}}</td>
+                    <td class="px-4 py-3 text-xs text-yellow-800">{{.WaitReason}}</td>
                     <td class="px-4 py-3 text-right">
                         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium
                             {{if eq (stateColor .State.String) "blue"}}bg-blue-100 text-blue-800{{end}}

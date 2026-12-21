@@ -84,10 +84,14 @@ type StepInput struct {
 
 // StepHints holds GoWe-specific hints extracted from a CWL step.
 type StepHints struct {
-	BVBRCAppID       string               `json:"bvbrc_app_id,omitempty"`
-	ExecutorType     ExecutorType         `json:"executor,omitempty"`
-	DockerImage      string               `json:"docker_image,omitempty"`
-	WorkerGroup      string               `json:"worker_group,omitempty"`
+	BVBRCAppID   string       `json:"bvbrc_app_id,omitempty"`
+	ExecutorType ExecutorType `json:"executor,omitempty"`
+	DockerImage  string       `json:"docker_image,omitempty"`
+	WorkerGroup  string       `json:"worker_group,omitempty"`
+	// Labels are the worker labels the step's tasks require
+	// (gowe:Execution.labels), in canonical form (CanonicalLabels); "" =
+	// none. The step's list replaces the tool's as a whole.
+	Labels           string               `json:"labels,omitempty"`
 	RequiresGPU      bool                 `json:"requires_gpu,omitempty"`
 	InjectBVBRCToken bool                 `json:"inject_bvbrc_token,omitempty"`
 	RequiredDatasets []DatasetRequirement `json:"required_datasets,omitempty"`
