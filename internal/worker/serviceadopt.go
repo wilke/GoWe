@@ -696,9 +696,10 @@ func (w *Worker) adoptService(ctx context.Context, ts *taskSlots, as model.Assig
 		return fmt.Errorf("its state file cannot be rewritten for this worker process: %w", err)
 	}
 
-	// A Shock image's cached file: its use again (no Shock request, no
-	// fetch), held until the service ends; its pin keeps it meanwhile anyway.
-	image := w.adoptServiceImage(ctx, task.ID, st.ImagePath)
+	// A Shock image's and the fetch datasets' cached files: their uses again
+	// (no Shock request, no fetch), held until the service ends; their pins
+	// keep them meanwhile anyway.
+	image := w.adoptServiceArtifacts(ctx, task.ID, st.ImagePath, st.ArtifactPaths)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	w.active.add(task.ID, cancel)
@@ -775,7 +776,7 @@ func (w *Worker) superviseAdopted(ctx context.Context, cancel context.CancelFunc
 		if !abandoned {
 			h.Stop()
 			if !h.stuck.Load() {
-				w.unpinServiceImage(st.ImagePath, task.ID)
+				w.unpinServiceArtifacts(task.ID, append([]string{st.ImagePath}, st.ArtifactPaths...)...)
 				if err := removeServiceState(w.svcStateDir, task.ID); err != nil {
 					w.logger.Warn("service state file not removed", "task_id", task.ID, "error", err)
 				}

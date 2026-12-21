@@ -26,13 +26,16 @@ import (
 )
 
 // Artifact cache (--artifact-cache-dir): container images stored as Shock
-// nodes (RuntimeHints.Image), fetched once per host and kept for later tasks
+// nodes (RuntimeHints.Image) and fetch datasets (SquashFS files, mode fetch
+// of gowe:ResourceData), fetched once per host and kept for later tasks
 // within a size limit. One host only: the locks are flock(2) locks, which a
-// start-up probe checks (openArtifactCache).
+// start-up probe checks (openArtifactCache). Every artifact is stored the
+// same way, by its sha256, whatever it is used as (the same bytes used as an
+// image by one task and as a dataset by another are one entry).
 //
 // Layout, below the cache dir (0700, owned by the worker's user):
 //
-//	<sha256>/image.sif        the image, 0444 once verified
+//	<sha256>/image.sif        the artifact (image or dataset), 0444 once verified
 //	<sha256>/image.md5        the MD5 of the downloaded bytes (hex), 0444
 //	<sha256>/.used            its mtime is the entry's last use
 //	<sha256>/.part-<hex>      a download in progress (preallocated)
@@ -386,43 +389,116 @@ func (c *artifactCache) imagePath(sha string) string {
 	return filepath.Join(c.dir, sha, artifactImageName)
 }
 
+// squashFSMagic is the first four bytes of a SquashFS image.
+const squashFSMagic = "hsqs"
+
+// checkSquashFS checks that the cached file of the entry sha (held by the
+// caller's use) starts with the SquashFS magic, read again on every use; a
+// file that does not stays (it is what the node holds).
+func (c *artifactCache) checkSquashFS(sha string) error {
+	d, err := c.openDir(sha)
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	defer d.Close()
+	f, err := openAt(d, artifactImageName, unix.O_RDONLY, 0)
+	if err != nil {
+		return fmt.Errorf("artifact cache: %w", err)
+	}
+	defer f.Close()
+	var b [len(squashFSMagic)]byte
+	if _, err := io.ReadFull(f, b[:]); err != nil || string(b[:]) != squashFSMagic {
+		return errors.New("the file is not a SquashFS image (it does not start with the SquashFS magic)")
+	}
+	return nil
+}
+
 // artifactAuthError is a use refused by Shock or by the node's metadata
 // (final: retrying with the same credential would not help).
 type artifactAuthError struct{ msg string }
 
 func (e *artifactAuthError) Error() string { return e.msg }
 
-// imageShockRefusal is the artifactAuthError for a Shock answer with status st
+// artifactSpec is one artifact a task uses from the cache: a container image
+// (RuntimeHints.Image) or a fetch dataset. Every artifact is stored the same
+// way (<sha>/image.sif); Label names it in messages ("container image",
+// "dataset <id>").
+type artifactSpec struct {
+	Host      string
+	NodeID    string
+	SHA256    string
+	SizeBytes int64 // 0 = not declared
+	Label     string
+}
+
+// imageArtifact is the artifactSpec of a Shock container image.
+func imageArtifact(spec *model.ImageSpec) artifactSpec {
+	return artifactSpec{Host: spec.Host, NodeID: spec.NodeID, SHA256: spec.SHA256, SizeBytes: spec.SizeBytes, Label: "container image"}
+}
+
+// datasetArtifact is the artifactSpec of a fetch dataset.
+func datasetArtifact(ds model.DatasetRequirement) artifactSpec {
+	return artifactSpec{Host: ds.Host, NodeID: ds.NodeID, SHA256: ds.SHA256, SizeBytes: ds.SizeBytes, Label: fmt.Sprintf("dataset %q", ds.ID)}
+}
+
+// artifactShockRefusal is the artifactAuthError for a Shock answer with status st
 // (401, 403, 404) to what (reading the node, the download); nil otherwise.
-func imageShockRefusal(spec *model.ImageSpec, what string, st int, err error) error {
+func artifactShockRefusal(spec artifactSpec, what string, st int, err error) error {
 	switch st {
 	case 401, 403:
-		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: Shock refused the task's credential for %s (HTTP %d): %v", spec.NodeID, spec.Host, what, st, err)}
+		return &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s: Shock refused the task's credential for %s (HTTP %d): %v", spec.Label, spec.NodeID, spec.Host, what, st, err)}
 	case 404:
-		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: not found, or not readable with the task's credential (%s, HTTP 404): %v", spec.NodeID, spec.Host, what, err)}
+		return &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s: not found, or not readable with the task's credential (%s, HTTP 404): %v", spec.Label, spec.NodeID, spec.Host, what, err)}
 	}
 	return nil
 }
 
-// use returns the cached image of spec for one task, holding its shared use
-// lock until the returned use is released. On every use, a hit included,
-// the node is read with src (the task's credential, bound to the image's
-// host): Shock must answer 200 with the node's size equal to the tool's
-// size_bytes (when given) and to the entry, and the node's sha256 equal to
-// the expected one, or (without a sha256 on the node) its md5 equal to the
-// MD5 recorded at the entry's download. A node with neither checksum costs a
-// full download (the task's own read of the bytes, verified in a temporary
-// file and dropped). A missing, wrong or changed entry is downloaded
-// (verified) after making room; that download is the task's proof of access.
-// Shock not reachable: refused (fail closed).
-func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src artifactSource) (_ *artifactUse, retErr error) {
-	if spec == nil || !artifactSHAPattern.MatchString(spec.SHA256) {
-		return nil, errors.New("artifact cache: invalid image sha256")
+// authorise reads the node of spec with src (the task's credential, bound to
+// its host) and checks it: Shock answers 200, the node's size is not
+// negative and equals the declared size_bytes (when given), and its sha256
+// (when Shock records one) is the expected one. Shock not reachable:
+// refused (fail closed).
+func (c *artifactCache) authorise(ctx context.Context, spec artifactSpec, src artifactSource) (*staging.ShockNode, error) {
+	node, err := src.GetNodeRetry(ctx, spec.Host, spec.NodeID, staging.StageOptions{})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if r := artifactShockRefusal(spec, "reading the node", staging.ShockHTTPStatus(err), err); r != nil {
+			return nil, r
+		}
+		return nil, fmt.Errorf("%s node %s on %s: cannot read the node to authorise the %s (not started): %w", spec.Label, spec.NodeID, spec.Host, spec.Label, err)
+	}
+	size := node.File.Size
+	if size < 0 {
+		return nil, &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s reports a negative size", spec.Label, spec.NodeID, spec.Host)}
+	}
+	if spec.SizeBytes > 0 && size != spec.SizeBytes {
+		return nil, &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s holds %d bytes; the tool's size_bytes is %d", spec.Label, spec.NodeID, spec.Host, size, spec.SizeBytes)}
+	}
+	if nodeSHA := strings.ToLower(node.File.Checksum["sha256"]); nodeSHA != "" && nodeSHA != spec.SHA256 {
+		return nil, &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s does not hold the expected sha256 %s", spec.Label, spec.NodeID, spec.Host, spec.SHA256)}
+	}
+	return node, nil
+}
+
+// use returns the cached artifact of spec for one task, holding its shared
+// use lock until the returned use is released. On every use, a hit
+// included, the node is read with src and checked (authorise), and the
+// entry must match the node's sha256, or (without a sha256 on the node) its
+// md5 must equal the MD5 recorded at the entry's download. A node with
+// neither checksum costs a full download (the task's own read of the bytes,
+// verified in a temporary file and dropped). A missing, wrong or changed
+// entry is downloaded (verified) after making room; that download is the
+// task's proof of access.
+func (c *artifactCache) use(ctx context.Context, spec artifactSpec, src artifactSource) (_ *artifactUse, retErr error) {
+	if !artifactSHAPattern.MatchString(spec.SHA256) {
+		return nil, fmt.Errorf("artifact cache: invalid %s sha256", spec.Label)
 	}
 	sha := spec.SHA256
 	useLock, err := c.lockWait(ctx, c.lockPath(sha+".use"), syscall.LOCK_SH)
 	if err != nil {
-		return nil, fmt.Errorf("artifact cache: lock image %s: %w", sha, err)
+		return nil, fmt.Errorf("artifact cache: lock %s %s: %w", spec.Label, sha, err)
 	}
 	defer func() {
 		if retErr != nil {
@@ -430,28 +506,13 @@ func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src arti
 		}
 	}()
 
-	node, err := src.GetNodeRetry(ctx, spec.Host, spec.NodeID, staging.StageOptions{})
+	node, err := c.authorise(ctx, spec, src)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if r := imageShockRefusal(spec, "reading the node", staging.ShockHTTPStatus(err), err); r != nil {
-			return nil, r
-		}
-		return nil, fmt.Errorf("image node %s on %s: cannot read the node to authorise the image (not started): %w", spec.NodeID, spec.Host, err)
+		return nil, err
 	}
 	size := node.File.Size
-	if size < 0 {
-		return nil, &artifactAuthError{msg: fmt.Sprintf("image node %s on %s reports a negative size", spec.NodeID, spec.Host)}
-	}
-	if spec.SizeBytes > 0 && size != spec.SizeBytes {
-		return nil, &artifactAuthError{msg: fmt.Sprintf("image node %s on %s holds %d bytes; the tool's gowe:Image.size_bytes is %d", spec.NodeID, spec.Host, size, spec.SizeBytes)}
-	}
 	nodeSHA := strings.ToLower(node.File.Checksum["sha256"])
 	nodeMD5 := strings.ToLower(node.File.Checksum["md5"])
-	if nodeSHA != "" && nodeSHA != sha {
-		return nil, &artifactAuthError{msg: fmt.Sprintf("image node %s on %s does not hold the expected sha256 %s", spec.NodeID, spec.Host, sha)}
-	}
 
 	path := c.imagePath(sha)
 	for attempt := 0; ; attempt++ {
@@ -476,11 +537,11 @@ func (c *artifactCache) use(ctx context.Context, spec *model.ImageSpec, src arti
 			return &artifactUse{path: path, sha: sha, lock: useLock}, nil
 		}
 		if attempt >= 2 {
-			return nil, fmt.Errorf("artifact cache: image %s keeps changing while it is checked", sha)
+			return nil, fmt.Errorf("artifact cache: %s %s keeps changing while it is checked", spec.Label, sha)
 		}
 		fetchLock, err := c.lockWait(ctx, c.lockPath(sha+".fetch"), syscall.LOCK_EX)
 		if err != nil {
-			return nil, fmt.Errorf("artifact cache: lock image %s for download: %w", sha, err)
+			return nil, fmt.Errorf("artifact cache: lock %s %s for download: %w", spec.Label, sha, err)
 		}
 		// Another task may have placed or replaced the entry meanwhile: look
 		// again (under the use lock only).
@@ -600,24 +661,24 @@ func (c *artifactCache) readMD5(sha string) string {
 }
 
 // fetchError turns a failed FetchVerified into the use's error.
-func (c *artifactCache) fetchError(ctx context.Context, spec *model.ImageSpec, err error) error {
+func (c *artifactCache) fetchError(ctx context.Context, spec artifactSpec, err error) error {
 	if errors.Is(err, staging.ErrShockChecksumMismatch) {
-		return &artifactAuthError{msg: fmt.Sprintf("image node %s on %s: the downloaded file does not have the expected sha256 %s", spec.NodeID, spec.Host, spec.SHA256)}
+		return &artifactAuthError{msg: fmt.Sprintf("%s node %s on %s: the downloaded file does not have the expected sha256 %s", spec.Label, spec.NodeID, spec.Host, spec.SHA256)}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if r := imageShockRefusal(spec, "the download", staging.ShockHTTPStatus(err), err); r != nil {
+	if r := artifactShockRefusal(spec, "the download", staging.ShockHTTPStatus(err), err); r != nil {
 		return r
 	}
-	return fmt.Errorf("image node %s on %s: download: %w", spec.NodeID, spec.Host, err)
+	return fmt.Errorf("%s node %s on %s: download: %w", spec.Label, spec.NodeID, spec.Host, err)
 }
 
 // download fetches spec's image (size bytes) into its entry with src:
 // room is made and the temporary file preallocated under the cache lock,
 // then the verified fetch runs, then the file is made read-only and renamed
 // into place. Called with the entry's fetch lock held.
-func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource) error {
+func (c *artifactCache) download(ctx context.Context, spec artifactSpec, size int64, src artifactSource) error {
 	sha := spec.SHA256
 	part, entry, err := c.reserve(ctx, sha, size)
 	if err != nil {
@@ -649,7 +710,7 @@ func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, siz
 	}
 	path := c.imagePath(sha)
 	c.digests.remember(path, sha)
-	c.logger.Info("image fetched into the artifact cache", "sha256", sha, "node_id", spec.NodeID, "host", spec.Host, "bytes", got.Size)
+	c.logger.Info("artifact fetched into the artifact cache", "artifact", spec.Label, "sha256", sha, "node_id", spec.NodeID, "host", spec.Host, "bytes", got.Size)
 	return nil
 }
 
@@ -661,10 +722,10 @@ func (c *artifactCache) download(ctx context.Context, spec *model.ImageSpec, siz
 // the use lock the caller holds), and one starts only when the file system
 // keeps --artifact-cache-min-free after it (checked and the file
 // preallocated under the cache lock, so concurrent fetches see it).
-func (c *artifactCache) verifyAccess(ctx context.Context, spec *model.ImageSpec, size int64, src artifactSource) error {
+func (c *artifactCache) verifyAccess(ctx context.Context, spec artifactSpec, size int64, src artifactSource) error {
 	fetchLock, err := c.lockWait(ctx, c.lockPath(spec.SHA256+".fetch"), syscall.LOCK_EX)
 	if err != nil {
-		return fmt.Errorf("artifact cache: lock image %s for verification: %w", spec.SHA256, err)
+		return fmt.Errorf("artifact cache: lock artifact %s for verification: %w", spec.SHA256, err)
 	}
 	defer unlockFile(fetchLock)
 	entry, err := c.openDir(spec.SHA256)
@@ -879,7 +940,7 @@ func (c *artifactCache) scan() ([]cacheEntry, error) {
 // names the limits and the entries in use.
 func (c *artifactCache) evictLocked(need int64, keep string) error {
 	if need > 0 && c.maxBytes > 0 && need > c.maxBytes {
-		return fmt.Errorf("artifact cache %s: an image of %d bytes is larger than the cache's limit of %d bytes (--artifact-cache-size); nothing was removed", c.dir, need, c.maxBytes)
+		return fmt.Errorf("artifact cache %s: an artifact of %d bytes is larger than the cache's limit of %d bytes (--artifact-cache-size); nothing was removed", c.dir, need, c.maxBytes)
 	}
 	entries, err := c.scan()
 	if err != nil {
@@ -933,7 +994,7 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 		}
 	}
 	if need > 0 && !fits(planTotal, planFree) {
-		msg := fmt.Sprintf("artifact cache %s cannot make room for an image of %d bytes (nothing was removed)", c.dir, need)
+		msg := fmt.Sprintf("artifact cache %s cannot make room for an artifact of %d bytes (nothing was removed)", c.dir, need)
 		if c.maxBytes > 0 {
 			msg += fmt.Sprintf("; limit %d bytes (--artifact-cache-size), %d in use by entries", c.maxBytes, total)
 		}
@@ -956,7 +1017,7 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 		c.logger.Info("artifact cache entry removed", "sha256", p.e.sha, "bytes", p.e.bytes, "last_used", p.e.lastUsed.UTC().Format(time.RFC3339), "expired", p.expired)
 	}
 	if need > 0 && !fits(total, free) {
-		return fmt.Errorf("artifact cache %s cannot make room for an image of %d bytes: an entry could not be removed completely", c.dir, need)
+		return fmt.Errorf("artifact cache %s cannot make room for an artifact of %d bytes: an entry could not be removed completely", c.dir, need)
 	}
 	return nil
 }

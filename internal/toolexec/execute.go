@@ -773,6 +773,18 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 		return nil, fmt.Errorf("stage inputs: %w", err)
 	}
 
+	// Fetched datasets: checked against every other mount of the container
+	// before the argv is built.
+	if len(opts.ImageMounts) > 0 {
+		containerHome := "/var/spool/cwl"
+		if dockerOutputDir != "" {
+			containerHome = dockerOutputDir
+		}
+		if err := checkImageMounts(opts, containerHome, CollectInputMounts(inputs)); err != nil {
+			return nil, err
+		}
+	}
+
 	// Build Apptainer command.
 	// Use "exec" by default. Switch to "run" when the command relies on the
 	// Docker ENTRYPOINT (detected by the first command element being a flag
@@ -868,6 +880,15 @@ func (e *Executor) executeInApptainer(ctx context.Context, opts *Options) (*Resu
 		mountArgs, err := apptainerMount(ResolveSymlinks(eb.HostPath), eb.ContainerPath, "")
 		if err != nil {
 			return nil, fmt.Errorf("extra bind: %w", err)
+		}
+		apptainerArgs = append(apptainerArgs, mountArgs...)
+	}
+
+	// Fetched datasets (SquashFS files of the artifact cache), read-only.
+	for _, im := range opts.ImageMounts {
+		mountArgs, err := apptainerMount(im.Source, im.Destination, "image-src="+im.ImageSrc+",ro")
+		if err != nil {
+			return nil, fmt.Errorf("fetched dataset mount: %w", err)
 		}
 		apptainerArgs = append(apptainerArgs, mountArgs...)
 	}
@@ -1164,6 +1185,71 @@ func checkMountPaths(src, dst string) error {
 		return fmt.Errorf("mount target: %w", err)
 	}
 	return nil
+}
+
+// checkImageMounts checks opts.ImageMounts before the Apptainer argv is
+// built: every value fits the --mount syntax, every Source is a file of the
+// artifact cache (strictly below a DenyRoots entry of opts.InputRoots: the
+// only path below one a container may get, set by the worker alone), and no
+// Destination is equal to, an ancestor of or a descendant of the container
+// home (/var/spool/cwl), the output directory (containerHome), /tmp, an
+// input mount (inputMounts' container paths), an InitialWorkDirRequirement
+// mount, an extra bind or another fetched dataset.
+func checkImageMounts(opts *Options, containerHome string, inputMounts map[string]string) error {
+	if len(opts.ImageMounts) == 0 {
+		return nil
+	}
+	_, deny := splitRoots(opts.InputRoots)
+	type mount struct{ what, path string }
+	others := []mount{{"the container home", "/var/spool/cwl"}, {"the output directory", containerHome}, {"the container's", "/tmp"}}
+	for p := range inputMounts {
+		others = append(others, mount{"the input mount", p})
+	}
+	for _, m := range opts.ContainerMounts {
+		others = append(others, mount{"the InitialWorkDirRequirement mount", m.ContainerPath})
+	}
+	for _, eb := range opts.ExtraBinds {
+		others = append(others, mount{"the extra bind", eb.ContainerPath})
+	}
+	nested := func(a, b string) bool { return pathWithinDir(a, b) || pathWithinDir(b, a) }
+	for i, im := range opts.ImageMounts {
+		if err := checkMountPaths(im.Source, im.Destination); err != nil {
+			return fmt.Errorf("fetched dataset mount: %w", err)
+		}
+		if err := runtimearg.MountValue(im.ImageSrc); err != nil {
+			return fmt.Errorf("fetched dataset mount: image-src: %w", err)
+		}
+		if !filepath.IsAbs(im.Source) || filepath.Clean(im.Source) != im.Source || !strictlyBelow(im.Source, deny) {
+			return fmt.Errorf("fetched dataset mount: %s is not a file of the worker's artifact cache", im.Source)
+		}
+		for _, o := range others {
+			if nested(im.Destination, o.path) {
+				return fmt.Errorf("fetched dataset at %s conflicts with %s %s: a dataset path may not be equal to, above or below another mount of the container", im.Destination, o.what, o.path)
+			}
+		}
+		for _, o := range opts.ImageMounts[:i] {
+			if nested(im.Destination, o.Destination) {
+				return fmt.Errorf("fetched dataset at %s conflicts with the fetched dataset at %s: a dataset path may not be equal to, above or below another mount of the container", im.Destination, o.Destination)
+			}
+		}
+	}
+	return nil
+}
+
+// pathWithinDir reports whether p is dir or lies below it (lexically).
+func pathWithinDir(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+// strictlyBelow reports whether p lies below (not at) one of roots.
+func strictlyBelow(p string, roots []string) bool {
+	for _, r := range roots {
+		if rel, err := filepath.Rel(r, p); err == nil && rel != "." && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
 }
 
 // apptainerEnvArgs returns "--env" arguments for kv entries ("NAME=value"),

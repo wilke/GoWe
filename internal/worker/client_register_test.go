@@ -169,17 +169,22 @@ func TestRegister_NoEchoDisablesSharing(t *testing.T) {
 	}
 }
 
-// artifact_fetch and shock_hosts are sent only when set; the worker does not
-// set them yet (no fetch exists), so a default registration has neither.
+// artifact_fetch and shock_hosts are sent only when set, and
+// artifact_formats only with artifact_fetch; a default registration has
+// none of them.
 func TestClientRegister_ArtifactFetch(t *testing.T) {
+	formats := []string{model.ArtifactFormatSIF, model.ArtifactFormatSquashFS}
 	tests := []struct {
-		name      string
-		opts      RegisterOptions
-		wantFetch any
-		wantHosts any
+		name        string
+		opts        RegisterOptions
+		wantFetch   any
+		wantHosts   any
+		wantFormats any
 	}{
-		{"unset", RegisterOptions{}, nil, nil},
-		{"set", RegisterOptions{ArtifactFetch: true, ShockHosts: []string{"shock.example.org"}}, true, []any{"shock.example.org"}},
+		{"unset", RegisterOptions{}, nil, nil, nil},
+		{"set", RegisterOptions{ArtifactFetch: true, ShockHosts: []string{"shock.example.org"}}, true, []any{"shock.example.org"}, nil},
+		{"with formats", RegisterOptions{ArtifactFetch: true, ShockHosts: []string{"shock.example.org"}, ArtifactFormats: formats}, true, []any{"shock.example.org"}, []any{"sif", "squashfs"}},
+		{"formats without fetch", RegisterOptions{ArtifactFormats: formats}, nil, nil, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -202,6 +207,9 @@ func TestClientRegister_ArtifactFetch(t *testing.T) {
 			}
 			if got := body["shock_hosts"]; !reflect.DeepEqual(got, tt.wantHosts) {
 				t.Errorf("shock_hosts = %v, want %v", got, tt.wantHosts)
+			}
+			if got := body["artifact_formats"]; !reflect.DeepEqual(got, tt.wantFormats) {
+				t.Errorf("artifact_formats = %v, want %v", got, tt.wantFormats)
 			}
 		})
 	}

@@ -75,6 +75,16 @@ type ExtraBind struct {
 	ContainerPath string
 }
 
+// ImageMount is a read-only mount of a directory inside an image file (a
+// fetched SquashFS dataset): Apptainer mounts the directory ImageSrc of the
+// image Source at Destination. Source is a file of the worker's artifact
+// cache, set by the worker alone.
+type ImageMount struct {
+	Source      string
+	Destination string
+	ImageSrc    string
+}
+
 // Options configures a tool execution.
 type Options struct {
 	// Tool is the CWL CommandLineTool to execute.
@@ -165,6 +175,13 @@ type Options struct {
 	// ExtraBinds are additional bind mounts injected into containers.
 	// Used for pre-staged reference datasets and admin-specified paths.
 	ExtraBinds []ExtraBind
+
+	// ImageMounts are the task's fetched datasets, mounted read-only after
+	// the ExtraBinds (Apptainer only: any other mode refuses them). Each
+	// Source must lie in the artifact cache (a DenyRoots entry of
+	// InputRoots), the one place no job input may name; no Destination may
+	// be equal to, above or below another mount of the container.
+	ImageMounts []ImageMount
 
 	// InputRoots, when set (NewInputRoots), confines the input files and
 	// directories bind-mounted into a container: each must pass
@@ -265,6 +282,9 @@ func (e *Executor) Execute(ctx context.Context, opts *Options) (*Result, error) 
 	}
 	if opts.Service != nil && opts.Mode != ModeApptainer {
 		return nil, fmt.Errorf("a service runs only in an Apptainer container")
+	}
+	if len(opts.ImageMounts) > 0 && opts.Mode != ModeApptainer {
+		return nil, fmt.Errorf("a fetched dataset is mounted only by Apptainer")
 	}
 	var res *Result
 	var err error
