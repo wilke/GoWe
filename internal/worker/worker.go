@@ -811,11 +811,13 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
 	regOpts.HostTools = w.allowHostTools
-	// Advertised last: only a worker that can fetch container images from
-	// Shock (Apptainer, a usable artifact cache, --shock-host) gets them.
+	// Advertised last: only a worker that can fetch container images and
+	// SquashFS datasets from Shock (Apptainer, a usable artifact cache,
+	// --shock-host) gets them.
 	regOpts.ArtifactFetch = w.artifactFetch
 	if w.artifactFetch {
 		regOpts.ShockHosts = w.artifactHosts
+		regOpts.ArtifactFormats = []string{model.ArtifactFormatSIF, model.ArtifactFormatSquashFS}
 	}
 	if w.keepServices {
 		// An incarnation, and the row of the earlier process to take up.
@@ -1261,10 +1263,10 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
-	// A container image stored as a Shock node: the image the tool declares
-	// must be the one the scheduler routed, and this worker must be able to
-	// fetch and run it (artifactimage.go).
-	if err := w.shockImageRefusal(task); err != nil {
+	// A container image stored as a Shock node and fetch datasets: those the
+	// tool declares must be the ones the scheduler routed, and this worker
+	// must be able to fetch and run or mount them (artifactimage.go).
+	if err := w.shockArtifactRefusal(task); err != nil {
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}
@@ -1811,22 +1813,23 @@ func (w *Worker) handleExecCancellation(runCtx context.Context, task *model.Task
 func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskDir string, gpu GPUConfig, releaseGPU func()) error {
 	w.logger.Debug("executing with cwltool", "task_id", task.ID, "has_tool", true)
 
-	// A container image stored as a Shock node is fetched (or found in the
-	// artifact cache and authorised) before anything is staged; the task
-	// holds its use until the tool has exited.
-	var image *artifactUse
-	if hasTaskShockImage(task) {
+	// A container image stored as a Shock node and the fetch datasets are
+	// fetched (or found in the artifact cache and authorised) before
+	// anything is staged; the task holds their uses until the tool has
+	// exited.
+	var artifacts *artifactSet
+	if hasTaskShockArtifacts(task) {
 		var err error
-		if image, err = w.fetchTaskImage(ctx, task); err != nil {
+		if artifacts, err = w.fetchTaskArtifacts(ctx, task); err != nil {
 			if ctx.Err() != nil {
 				if handled, cerr := w.handleExecCancellation(ctx, task); handled {
 					return cerr
 				}
 			}
-			w.logger.Warn("task not started: container image", "task_id", task.ID, "error", err)
+			w.logger.Warn("task not started: container image or fetch dataset", "task_id", task.ID, "error", err)
 			return w.reportFailure(ctx, task, err)
 		}
-		defer image.release()
+		defer artifacts.release()
 	}
 
 	prep, err := w.prepareCWLJob(ctx, task, taskDir, gpu)
@@ -1845,17 +1848,18 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	stageToken, tokenMask, stageInMs := prep.stageToken, prep.tokenMask, prep.stageInMs
 	storageCred := prep.storageCred
 	prep = nil
-	if image != nil {
+	if artifacts != nil && artifacts.image != nil {
 		// The cached file, never the shock:// reference.
 		cfg.ContainerRuntime = "apptainer"
-		cfg.ResolvedImage = image.path
+		cfg.ResolvedImage = artifacts.image.path
 		cfg.ResolvedImageCached = true
 	}
+	cfg.ImageMounts = artifacts.imageMounts()
 
 	// Execute the tool.
 	result, err := cwltool.ExecuteTool(ctx, cfg, tool, job, taskDir)
 	releaseGPU()
-	image.release()
+	artifacts.release()
 
 	// Build the redaction mask now, then drop the config's references to the
 	// secret maps. Go strings cannot be zeroed; this releases the last

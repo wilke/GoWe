@@ -196,7 +196,7 @@ scheduler re-derives the entries from the final merged tool, requires them equal
 registered tool's, appends them to `RuntimeHints.RequiredDatasets` and sets
 `RuntimeHints.ArtifactHost` and `NeedsSquashFS`; such a task is pinned to the `worker`
 executor like a Shock image and checked out only by a worker that also reports `squashfs` in
-`artifact_formats` (§8.3). No released worker does yet. See
+`artifact_formats` (§8.3), which mounts each read-only at its `path`. See
 [docs/cwl-hints.md](docs/cwl-hints.md#fetch-datasets-mode-fetch).
 
 ---
@@ -475,6 +475,22 @@ path. A task it cannot serve FAILS before launch. No other image path (an absolu
 `--image-dir` path, or a link's target, in the cache) and no job input, mount or output in
 the cache or containing it is accepted. A worker with another runtime keeps its cache but
 does not register `artifact_fetch`.
+
+Fetch datasets use the same cache, stored like an image (`<sha256>/image.sif`); a worker
+registering `artifact_fetch: true` also registers `artifact_formats: [sif, squashfs]`, never
+the formats without it. Before anything is staged the worker MUST re-derive the fetch
+datasets from the task's tool and find them equal (as a set) to the fetch entries of
+`RuntimeHints.RequiredDatasets` (a tool with fetch entries the hints lack FAILS: an older
+server routed it), and MUST take the image and the datasets in ascending sha256 order: every
+node read and checked first, the artifacts not yet cached refused together above
+`--artifact-cache-size`, then each used, every use released on any failure, each artifact
+with its own 2-hour deadline. A storage credential MUST be sent only to its `storage_host`
+(an artifact on another host is refused before any request); a service carrying one with a
+fetch dataset FAILS (for now). A dataset's cached file MUST start with the SquashFS magic and
+is mounted by Apptainer only (`--mount ...,image-src=<image_src>,ro`, source in the cache);
+a `path` equal to, above or below another mount of the container FAILS the task before
+launch. A service's state file lists the datasets' files (`artifact_paths`), each pinned
+while its process lives.
 
 A `gowe:Service` of a service identity fetches its Shock image with the submission's storage
 credential, its only use for one: a service workflow with a `storage_token` MUST be refused

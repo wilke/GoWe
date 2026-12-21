@@ -94,7 +94,11 @@ var (
 	// testHookBeforeServicePrepare runs right before prepareCWLJob (the
 	// stage-in) of a service, after its image step, with the task.
 	testHookBeforeServicePrepare func(task *model.Task)
-	// testHookAfterServiceImage runs right after a service's Shock image step
+	// testHookBeforeServiceArtifacts runs right before a service's artifact
+	// step (its image, local or from Shock, and its fetch datasets), with the
+	// task.
+	testHookBeforeServiceArtifacts func(task *model.Task)
+	// testHookAfterServiceImage runs right after a service's artifact step
 	// and the storage credential scrub, with the task and the step's error.
 	testHookAfterServiceImage func(task *model.Task, err error)
 	// testHookAbandonService, when it returns true at the worker's shutdown,
@@ -595,7 +599,7 @@ func (w *Worker) serviceImage(taskID string, tool *cwl.CommandLineTool) (digest,
 		return "", "", fmt.Errorf("service image: %w", err)
 	}
 	// Resolved once: not in the cache (a cached Shock image only through its
-	// Shock reference, fetchTaskImage) nor in a directory a task can write;
+	// Shock reference, fetchTaskArtifacts) nor in a directory a task can write;
 	// the real path is hashed and launched.
 	real, err := toolexec.ResolveLocalImage(path, ref, w.imageDir, w.inputRoots, w.writableDirs, w.imageRootIDs)
 	if err != nil {
@@ -624,9 +628,11 @@ func serviceRefusal(task *model.Task) error {
 	}
 	// A storage credential (a service identity's storage_token) only fetches
 	// the service's Shock container image on the credential's host; shockRefusal
-	// checks that host against --shock-host.
+	// checks that host against --shock-host. Not a fetch dataset (yet).
 	if taskStorageCredential(hints) != "" {
 		switch {
+		case len(hints.FetchDatasets()) > 0:
+			return errors.New("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock, not a fetch dataset (gowe:ResourceData mode: fetch)")
 		case hints.Image == nil:
 			return errors.New("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock, and its tool's image is not one")
 		case !staging.SameShockHost(hints.Image.Host, taskStorageCredentialHost(hints)):
@@ -702,36 +708,43 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	// The image is checked before the stage-in: prepareCWLJob parses the
 	// same task.Tool, so its image ref is this one, and a missing image
 	// should not cost staging large inputs first. A container image stored
-	// as a Shock node is fetched (or found in the artifact cache and
-	// authorised) here, with the task's credential, before the credential
-	// scrub below and before a port is reserved; the service holds its use
-	// for its whole life (a pin keeps it past this worker, see below).
+	// as a Shock node and the fetch datasets are fetched (or found in the
+	// artifact cache and authorised) here, with the task's credential,
+	// before the credential scrub below and before a port is reserved; the
+	// service holds their uses for its whole life (pins keep them past this
+	// worker, see below).
 	var imageSHA, resolvedImage string
-	var cached *artifactUse
+	var cached *artifactSet
 	// A storage credential (a service identity's storage_token, accepted by
-	// serviceRefusal only for a Shock image on its host) serves this image
-	// step only: dropped right after it, whatever its outcome, so the
+	// serviceRefusal only for a Shock image on its host) serves this
+	// artifact step only: dropped right after the whole step (a local image
+	// or a Shock one, and the datasets), whatever its outcome, so the
 	// stage-in, the tool, the state file and every report never see it. It
 	// stays in the redaction mask (storageMask) for the service's life.
+	if testHookBeforeServiceArtifacts != nil {
+		testHookBeforeServiceArtifacts(task)
+	}
 	storageMask := taskCredentialMask(task.RuntimeHints)
-	if hasTaskShockImage(task) {
-		cached, err = w.fetchTaskImage(ctx, task)
-		task.RuntimeHints.ScrubStorageCredential()
-		if testHookAfterServiceImage != nil {
-			testHookAfterServiceImage(task, err)
+	if !hasTaskShockImage(task) {
+		imageSHA, resolvedImage, err = w.serviceImage(task.ID, tool)
+	}
+	if err == nil && hasTaskShockArtifacts(task) {
+		cached, err = w.fetchTaskArtifacts(ctx, task)
+	}
+	task.RuntimeHints.ScrubStorageCredential()
+	if testHookAfterServiceImage != nil {
+		testHookAfterServiceImage(task, err)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return w.endServiceBeforeLaunch(ctx, task, err)
 		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return w.endServiceBeforeLaunch(ctx, task, err)
-			}
-			w.logger.Warn("service not started: container image", "task_id", task.ID, "error", err)
-			return w.reportFailure(ctx, task, err)
-		}
-		defer cached.release()
-		imageSHA, resolvedImage = cached.sha, cached.path
-	} else if imageSHA, resolvedImage, err = w.serviceImage(task.ID, tool); err != nil {
-		w.logger.Warn("service not started: image not found", "task_id", task.ID, "error", err)
+		w.logger.Warn("service not started: container image or fetch dataset", "task_id", task.ID, "error", err)
 		return w.reportFailure(ctx, task, err)
+	}
+	defer cached.release()
+	if cached != nil && cached.image != nil {
+		imageSHA, resolvedImage = cached.image.sha, cached.image.path
 	}
 
 	// The batch preparation: file literals, configuration, secrets (env
@@ -768,8 +781,9 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 
 	if resolvedImage != "" {
 		cfg.ResolvedImage = resolvedImage
-		cfg.ResolvedImageCached = cached != nil
+		cfg.ResolvedImageCached = cached != nil && cached.image != nil
 	}
+	cfg.ImageMounts = cached.imageMounts()
 	gpus := w.serviceGPUs(gpu, hold)
 	// The declared memory of a shared service (0: whole devices or none).
 	shareMB := hold.memMB()
@@ -869,8 +883,8 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	defer func() {
 		if !abandoned {
 			h.Stop()
-			if cached != nil {
-				w.unpinServiceImage(cached.path, task.ID)
+			for _, u := range cached.uses() {
+				w.unpinServiceArtifacts(task.ID, u.path)
 			}
 			if stateWritten {
 				if err := removeServiceState(w.svcStateDir, task.ID); err != nil {
@@ -898,9 +912,10 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		// The ledger devices this service holds (none: no GPU access).
 		info.gpuDevices = gpu.Devices
 	}
-	if cached != nil {
-		info.imagePath = cached.path
+	if cached != nil && cached.image != nil {
+		info.imagePath = cached.image.path
 	}
+	info.artifactPaths = cached.datasetPaths()
 	st, err := w.recordServiceState(task.ID, h.PID(), launched, h.Done(), info)
 	if err != nil {
 		if isClosed(h.Done()) {
@@ -911,11 +926,12 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	} else {
 		stateWritten = true
 		w.services.update(task.ID, func(e *serviceEntry) { e.stateFile = true })
-		// The cached image stays while the process lives, also when this
-		// worker leaves it running (--keep-services) and its use ends.
-		if cached != nil {
-			if err := w.artifacts.pin(cached.sha, task.ID, st.PID, st.StartTime); err != nil {
-				w.logger.Warn("service image not pinned in the artifact cache: if this worker leaves the service running, its image may be evicted", "task_id", task.ID, "error", err)
+		// The cached image and datasets stay while the process lives, also
+		// when this worker leaves it running (--keep-services) and their
+		// uses end.
+		for _, u := range cached.uses() {
+			if err := w.artifacts.pin(u.sha, task.ID, st.PID, st.StartTime); err != nil {
+				w.logger.Warn("service artifact not pinned in the artifact cache: if this worker leaves the service running, it may be evicted", "task_id", task.ID, "sha256", u.sha, "error", err)
 			}
 		}
 	}

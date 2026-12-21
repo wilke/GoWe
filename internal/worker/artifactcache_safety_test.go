@@ -27,7 +27,7 @@ func TestArtifactCache_NoChecksumDownloads(t *testing.T) {
 	shock.sums[a.NodeID] = map[string]string{}
 	src := artifactSourceFor(host)
 
-	u, err := c.use(context.Background(), a, src)
+	u, err := c.use(context.Background(), imageArtifact(a), src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,13 +35,13 @@ func TestArtifactCache_NoChecksumDownloads(t *testing.T) {
 	if _, d := shock.counts(); d != 1 {
 		t.Fatalf("cold miss downloads = %d, want 1", d)
 	}
-	ub, err := c.use(context.Background(), b, src)
+	ub, err := c.use(context.Background(), imageArtifact(b), src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ub.release()
 	// The cache is full now; the verification of a must not evict b.
-	u, err = c.use(context.Background(), a, src)
+	u, err = c.use(context.Background(), imageArtifact(a), src)
 	if err != nil {
 		t.Fatalf("verification use: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestArtifactCache_InfeasibleEvictsNothing(t *testing.T) {
 	t.Run("larger than the limit", func(t *testing.T) {
 		c, shock, host, specs := setup(t)
 		big := shock.addImage(host, 9, []byte(strings.Repeat("z", 3*size)))
-		_, err := c.use(context.Background(), big, artifactSourceFor(host))
+		_, err := c.use(context.Background(), imageArtifact(big), artifactSourceFor(host))
 		if err == nil || !strings.Contains(err.Error(), "larger than") {
 			t.Fatalf("err = %v", err)
 		}
@@ -87,14 +87,14 @@ func TestArtifactCache_InfeasibleEvictsNothing(t *testing.T) {
 	})
 	t.Run("not enough to remove", func(t *testing.T) {
 		c, shock, host, specs := setup(t)
-		held, err := c.use(context.Background(), specs[1], artifactSourceFor(host))
+		held, err := c.use(context.Background(), imageArtifact(specs[1]), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer held.release()
 		// Needs both entries gone; one is in use.
 		big := shock.addImage(host, 9, []byte(strings.Repeat("z", 2*size)))
-		_, err = c.use(context.Background(), big, artifactSourceFor(host))
+		_, err = c.use(context.Background(), imageArtifact(big), artifactSourceFor(host))
 		if err == nil || !strings.Contains(err.Error(), "nothing was removed") || !strings.Contains(err.Error(), specs[1].SHA256) {
 			t.Fatalf("err = %v", err)
 		}
@@ -120,7 +120,7 @@ func TestArtifactCache_RefusalWording(t *testing.T) {
 		spec := shock.addImage(host, 1, []byte("x"))
 		shock.status = tc.status
 		c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
-		_, err := c.use(context.Background(), spec, artifactSourceFor(host))
+		_, err := c.use(context.Background(), imageArtifact(spec), artifactSourceFor(host))
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.not) {
 			t.Errorf("HTTP %d: err = %v, want %q and not %q", tc.status, err, tc.want, tc.not)
 		}
@@ -162,7 +162,7 @@ func TestArtifactCache_PlantedLinks(t *testing.T) {
 	t.Run("pins directory of an entry is a link", func(t *testing.T) {
 		c, shock, host := setup(t)
 		a := shock.addImage(host, 1, []byte(strings.Repeat("a", size)))
-		u, err := c.use(context.Background(), a, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(a), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +172,7 @@ func TestArtifactCache_PlantedLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := shock.addImage(host, 2, []byte(strings.Repeat("b", size)))
-		if u, err := c.use(context.Background(), b, artifactSourceFor(host)); err == nil {
+		if u, err := c.use(context.Background(), imageArtifact(b), artifactSourceFor(host)); err == nil {
 			u.release()
 		}
 		checkSurvived(t, out, "task_dead")
@@ -180,7 +180,7 @@ func TestArtifactCache_PlantedLinks(t *testing.T) {
 	t.Run("a pin is a link", func(t *testing.T) {
 		c, shock, host := setup(t)
 		a := shock.addImage(host, 1, []byte(strings.Repeat("a", size)))
-		u, err := c.use(context.Background(), a, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(a), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +210,7 @@ func TestArtifactCache_PlantedLinks(t *testing.T) {
 		}
 		// Eviction and start-up never follow it.
 		b := shock.addImage(host, 2, []byte(strings.Repeat("b", size)))
-		if u, err := c.use(context.Background(), b, artifactSourceFor(host)); err == nil {
+		if u, err := c.use(context.Background(), imageArtifact(b), artifactSourceFor(host)); err == nil {
 			u.release()
 		}
 		if err := c.startup(); err != nil {
@@ -218,7 +218,7 @@ func TestArtifactCache_PlantedLinks(t *testing.T) {
 		}
 		checkSurvived(t, out, artifactImageName, artifactMD5Name, artifactUsedName, ".part-0123456789abcdef")
 		// A use of that entry replaces the link (itself) by a real entry.
-		u, err := c.use(context.Background(), a, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(a), artifactSourceFor(host))
 		if err != nil {
 			t.Fatalf("use: %v", err)
 		}
@@ -291,7 +291,7 @@ func TestArtifactCache_VerifyRoomAndSerialised(t *testing.T) {
 		a := shock.addImage(host, 1, []byte(strings.Repeat("a", size)))
 		shock.sums[a.NodeID] = map[string]string{}
 		src := artifactSourceFor(host)
-		u, err := c.use(context.Background(), a, src)
+		u, err := c.use(context.Background(), imageArtifact(a), src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,7 +301,7 @@ func TestArtifactCache_VerifyRoomAndSerialised(t *testing.T) {
 	t.Run("min free refused", func(t *testing.T) {
 		c, shock, a, src, free := setup(t)
 		*free = 5500 // 5500 - 1000 < 5000
-		_, err := c.use(context.Background(), a, src)
+		_, err := c.use(context.Background(), imageArtifact(a), src)
 		if err == nil || !strings.Contains(err.Error(), "--artifact-cache-min-free") || !strings.Contains(err.Error(), "nothing is evicted") {
 			t.Fatalf("err = %v, want a refusal naming --artifact-cache-min-free", err)
 		}
@@ -315,7 +315,7 @@ func TestArtifactCache_VerifyRoomAndSerialised(t *testing.T) {
 	t.Run("min free kept", func(t *testing.T) {
 		c, shock, a, src, free := setup(t)
 		*free = 6000
-		u, err := c.use(context.Background(), a, src)
+		u, err := c.use(context.Background(), imageArtifact(a), src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,7 +336,7 @@ func TestArtifactCache_VerifyRoomAndSerialised(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				u, err := c.use(context.Background(), a, src)
+				u, err := c.use(context.Background(), imageArtifact(a), src)
 				if err == nil {
 					u.release()
 				}

@@ -28,19 +28,21 @@ const artifactTestNode = "0b3f6d6e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
 
 // artifactShock is a fake Shock server holding image nodes by id.
 type artifactShock struct {
-	mu        sync.Mutex
-	nodes     map[string][]byte
-	sums      map[string]map[string]string // per node: checksums reported (nil = real sha256 and md5)
-	sizes     map[string]int64             // per node: size reported instead of the real one
-	nodeReads int
-	downloads int
-	auth      []string
-	hosts     []string
-	status    int           // != 0: every request answers this
-	echoAuth  bool          // an error answer quotes the Authorization header
-	dlDelay   time.Duration // wait before a download's answer
-	dlActive  int           // downloads being answered now
-	dlMaxRun  int           // most downloads answered at once
+	mu             sync.Mutex
+	nodes          map[string][]byte
+	sums           map[string]map[string]string // per node: checksums reported (nil = real sha256 and md5)
+	sizes          map[string]int64             // per node: size reported instead of the real one
+	nodeReads      int
+	downloads      int
+	auth           []string
+	hosts          []string
+	status         int            // != 0: every request answers this
+	refuse         map[string]int // per node: status every request for it answers (!= 0)
+	refuseDownload map[string]int // per node: status its downloads answer (!= 0)
+	echoAuth       bool           // an error answer quotes the Authorization header
+	dlDelay        time.Duration  // wait before a download's answer
+	dlActive       int            // downloads being answered now
+	dlMaxRun       int            // most downloads answered at once
 }
 
 func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +57,12 @@ func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
 		f.downloads++
 	} else {
 		f.nodeReads++
+	}
+	if s := f.refuse[id]; s != 0 && status == 0 {
+		status = s
+	}
+	if s := f.refuseDownload[id]; s != 0 && status == 0 && download {
+		status = s
 	}
 	sums := f.sums[id]
 	size, sized := f.sizes[id]
@@ -154,7 +162,7 @@ func TestArtifactCache_FetchThenHit(t *testing.T) {
 	c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
 	src := artifactSourceFor(host)
 
-	u, err := c.use(context.Background(), spec, src)
+	u, err := c.use(context.Background(), imageArtifact(spec), src)
 	if err != nil {
 		t.Fatalf("first use: %v", err)
 	}
@@ -175,7 +183,7 @@ func TestArtifactCache_FetchThenHit(t *testing.T) {
 	u.release()
 	u.release() // idempotent
 
-	u2, err := c.use(context.Background(), spec, src)
+	u2, err := c.use(context.Background(), imageArtifact(spec), src)
 	if err != nil {
 		t.Fatalf("second use: %v", err)
 	}
@@ -250,7 +258,7 @@ func TestArtifactCache_HitAuthorisation(t *testing.T) {
 			}
 			c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
 			src := artifactSourceFor(host)
-			u, err := c.use(context.Background(), spec, src)
+			u, err := c.use(context.Background(), imageArtifact(spec), src)
 			if err != nil {
 				t.Fatalf("first use: %v", err)
 			}
@@ -264,7 +272,7 @@ func TestArtifactCache_HitAuthorisation(t *testing.T) {
 				srv.Close()
 			}
 			_, before := shock.counts()
-			u2, err := c.use(context.Background(), spec, src)
+			u2, err := c.use(context.Background(), imageArtifact(spec), src)
 			_, after := shock.counts()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -301,7 +309,7 @@ func TestArtifactCache_ChecksumMismatchPlacesNothing(t *testing.T) {
 	actual := spec.SHA256
 	spec.SHA256 = strings.Repeat("c", 64)
 	c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
-	_, err := c.use(context.Background(), spec, artifactSourceFor(host))
+	_, err := c.use(context.Background(), imageArtifact(spec), artifactSourceFor(host))
 	if err == nil || !strings.Contains(err.Error(), spec.SHA256) || strings.Contains(err.Error(), actual) {
 		t.Fatalf("err = %v: want it to name the expected sha256 only", err)
 	}
@@ -323,7 +331,7 @@ func TestArtifactCache_ChangedFileFetchedAgain(t *testing.T) {
 	spec := shock.addImage(host, 1, content)
 	c := newTestArtifactCache(t, filepath.Join(t.TempDir(), "cache"), artifactCacheConfig{})
 	src := artifactSourceFor(host)
-	u, err := c.use(context.Background(), spec, src)
+	u, err := c.use(context.Background(), imageArtifact(spec), src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +346,7 @@ func TestArtifactCache_ChangedFileFetchedAgain(t *testing.T) {
 	if err := os.WriteFile(u.path, []byte(strings.Repeat("y", 5000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	u2, err := c.use(context.Background(), spec, src)
+	u2, err := c.use(context.Background(), imageArtifact(spec), src)
 	if err != nil {
 		t.Fatalf("use after the change: %v", err)
 	}
@@ -373,7 +381,7 @@ func TestArtifactCache_OneDownloadForConcurrentUses(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					uses[i], errs[i] = caches[i].use(context.Background(), spec, artifactSourceFor(host))
+					uses[i], errs[i] = caches[i].use(context.Background(), imageArtifact(spec), artifactSourceFor(host))
 				}()
 			}
 			wg.Wait()
@@ -403,11 +411,11 @@ func TestArtifactCache_LockOrderWaitsForFetch(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := c.use(ctx, spec, artifactSourceFor(host)); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.use(ctx, imageArtifact(spec), artifactSourceFor(host)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want the context's deadline", err)
 	}
 	_ = unlockFile(held)
-	u, err := c.use(context.Background(), spec, artifactSourceFor(host))
+	u, err := c.use(context.Background(), imageArtifact(spec), artifactSourceFor(host))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +429,7 @@ func fillCache(t *testing.T, c *artifactCache, shock *artifactShock, host string
 	var specs []*model.ImageSpec
 	for i := range n {
 		spec := shock.addImage(host, i, []byte(strings.Repeat(strconv.Itoa(i), size)))
-		u, err := c.use(context.Background(), spec, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(spec), artifactSourceFor(host))
 		if err != nil {
 			t.Fatalf("fill %d: %v", i, err)
 		}
@@ -452,14 +460,14 @@ func TestArtifactCache_Eviction(t *testing.T) {
 		c, shock, host, now := setup(t, artifactCacheConfig{MaxBytes: 2*size + 200})
 		specs := fillCache(t, c, shock, host, 2, size, now)
 		// Use the first again: the second is now the oldest.
-		u, err := c.use(context.Background(), specs[0], artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(specs[0]), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
 		u.release()
 		*now = now.Add(time.Minute)
 		third := shock.addImage(host, 7, []byte(strings.Repeat("q", size)))
-		u3, err := c.use(context.Background(), third, artifactSourceFor(host))
+		u3, err := c.use(context.Background(), imageArtifact(third), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -471,7 +479,7 @@ func TestArtifactCache_Eviction(t *testing.T) {
 	t.Run("in use is kept", func(t *testing.T) {
 		c, shock, host, now := setup(t, artifactCacheConfig{MaxBytes: 2*size + 200})
 		specs := fillCache(t, c, shock, host, 2, size, now)
-		held, err := c.use(context.Background(), specs[0], artifactSourceFor(host)) // oldest, held
+		held, err := c.use(context.Background(), imageArtifact(specs[0]), artifactSourceFor(host)) // oldest, held
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -480,7 +488,7 @@ func TestArtifactCache_Eviction(t *testing.T) {
 		old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		_ = os.Chtimes(filepath.Join(c.entryDir(specs[0].SHA256), artifactUsedName), old, old)
 		third := shock.addImage(host, 7, []byte(strings.Repeat("q", size)))
-		u, err := c.use(context.Background(), third, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(third), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -492,13 +500,13 @@ func TestArtifactCache_Eviction(t *testing.T) {
 	t.Run("no room: error names the limit and the entries in use", func(t *testing.T) {
 		c, shock, host, now := setup(t, artifactCacheConfig{MaxBytes: size + 200})
 		specs := fillCache(t, c, shock, host, 1, size, now)
-		held, err := c.use(context.Background(), specs[0], artifactSourceFor(host))
+		held, err := c.use(context.Background(), imageArtifact(specs[0]), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer held.release()
 		other := shock.addImage(host, 8, []byte(strings.Repeat("r", size)))
-		_, err = c.use(context.Background(), other, artifactSourceFor(host))
+		_, err = c.use(context.Background(), imageArtifact(other), artifactSourceFor(host))
 		if err == nil || !strings.Contains(err.Error(), "--artifact-cache-size") || !strings.Contains(err.Error(), specs[0].SHA256) {
 			t.Fatalf("err = %v", err)
 		}
@@ -514,11 +522,11 @@ func TestArtifactCache_Eviction(t *testing.T) {
 		}
 		c.procAlive = func(pid int, start uint64) bool { return pid == 4242 && start == 99 }
 		other := shock.addImage(host, 8, []byte(strings.Repeat("r", size)))
-		if _, err := c.use(context.Background(), other, artifactSourceFor(host)); err == nil {
+		if _, err := c.use(context.Background(), imageArtifact(other), artifactSourceFor(host)); err == nil {
 			t.Fatal("pinned entry evicted")
 		}
 		c.procAlive = func(int, uint64) bool { return false }
-		u, err := c.use(context.Background(), other, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(other), artifactSourceFor(host))
 		if err != nil {
 			t.Fatalf("after the pinned process ended: %v", err)
 		}
@@ -538,7 +546,7 @@ func TestArtifactCache_Eviction(t *testing.T) {
 		free = 5000 + size + 10 // room for one more only after removing one
 		free -= size
 		third := shock.addImage(host, 9, []byte(strings.Repeat("s", size)))
-		u, err := c.use(context.Background(), third, artifactSourceFor(host))
+		u, err := c.use(context.Background(), imageArtifact(third), artifactSourceFor(host))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -549,7 +557,7 @@ func TestArtifactCache_Eviction(t *testing.T) {
 		free = 10
 		fourth := shock.addImage(host, 10, []byte(strings.Repeat("t", size)))
 		c.procAlive = func(int, uint64) bool { return false }
-		if _, err := c.use(context.Background(), fourth, artifactSourceFor(host)); err == nil || !strings.Contains(err.Error(), "--artifact-cache-min-free") {
+		if _, err := c.use(context.Background(), imageArtifact(fourth), artifactSourceFor(host)); err == nil || !strings.Contains(err.Error(), "--artifact-cache-min-free") {
 			t.Errorf("err = %v, want a min-free refusal", err)
 		}
 	})

@@ -417,7 +417,7 @@ hints:
         image_src: /models--org--name
 ```
 
-> **Not runnable yet.** This release accepts, checks and routes such a tool, but no worker can run it until the worker release that fetches datasets: no worker reports the `squashfs` format, so the task waits `QUEUED` (the services list shows `… can fetch squashfs data from Shock host "…"` for a service).
+> **Workers.** Only a worker of this release or later with `--artifact-cache-dir`, the Apptainer runtime and the Shock host on `--shock-host` runs such a tool (it registers `artifact_formats: [sif, squashfs]` with `artifact_fetch: true`); with none online the task waits `QUEUED` (the services list shows `… can fetch squashfs data from Shock host "…"` for a service). The worker fetches each dataset into its artifact cache with the task's Shock credential, like a Shock image, checks that the file starts with the SquashFS magic, and mounts it read-only at `path` (Apptainer `--mount type=bind,source=<cached file>,destination=<path>,image-src=<image_src>,ro`). See `docs/tools/worker.md` (Artifact Cache). Until a later release, a service identity's service with a fetch dataset is refused (here at submission, and by the worker when it carries a storage credential).
 
 **Entry** (strict keys; any other key, or `size`, is an error):
 
@@ -432,7 +432,7 @@ hints:
 | `path` | yes | the container directory the image is mounted at (rule below) |
 | `image_src` | no | the directory of the image mounted at `path`, default `/` |
 
-**`path`** must be absolute and clean (no trailing `/`, `.` or `..`), at most 1024 bytes, every component 1 to 255 characters of `[A-Za-z0-9._-]`, and lie strictly below a reserved root: `/models` for now (e.g. `/models/hub/...`). `image_src` follows the same character rule (`/` allowed). The worker will also refuse a `path` that collides with its own mounts; that is a correctness check, not a security boundary.
+**`path`** must be absolute and clean (no trailing `/`, `.` or `..`), at most 1024 bytes, every component 1 to 255 characters of `[A-Za-z0-9._-]`, and lie strictly below a reserved root: `/models` for now (e.g. `/models/hub/...`). `image_src` follows the same character rule (`/` allowed). The worker also fails the task before launch when a `path` is equal to, above or below one of its own mounts of the container (the home `/var/spool/cwl`, the output directory, `/tmp`, an input mount, an `InitialWorkDirRequirement` absolute path, an `--extra-bind`/`--dataset`/`--pre-stage-dir` mount, another fetch dataset), naming both; that is a correctness check, not a security boundary.
 
 **`image_src`.** `image_src: /` mounts the image's root at `path`. For a Hugging Face cache image with one folder `models--org--name` at its root, mount that folder at the cache path it has in the hub: `path: /models/hub/models--org--name` with `image_src: /models--org--name` (several models then compose under one `/models/hub`); with `image_src: /` at that `path` the tree would appear one level too deep.
 

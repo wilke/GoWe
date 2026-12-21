@@ -102,6 +102,9 @@ type Config struct {
 	// callers running several tools at once set a per-job directory so two
 	// literals with the same basename cannot overwrite each other.
 	LiteralDir string
+	// ImageMounts are the fetched datasets, mounted read-only
+	// (toolexec.Options.ImageMounts; Apptainer only).
+	ImageMounts []toolexec.ImageMount
 	// SecretValues is the full set of secret name->value pairs in play for
 	// this execution (env-exposed SecretEnvVars entries plus any job-only
 	// values re-injected by ApplySecrets, e.g. a cwltool:Secrets input
@@ -404,6 +407,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			JobRequirements:   cfg.JobRequirements,
 			Runtime:           runtime,
 			ExtraBinds:        cfg.ExtraBinds,
+			ImageMounts:       cfg.ImageMounts,
 			InputRoots:        cfg.InputRoots,
 			SecretEnvVars:     cfg.SecretEnvVars,
 			EnvVars:           cfg.EnvVars,
@@ -454,6 +458,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			JobRequirements:     cfg.JobRequirements,
 			Runtime:             runtime,
 			ExtraBinds:          cfg.ExtraBinds,
+			ImageMounts:         cfg.ImageMounts,
 			InputRoots:          cfg.InputRoots,
 			SecretEnvVars:       cfg.SecretEnvVars,
 			EnvVars:             cfg.EnvVars,
@@ -490,6 +495,7 @@ func ExecuteTool(ctx context.Context, cfg Config, tool *cwl.CommandLineTool, inp
 			JobRequirements: cfg.JobRequirements,
 			Runtime:         runtime,
 			ExtraBinds:      cfg.ExtraBinds,
+			ImageMounts:     cfg.ImageMounts,
 			SecretEnvVars:   cfg.SecretEnvVars,
 			EnvVars:         cfg.EnvVars,
 			MaskSecrets:     cfg.SecretValues,

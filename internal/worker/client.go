@@ -133,6 +133,10 @@ type RegisterOptions struct {
 	// normalised --shock-host list), sent with ArtifactFetch; nil or empty
 	// is not sent.
 	ShockHosts []string
+	// ArtifactFormats are the artifact formats the worker fetches from Shock
+	// (model.ArtifactFormatSIF, model.ArtifactFormatSquashFS), sent only
+	// with ArtifactFetch; nil or empty is not sent.
+	ArtifactFormats []string
 }
 
 // Register registers the worker with the server and stores the worker ID.
@@ -205,6 +209,9 @@ func (c *Client) Register(ctx context.Context, name, hostname, group, runtime st
 		reg["host_tools"] = opts[0].HostTools
 		if opts[0].ArtifactFetch {
 			reg["artifact_fetch"] = true
+			if len(opts[0].ArtifactFormats) > 0 {
+				reg["artifact_formats"] = opts[0].ArtifactFormats
+			}
 		}
 		if len(opts[0].ShockHosts) > 0 {
 			reg["shock_hosts"] = opts[0].ShockHosts
