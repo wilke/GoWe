@@ -37,6 +37,8 @@ gowe-worker [flags]
 | `--worker-key` | `""` | **Refused (any use, even with an empty value).** A key on argv is readable in `/proc/<pid>/cmdline`; the worker exits with an error pointing at `--worker-key-file` |
 | `--inherit-host-env` | `false` | Degraded: tools run directly on the host (`--runtime none`) inherit the worker's full environment instead of an allow-list. WARN at start; registered as label `inherit_host_env=true` |
 | `--apptainer-no-containall` | `false` | Degraded: run Apptainer without `--containall` (`--cleanenv` is kept). WARN at start; registered as label `apptainer_containall=false` |
+| `--label` | none | Worker label `key=value` (repeatable; at most 6 with `--exclusive-label`, unique keys; grammar in [cwl-hints.md](../cwl-hints.md#worker-labels)). The worker takes tasks whose `gowe:Execution.labels` it carries, and still takes tasks without labels; its label tasks get no priority over other tasks. Needs worker authentication and a key whose groups name `--group`; not with `--service-mode` (start-up error). See [Worker labels](#worker-labels) |
+| `--exclusive-label` | none | Exclusive worker label `key=value` (repeatable; implies `--label`): the worker takes only tasks that require every exclusive label. It refuses to start when the server's registration answer does not echo `exclusive_labels` (a server that does not know labels). See [Worker labels](#worker-labels) |
 | `--allow-host-tools` | `false` | Degraded: run tools without a container (no `DockerRequirement`; legacy `_base_command` tasks on the bare runtime) directly on the host as the worker's user, which can read the worker key file, `--secret`/`--secret-file` values and other tasks' directories. Use only for trusted single-tenant groups. Without it such a task is reported FAILED before anything is staged or run, and the server (which gets `host_tools` at registration) offers the worker only tasks that name a container image, so tasks without one wait for a worker that has the flag. Required when the worker has no container runtime (`--runtime none`, or no declared runtime installed): it refuses to start otherwise. WARN at start; registered as label `host_tools=true`. See [Container runtime](#container-runtime) |
 | `--runtime` | `none` | Container runtime(s), comma-separated: docker, apptainer, none. Without docker or apptainer installed, `--allow-host-tools` is required |
 | `--workdir` | `$TMPDIR/gowe-worker` | Local working directory for task execution |
@@ -455,6 +457,34 @@ gowe-worker \
 ```
 
 The server validates worker keys against its configuration (see server.md). Tasks can target specific groups, and workers only receive tasks matching their group.
+
+### Worker labels
+
+A worker may carry labels that tasks can require (`gowe:Execution.labels`, see
+[cwl-hints.md](../cwl-hints.md#worker-labels)):
+
+```bash
+# The one loader of group qdrant: takes only tasks that require role=qdrant-loader
+gowe-worker --group qdrant --worker-key-file /etc/gowe/qdrant.key \
+  --exclusive-label role=qdrant-loader
+
+# A labelled worker that also takes the group's other tasks
+gowe-worker --group gpu --worker-key-file /etc/gowe/gpu.key --label gpu.model=a100
+```
+
+- The labels are sent at registration (`route_labels`, `exclusive_labels`) and checked by the server: invalid
+  labels are a 400, and labels need worker authentication with a key whose groups explicitly name the
+  worker's group (403 otherwise; a key with an empty group list may not claim labels). A worker removed by an
+  admin sends them again when it is restarted and registers anew.
+- The server echoes both lists. Without the echo (a server that does not know labels) an exclusive worker
+  refuses to start (non-zero exit); a worker with plain labels logs one WARN and runs as an unlabelled worker.
+- An exclusive worker also reports a task FAILED, before staging, when the task does not require all its
+  exclusive labels (defence in depth).
+- To scale a labelled role, start another worker with the same label. A task that requires labels waits for
+  such a worker with no fallback.
+- Upgrade the server before starting labelled workers, and **never downgrade the server while exclusive
+  workers run**: an older server ignores the labels and would hand them every task of their group.
+- `gowe worker-groups workers <group>` shows the labels (LABELS column, exclusive ones marked `*`).
 
 ### Worker keys
 

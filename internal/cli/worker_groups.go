@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -429,6 +430,22 @@ type groupWorkerRow struct {
 	State    string    `json:"state"`
 	LastSeen time.Time `json:"last_seen"`
 	Version  string    `json:"version"`
+	// Worker labels; the exclusive ones are also route labels.
+	RouteLabels     []string `json:"route_labels"`
+	ExclusiveLabels []string `json:"exclusive_labels"`
+}
+
+// labelsColumn is the LABELS column of a worker: its route labels, the
+// exclusive ones marked with "*", "-" for none.
+func labelsColumn(route, exclusive []string) string {
+	parts := make([]string, 0, len(route))
+	for _, l := range route {
+		if slices.Contains(exclusive, l) {
+			l += "*"
+		}
+		parts = append(parts, terminalSafe(l))
+	}
+	return orDash(strings.Join(parts, ","))
 }
 
 // workerRetireHelp is the order to retire a worker, shared by the removal
@@ -476,7 +493,7 @@ the worker's last heartbeat come from; behind a reverse proxy it is the proxy's.
 				return nil
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tNAME\tSTATE\tHOSTNAME\tPEER ADDRESS\tLAST SEEN\tVERSION")
+			fmt.Fprintln(tw, "ID\tNAME\tSTATE\tHOSTNAME\tPEER ADDRESS\tLAST SEEN\tVERSION\tLABELS")
 			for _, wk := range body.Workers {
 				lastSeen := "-"
 				if !wk.LastSeen.IsZero() {
@@ -484,9 +501,10 @@ the worker's last heartbeat come from; behind a reverse proxy it is the proxy's.
 				}
 				// Every string here comes from a worker (or its row): no
 				// control character may reach the terminal.
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", orDash(terminalSafe(wk.ID)), orDash(terminalSafe(wk.Name)),
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", orDash(terminalSafe(wk.ID)), orDash(terminalSafe(wk.Name)),
 					orDash(terminalSafe(wk.State)), orDash(terminalSafe(wk.Hostname)),
-					orDash(terminalSafe(wk.PeerAddr)), lastSeen, orDash(terminalSafe(wk.Version)))
+					orDash(terminalSafe(wk.PeerAddr)), lastSeen, orDash(terminalSafe(wk.Version)),
+					labelsColumn(wk.RouteLabels, wk.ExclusiveLabels))
 			}
 			return tw.Flush()
 		},

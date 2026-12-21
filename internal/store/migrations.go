@@ -729,6 +729,22 @@ var alterStatements = []struct {
 		column:   "artifact_formats",
 		alterSQL: "ALTER TABLE workers ADD COLUMN artifact_formats TEXT",
 	},
+	// route_labels / exclusive_labels: the JSON lists (sorted) of the worker
+	// labels a worker registered (--label, --exclusive-label); NULL = none.
+	// CheckoutTask offers a worker only the tasks whose runtime_hints.labels
+	// is one of model.AcceptedSets(route, exclusive): a worker without labels
+	// only tasks without labels, an exclusive worker only tasks that require
+	// its exclusive labels. Never set on a service-mode row.
+	{
+		table:    "workers",
+		column:   "route_labels",
+		alterSQL: "ALTER TABLE workers ADD COLUMN route_labels TEXT",
+	},
+	{
+		table:    "workers",
+		column:   "exclusive_labels",
+		alterSQL: "ALTER TABLE workers ADD COLUMN exclusive_labels TEXT",
+	},
 	// Queue order (#419). submissions.priority: the admin-set queue priority
 	// of a top-level submission (-100..100), copied to every submission of
 	// its tree. root_submission_id: the top-level ancestor (the row's own id

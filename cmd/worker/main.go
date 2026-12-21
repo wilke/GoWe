@@ -100,6 +100,8 @@ func main() {
 	var extraBindPaths []string
 	var datasetAliases map[string]string
 	flag.StringVar(&preStageDir, "pre-stage-dir", "", "Directory with pre-staged datasets (auto-scanned, bind-mounted into containers)")
+	flag.Var(&rawListFlag{values: &cfg.RouteLabels}, "label", "Worker label 'key=value' (repeatable): tasks whose gowe:Execution.labels it carries may run here; it also takes tasks without labels (not with --service-mode; needs a worker key that names --group)")
+	flag.Var(&rawListFlag{values: &cfg.ExclusiveLabels}, "exclusive-label", "Exclusive worker label 'key=value' (repeatable; implies --label): the worker takes only tasks that require every exclusive label (not with --service-mode; needs a worker key that names --group and a server that knows labels)")
 	flag.Var(&hostres.StringSliceFlag{Values: &extraBindPaths}, "extra-bind", "Extra bind mount path (repeatable, also comma-separated)")
 	flag.Var(&hostres.StringMapFlag{Values: &datasetAliases}, "dataset", "Dataset alias 'id=path' (repeatable, also comma-separated)")
 	flag.Var(&hostres.StringSliceFlag{Values: &cfg.InputRoots}, "input-root", "Directory local job inputs may come from (repeatable, also comma-separated). With at least one, local File/Directory inputs must lie (symlinks resolved) below an --input-root, --workdir, a file:// --stage-out, --shared-stage-out-dir, --pre-stage-dir, a --dataset or an --extra-bind path; without any, local inputs are not confined (WARN)")

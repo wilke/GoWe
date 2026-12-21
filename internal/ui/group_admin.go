@@ -260,6 +260,10 @@ type GroupWorker struct {
 	Runtime      model.ContainerRuntime `json:"runtime"`
 	GPUEnabled   bool                   `json:"gpu_enabled"`
 	CurrentTask  string                 `json:"current_task"`
+	// RouteLabels and ExclusiveLabels are the worker labels it registered
+	// (model.Worker.RouteLabels, ExclusiveLabels).
+	RouteLabels     []string `json:"route_labels,omitempty"`
+	ExclusiveLabels []string `json:"exclusive_labels,omitempty"`
 	// KeyID is the id of the registering key when its groups are exactly
 	// [group], GroupWorkerOtherKey for any other key, "" when the worker is
 	// bound to no key (worker auth was off when it registered).

@@ -84,6 +84,12 @@ type ActiveTaskEntry struct {
 	ChargedCores *int   `json:"charged_cores,omitempty"`
 	ChargedRamMB *int64 `json:"charged_ram_mb,omitempty"`
 	ChargedGPUs  *int   `json:"charged_gpus,omitempty"`
+	// WaitReason says why a QUEUED batch worker task cannot be taken by any
+	// online worker of its group (no batch worker online, none with its
+	// required labels, only exclusive workers for a task without labels);
+	// "" when no such cause is seen (it claims nothing). Computed when the
+	// list is read; never set for other tasks.
+	WaitReason string `json:"wait_reason,omitempty"`
 }
 
 // ActiveTaskList is an active tasks list: at most the limit's entries,

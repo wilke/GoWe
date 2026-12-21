@@ -77,6 +77,8 @@ type Worker struct {
 	wdLock            *workDirLock             // Owner or sharer flock on the workdir (workdirlock.go; nil: none, no sweep)
 	inheritHostEnv    bool                     // Degraded: local/bare tools inherit the full worker env
 	allowHostTools    bool                     // Tools without a container may run on the host (--allow-host-tools)
+	routeLabels       []string                 // Worker labels (--label, --exclusive-label), sorted
+	exclusiveLabels   []string                 // Exclusive worker labels (--exclusive-label), sorted
 	noContainall      bool                     // Degraded: apptainer runs without --containall
 	serviceMode       bool                     // --service-mode: runs gowe:Service tasks only (service.go)
 	advertiseHost     string                   // Host reported in service statuses (--advertise-host)
@@ -199,6 +201,14 @@ type Config struct {
 	// at registration (host_tools) and in the registration labels.
 	AllowHostTools bool
 
+	// RouteLabels are the worker labels (--label, and every
+	// --exclusive-label); ExclusiveLabels those of them that are exclusive
+	// (--exclusive-label): the worker then takes only tasks that require all
+	// of them. Validated by model.ValidateWorkerLabels in New; sent at
+	// registration. Not with ServiceMode.
+	RouteLabels     []string
+	ExclusiveLabels []string
+
 	// WorkspaceStager enables the ws:// workspace stager for BV-BRC.
 	WorkspaceStager bool
 
@@ -289,6 +299,11 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 	if err := ValidateKeptTaskDirTTL(cfg.KeptTaskDirTTL); err != nil {
 		return nil, err
 	}
+	route, exclusive, err := checkWorkerLabels(cfg.RouteLabels, cfg.ExclusiveLabels, cfg.ServiceMode)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RouteLabels, cfg.ExclusiveLabels = route, exclusive
 
 	// Auto-detect system resources if not explicitly set. Total-memory detection
 	// is platform-specific (see worker_meminfo_*.go); it returns 0 where the OS
@@ -574,6 +589,8 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		keptTaskDirTTL:    cfg.KeptTaskDirTTL,
 		inheritHostEnv:    cfg.InheritHostEnv,
 		allowHostTools:    cfg.AllowHostTools,
+		routeLabels:       cfg.RouteLabels,
+		exclusiveLabels:   cfg.ExclusiveLabels,
 		noContainall:      cfg.ApptainerNoContainall,
 		active:            newActiveTaskSet(),
 		concurrency:       slots,
@@ -811,6 +828,8 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	regOpts.ServiceMode = w.serviceMode
 	regOpts.GPUShare = w.gpuShareFlag
 	regOpts.HostTools = w.allowHostTools
+	regOpts.RouteLabels = w.routeLabels
+	regOpts.ExclusiveLabels = w.exclusiveLabels
 	// Advertised last: only a worker that can fetch container images and
 	// SquashFS datasets from Shock (Apptainer, a usable artifact cache,
 	// --shock-host) gets them.
@@ -841,6 +860,14 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 		// --keep-services: services an earlier process left keep running with
 		// their state files (a wrong --server must not stop them).
 		return errors.New("register: the server did not confirm service mode (no service_mode: true in its registration response; it is older than this worker): upgrade the server or start without --service-mode")
+	}
+	if err := w.checkLabelsEcho(worker); err != nil {
+		deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if derr := w.client.Deregister(deregCtx); derr != nil {
+			w.logger.Warn("deregister after refused exclusive labels failed", "error", derr)
+		}
+		cancel()
+		return err
 	}
 	w.gpuShare.Store(w.gpuShareFlag && worker.GPUShare)
 	if w.gpuShareFlag && !worker.GPUShare {
@@ -1244,6 +1271,13 @@ func (w *Worker) runTask(runCtx context.Context, cancel context.CancelFunc, task
 	// A service-mode worker runs services only, any other worker none (the
 	// server never offers either; defence in depth).
 	if err := w.taskModeRefusal(task); err != nil {
+		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
+		return w.reportFailure(runCtx, task, err)
+	}
+	// An exclusive worker runs only tasks that require all its exclusive
+	// labels (the server never offers others; defence against a server that
+	// does not know labels).
+	if err := w.labelRefusal(task); err != nil {
 		w.logger.Warn("task refused", "task_id", task.ID, "reason", err.Error())
 		return w.reportFailure(runCtx, task, err)
 	}

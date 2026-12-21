@@ -122,6 +122,7 @@ alias is accepted for backward compatibility; new documents SHOULD use `gowe:Exe
 |-------|------|---------|
 | `executor` | string | Backend: `local`, `worker`, or `bvbrc`. `container` is not a routing value. |
 | `worker_group` | string | Target worker group (e.g. `esmfold`, `gpu`). |
+| `labels` | list of `key=value` | Worker labels the tasks require (all of them; ≤ 6, `[a-z0-9][a-z0-9._-]{0,62}` key and value, `host` and `gowe*` keys reserved). Tool or CommandLineTool step only (the step's list replaces the tool's); refused on workflows, sub-workflow / ExpressionTool steps, services and with an executor other than `worker`/`container`. The step runs on the worker executor, skips the preflight and waits QUEUED for a worker with the labels (never failed as stuck). |
 | `bvbrc_app_id` | string | BV-BRC application id; implies `executor: bvbrc`. |
 | `docker_image` | string | Container image override. Takes priority over `DockerRequirement.dockerPull`. Feeds both Docker and Apptainer (§8.3). |
 | `gpu` | boolean | Request GPU passthrough. |
@@ -534,7 +535,12 @@ receives it. A Task is eligible for a worker only if:
 - the worker's group matches the Task's `worker_group` (step-level overrides the
   submission-level `--group` fallback); **and**
 - dataset affinity is satisfied: every `prestage` dataset id is advertised by the worker;
-  `cache` dataset matches are preferred but not required.
+  `cache` dataset matches are preferred but not required; **and**
+- the Task's required worker labels (`runtime_hints.labels`, canonical: sorted, comma-joined;
+  `""` for none) are one of `model.AcceptedSets(route, exclusive)` of the worker: a subset of
+  its route labels that contains all its exclusive labels. A worker without labels takes only
+  Tasks without labels; an exclusive worker never a Task without labels; a service-mode worker
+  has no labels.
 
 Among the eligible Tasks a batch worker MUST be offered them in **queue order** (#419): the
 priority of the Task's top-level submission (`submissions.priority`, -100..100, default 0,

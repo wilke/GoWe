@@ -200,6 +200,12 @@ type RuntimeHints struct {
 	// If empty, any worker can execute the task.
 	WorkerGroup string `json:"worker_group,omitempty"`
 
+	// Labels are the worker labels the task requires (gowe:Execution.labels),
+	// in canonical form (CanonicalLabels); "" = none. Only a worker that
+	// accepts them (AcceptedSets) takes the task. Metadata; survives
+	// ScrubSecrets.
+	Labels string `json:"labels,omitempty"`
+
 	// CWLDir is the directory containing the CWL file, used for resolving relative paths.
 	CWLDir string `json:"cwl_dir,omitempty"`
 

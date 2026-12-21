@@ -79,7 +79,7 @@ var entryKeys = map[string]bool{
 	"task_id": true, "submission_id": true, "step_id": true, "scatter_index": true, "state": true,
 	"executor_type": true, "worker_group": true, "submission_priority": true, "priority": true, "created_at": true, "started_at": true,
 	"owner": true, "workflow_name": true, "worker_name": true,
-	"charged_cores": true, "charged_ram_mb": true, "charged_gpus": true,
+	"charged_cores": true, "charged_ram_mb": true, "charged_gpus": true, "wait_reason": true,
 }
 
 // checkEntryKeys fails when an entry of the answer has a key outside

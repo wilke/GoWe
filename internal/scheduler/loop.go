@@ -134,6 +134,13 @@ type WorkerCapabilities struct {
 	// Online service-mode workers are counted in none of the fields above:
 	// they take service tasks only (CheckoutTask), and these fields describe
 	// capacity for ordinary tasks.
+
+	// ExclusiveWorkers are the online batch workers with an exclusive label
+	// (--exclusive-label). They take only tasks that require their exclusive
+	// labels, so, like service-mode workers, they are counted in none of the
+	// fields above (no capacity for unlabeled tasks, no auto-promotion to the
+	// worker executor); canMatchTask considers them for labelled tasks only.
+	ExclusiveWorkers []*model.Worker
 }
 
 // Loop implements the Scheduler interface with a polling-based scheduling loop.
@@ -290,6 +297,7 @@ type taskRequirementKey struct {
 	HostTool    bool   // runs without a container (needsHostTools)
 	ImageHost   string // RuntimeHints.Image.Host ("" = no Shock image)
 	FetchHost   string // RuntimeHints.SquashFSHost of a task that needs squashfs ("" = no fetch dataset)
+	Labels      string // RuntimeHints.Labels, canonical ("" = none)
 }
 
 // stuckTracker tracks per-requirement-key progress of QUEUED tasks.
@@ -1056,6 +1064,18 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		execType = model.ExecutorTypeWorker
 	}
 
+	// A step that requires worker labels (gowe:Execution.labels) runs only on
+	// the worker executor: without the pin it could fall back to local when
+	// no worker is online. A forced or hinted other executor fails the step
+	// before any task exists; otherwise its task waits QUEUED for a worker
+	// with the labels (no fallback).
+	if stepLabels(step) != "" {
+		if reason := labelsExecutorRefusal(l.config.ForceExecutor, step.Hints); reason != "" {
+			return l.failStepLabels(ctx, si, sub, reason)
+		}
+		execType = model.ExecutorTypeWorker
+	}
+
 	// A service step (gowe:Service) runs only on the worker executor: never
 	// inside the scheduler tick on the server host (local), nor anywhere
 	// else. A server that forces another executor, or an executor hint other
@@ -1112,9 +1132,10 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 	// service-mode worker of its group takes it, which the preflight's
 	// capacity (ordinary workers only) cannot tell. Nor for a step with a
 	// Shock image or a fetch dataset: its task waits, as a service's does, for a worker that
-	// can fetch from the Shock host.
+	// can fetch from the Shock host. Nor for a step that requires worker
+	// labels: its task waits for a worker with them.
 	if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 &&
-		(step.Hints == nil || step.Hints.Service == nil) && !hasShockArtifacts(tmpTask) {
+		(step.Hints == nil || step.Hints.Service == nil) && !hasShockArtifacts(tmpTask) && stepLabels(step) == "" {
 		caps := l.workerCapabilities()
 		var req cwltool.ResourceRequest
 		if len(step.Scatter) == 0 && tmpTask.RuntimeHints != nil {
@@ -1397,6 +1418,47 @@ func shockImageExecutorRefusal(force string, hints *model.StepHints) string {
 	return fmt.Sprintf("a step whose image or fetch dataset is a Shock node runs only on the worker executor; its gowe:Execution.executor is %q", hints.ExecutorType)
 }
 
+// stepLabels returns the worker labels a step's tasks require (canonical,
+// "" for none).
+func stepLabels(step *model.Step) string {
+	if step == nil || step.Hints == nil {
+		return ""
+	}
+	return step.Hints.Labels
+}
+
+// labelsExecutorRefusal is the reason a step that requires worker labels
+// cannot run: the server forces an executor other than worker, or the
+// step's gowe:Execution.executor names one other than worker / container
+// (the parser refuses that at registration). "" when it may run.
+func labelsExecutorRefusal(force string, hints *model.StepHints) string {
+	if force != "" && model.ExecutorType(force) != model.ExecutorTypeWorker {
+		return fmt.Sprintf("a step that requires worker labels runs only on the worker executor; the server forces executor %q (--force-executor)", force)
+	}
+	if hints == nil {
+		return ""
+	}
+	switch hints.ExecutorType {
+	case "", model.ExecutorTypeWorker, model.ExecutorTypeContainer:
+		return ""
+	}
+	return fmt.Sprintf("a step that requires worker labels runs only on the worker executor; its gowe:Execution.executor is %q", hints.ExecutorType)
+}
+
+// failStepLabels fails si because it requires worker labels and would not
+// run on the worker executor. Same mechanism as failStepShockImage: FAILED
+// with the reason, no task created.
+func (l *Loop) failStepLabels(ctx context.Context, si *model.StepInstance, sub *model.Submission, reason string) error {
+	delete(l.deferredSteps, si.ID)
+	now := time.Now().UTC()
+	si.State = model.StepStateFailed
+	si.Error = reason
+	si.CompletedAt = &now
+	l.logger.Warn("step failed: worker labels need the worker executor",
+		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID, "reason", reason)
+	return l.updateStepInstance(ctx, si)
+}
+
 // failStepShockImage fails si because of its tool's Shock image or fetch
 // datasets: an inconsistent declaration of the merged tool, or an executor
 // other than worker. Same mechanism as failStepServiceExecutor: FAILED with the
@@ -1610,7 +1672,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 	var reqs []cwltool.ResourceRequest
 	if !isExprTool {
 		reqs = hinter.evaluateAll(combinations)
-		if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 && !hasShockArtifacts(tmpTask) {
+		if execType == model.ExecutorTypeWorker && l.config.PreflightDeferralTicks > 0 && !hasShockArtifacts(tmpTask) && stepLabels(step) == "" {
 			caps := l.workerCapabilities()
 			for i, req := range reqs {
 				if req.Cores == 0 && req.RamMB == 0 {
@@ -2224,6 +2286,14 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 				task.RuntimeHints.RequiredDatasets = append(slices.Clone(step.Hints.RequiredDatasets), fetch...)
 			}
 		}
+		// Required worker labels (gowe:Execution.labels, canonical): the
+		// step's merged hints decide, never the template's.
+		if step.Hints.Labels != "" {
+			if task.RuntimeHints == nil {
+				task.RuntimeHints = &model.RuntimeHints{}
+			}
+			task.RuntimeHints.Labels = step.Hints.Labels
+		}
 		// gowe:Service (experimental): a private copy, so the task never
 		// shares the workflow's spec.
 		if step.Hints.Service != nil {
@@ -2341,6 +2411,13 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 		if w.ServiceMode {
 			continue
 		}
+		// An exclusive worker takes labelled tasks only: no capacity for
+		// ordinary tasks either (kept apart for canMatchTask's labelled
+		// tasks).
+		if len(w.ExclusiveLabels) > 0 {
+			caps.ExclusiveWorkers = append(caps.ExclusiveWorkers, w)
+			continue
+		}
 		caps.OnlineCount++
 		caps.Workers = append(caps.Workers, w)
 		if model.HasContainerRuntime(w.Runtime) {
@@ -2395,12 +2472,20 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 //     dataset needs a worker that can fetch squashfs from its host
 //     (RuntimeHints.SquashFSHost, model.Worker.CanFetchArtifact,
 //     CheckoutTask's rule)
+//   - Labels: a worker takes a task only when it accepts the task's
+//     required labels (model.LabelsAccepted, CheckoutTask's rule); the
+//     exclusive workers (caps.ExclusiveWorkers) are considered only for a
+//     task that requires labels
 //
 // DockerRequirement (DockerImage) is NOT checked here because CWL treats it as
 // a hint — workers without container runtimes can still execute tools bare.
 // Container runtime matching is handled by CheckoutTask at checkout time.
 func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool) (bool, string) {
-	if caps.OnlineCount == 0 {
+	wantLabels := ""
+	if hints != nil {
+		wantLabels = hints.Labels
+	}
+	if caps.OnlineCount == 0 && (wantLabels == "" || len(caps.ExclusiveWorkers) == 0) {
 		return false, "no online workers"
 	}
 
@@ -2431,12 +2516,21 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 	wantImage := hints != nil && hints.Image != nil
 	wantFetchHost, wantFetch := hints.SquashFSHost()
 
-	// Fast path: no constraints beyond "any worker".
-	if wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage && !wantFetch {
+	// Fast path: no constraints beyond "any worker" (caps.Workers holds no
+	// exclusive worker, and every other worker takes a task without labels).
+	if wantLabels == "" && wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage && !wantFetch {
 		return true, ""
 	}
 
-	for _, w := range caps.Workers {
+	candidates := caps.Workers
+	if wantLabels != "" {
+		candidates = append(slices.Clone(caps.Workers), caps.ExclusiveWorkers...)
+	}
+	for _, w := range candidates {
+		// Check the labels: only a worker that accepts the task's labels.
+		if !model.LabelsAccepted(wantLabels, w.RouteLabels, w.ExclusiveLabels) {
+			continue
+		}
 		// Check the Shock image: only a worker that can fetch from its host.
 		if wantImage && !w.CanFetchImageFrom(wantImageHost) {
 			continue
@@ -2495,9 +2589,39 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 
 	// Build descriptive reason.
 	var reasons []string
+	inGroup := func(w *model.Worker) bool {
+		wGroup := w.Group
+		if wGroup == "" {
+			wGroup = "default"
+		}
+		return wantGroup == "" || wGroup == wantGroup
+	}
 	if wantGroup != "" {
-		if caps.Groups[wantGroup] == 0 {
+		exclusiveInGroup := false
+		if wantLabels != "" {
+			exclusiveInGroup = slices.ContainsFunc(caps.ExclusiveWorkers, inGroup)
+		}
+		if caps.Groups[wantGroup] == 0 && !exclusiveInGroup {
 			reasons = append(reasons, fmt.Sprintf("no workers in group %q", wantGroup))
+		}
+	}
+	if wantLabels != "" && !slices.ContainsFunc(candidates, func(w *model.Worker) bool {
+		return inGroup(w) && model.LabelsAccepted(wantLabels, w.RouteLabels, w.ExclusiveLabels)
+	}) {
+		labelText := strings.ReplaceAll(wantLabels, ",", ", ")
+		// Some worker carries every label but is exclusive to others.
+		hasAll := slices.ContainsFunc(candidates, func(w *model.Worker) bool {
+			return inGroup(w) && len(model.MissingLabels(strings.Join(w.RouteLabels, ","), model.LabelSet(wantLabels))) == 0
+		})
+		switch {
+		case hasAll && wantGroup != "":
+			reasons = append(reasons, fmt.Sprintf("the online workers of group %q with label(s) %s are exclusive to other labels", wantGroup, labelText))
+		case hasAll:
+			reasons = append(reasons, fmt.Sprintf("the online workers with label(s) %s are exclusive to other labels", labelText))
+		case wantGroup != "":
+			reasons = append(reasons, fmt.Sprintf("no online worker in group %q has label(s) %s", wantGroup, labelText))
+		default:
+			reasons = append(reasons, fmt.Sprintf("no online worker has label(s) %s", labelText))
 		}
 	}
 	for _, dsID := range prestageIDs {
@@ -3559,7 +3683,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
 				"stale_ticks", l.stuck.staleTicks[key],
 				"threshold", l.config.StuckTaskThreshold)
 		}
@@ -3573,18 +3697,20 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 				"count", count, "reason", reason,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
 				"stale_ticks", l.stuck.staleTicks[key])
 		} else {
 			l.logger.Warn("stuck tasks: queued but not being picked up",
 				"count", count,
 				"group", key.WorkerGroup,
 				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost,
+				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
 				"stale_ticks", l.stuck.staleTicks[key])
 		}
 
-		if l.config.StuckTaskAction == "fail" && !canMatch {
+		// A task that requires worker labels waits for a worker with them
+		// and is never failed as stuck (warn only).
+		if l.config.StuckTaskAction == "fail" && !canMatch && key.Labels == "" {
 			// Fail the oldest task in this group (by CreatedAt).
 			oldest := tasksByKey[key][0]
 			for _, t := range tasksByKey[key][1:] {
@@ -3652,6 +3778,7 @@ func requirementKeyForTask(task *model.Task) taskRequirementKey {
 	key := taskRequirementKey{HostTool: needsHostTools(task)}
 	if task.RuntimeHints != nil {
 		key.WorkerGroup = task.RuntimeHints.WorkerGroup
+		key.Labels = task.RuntimeHints.Labels
 		if task.RuntimeHints.Image != nil {
 			key.ImageHost = task.RuntimeHints.Image.Host
 		}
@@ -3688,6 +3815,7 @@ func hintsFromRequirementKey(key taskRequirementKey) *model.RuntimeHints {
 	}
 	hints.Cores = key.Cores
 	hints.RamMB = key.RamMB
+	hints.Labels = key.Labels
 	if key.ImageHost != "" {
 		hints.Image = &model.ImageSpec{Host: key.ImageHost}
 	}
@@ -3730,7 +3858,10 @@ func buildStuckTaskError(key taskRequirementKey, reason string, caps *WorkerCapa
 	if key.FetchHost != "" {
 		fmt.Fprintf(&b, " squashfs_fetch_from=%s", key.FetchHost)
 	}
-	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 && !key.HostTool && key.ImageHost == "" && key.FetchHost == "" {
+	if key.Labels != "" {
+		fmt.Fprintf(&b, " labels=[%s]", key.Labels)
+	}
+	if key.WorkerGroup == "" && key.PrestageIDs == "" && key.Cores == 0 && key.RamMB == 0 && !key.HostTool && key.ImageHost == "" && key.FetchHost == "" && key.Labels == "" {
 		b.WriteString(" (no specific constraints)")
 	}
 	b.WriteString("\n")
@@ -4236,6 +4367,12 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 				return fmt.Errorf("tool %s: %w", toolID, err)
 			}
 			runtimeHints.RequiredDatasets = append(runtimeHints.RequiredDatasets, fetch...)
+			// A workflow registered by a server that did not know
+			// gowe:Execution.labels has stored step hints without them:
+			// running it would drop the requirement.
+			if err := staleLabelsError(graphDoc, step, toolID); err != nil {
+				return err
+			}
 			break
 		}
 	}
@@ -4372,6 +4509,30 @@ func (l *Loop) populateToolAndJob(task *model.Task, step *model.Step, wf *model.
 	}
 
 	return nil
+}
+
+// staleLabelsError returns an error when the registered text declares
+// gowe:Execution.labels for step (on the step or on the tool it runs) that
+// the stored step hints lack or state differently: the workflow was
+// registered by a server that did not know the key, and must be registered
+// again.
+func staleLabelsError(graph *cwl.GraphDocument, step *model.Step, toolID string) error {
+	declared, has, err := parser.RegisteredStepLabels(graph, step.ID, toolID)
+	if err != nil {
+		return fmt.Errorf("step %s: %w", step.ID, err)
+	}
+	if !has {
+		return nil
+	}
+	stored := ""
+	if step.Hints != nil {
+		stored = step.Hints.Labels
+	}
+	if declared == stored {
+		return nil
+	}
+	return fmt.Errorf("step %s: the workflow's text declares gowe:Execution.labels [%s] but its stored hints have [%s]: "+
+		"it was registered by a server that did not know labels; register the workflow again", step.ID, declared, stored)
 }
 
 // jobRequirements returns the job's cwl:requirements (from inputs) that are
