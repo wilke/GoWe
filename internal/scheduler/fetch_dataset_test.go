@@ -282,8 +282,9 @@ func TestFetchDatasetStep_Fails(t *testing.T) {
 // (the worker fetches with it); a service identity's batch task gets the
 // storage credential when the dataset is on storage_host, else fails
 // before dispatch naming the dataset, and fails without a storage token; a
-// service identity's service with a fetch dataset is refused whatever the
-// token.
+// service identity's service with a fetch dataset gets the storage
+// credential when the dataset is on storage_host and is refused otherwise
+// or without a storage token.
 func TestDispatch_FetchDatasetCredentials(t *testing.T) {
 	serviceCWL := func(host string) string {
 		return `cwlVersion: v1.2
@@ -344,9 +345,11 @@ $graph:
 		{name: "service identity batch task without a storage token", cwl: fetchCWL(storageTestHost, "", ""),
 			mods: []func(*model.Submission){serviceSubmission("")}, wantErr: model.StorageCredentialMissing},
 		{name: "service identity service with a storage token", cwl: serviceCWL(storageTestHost),
-			mods: []func(*model.Submission){withPort, serviceSubmission(storageTestToken)}, wantErr: model.ServiceFetchDatasetRefused},
+			mods: []func(*model.Submission){withPort, serviceSubmission(storageTestToken)}, wantCred: true},
+		{name: "service identity service, dataset on another host", cwl: serviceCWL("other.example.org"),
+			mods: []func(*model.Submission){withPort, serviceSubmission(storageTestToken)}, wantErr: model.ServiceStorageCredentialRefused},
 		{name: "service identity service without a storage token", cwl: serviceCWL(storageTestHost),
-			mods: []func(*model.Submission){withPort, serviceSubmission("")}, wantErr: model.ServiceFetchDatasetRefused},
+			mods: []func(*model.Submission){withPort, serviceSubmission("")}, wantErr: model.ServiceShockImageRefused},
 		{name: "user service", cwl: serviceCWL(storageTestHost), mods: []func(*model.Submission){withPort}, wantTok: true},
 	}
 	for _, tt := range tests {

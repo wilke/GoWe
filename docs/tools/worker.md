@@ -301,8 +301,9 @@ get it, a tool never gets it (no injection, whatever the blessing), it is in
 every redaction mask the token is in (reported stdout/stderr, error messages,
 outputs, stage-out log lines) and dropped when the task ends; a
 `gowe:Service` task carrying one is FAILED before it starts unless it only
-fetches the service's Shock container image on its host (see Service Mode:
-dropped right after the image step, before the stage-in). There is no
+fetches the service's Shock artifacts (Shock container image, fetch
+datasets), all on its host (see Service Mode: dropped right after the
+artifact step, before the stage-in). There is no
 anonymous Shock traffic: a task with a `shock://` input or destination but
 neither credential is FAILED before anything runs. Every request is checked before it is sent (also node reads, deletes
 and redirects; a redirect to another scheme, host or port is refused). The
@@ -953,8 +954,8 @@ For each service the worker:
 1. refuses it before anything runs (FAILED) when its tool has no `DockerRequirement` image, when the task carries
    secret inputs (`cwltool:Secrets`: their values can reach the command line; pass secrets through
    `gowe:Execution.secret_env`, which sets environment variables only), when it asks for token injection, or when it
-   carries a storage credential (a service identity's `storage_token`) without a Shock image on the credential's host
-   or with a `shock://` input or output destination or a fetch dataset (and,
+   carries a storage credential (a service identity's `storage_token`) without a Shock artifact (Shock image, fetch
+   dataset), with one on another host than the credential's, or with a `shock://` input or output destination (and,
    before its task dir is created, when its task id is not `[A-Za-z0-9._-]+` not starting with a dot: it names the
    state file; server task ids always are);
 2. runs the artifact step (a local image is checked; a Shock image and the fetch datasets: fetch or authorised cache
@@ -1358,7 +1359,8 @@ artifact's step has its own 2-hour deadline. The worker reads each node with the
 storage credential: for a service, its only use; the server removed it from the task row and the submission at
 checkout), through a Shock handler bound to one host: the storage credential to its `storage_host` (an artifact on
 another host is refused before any request), the submitter's token to the artifact's host. A service carrying a
-storage credential together with a fetch dataset is refused (for now; a user's service may have datasets). It
+storage credential needs every Shock artifact (its Shock image if any, and every fetch dataset; e.g. a local `.sif`
+with weights in Shock) on the credential's host. It
 downloads each into a preallocated temporary
 file, computing SHA-256 (and MD5) while writing; the size and the `gowe:Image` checksum must match (a mismatch message
 names only the expected value), else nothing is placed. The first byte may take up to 30 minutes (Shock may restore an

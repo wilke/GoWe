@@ -108,36 +108,126 @@ func TestJobResourceDataRequirement(t *testing.T) {
 	}
 }
 
-// A service identity's service workflow with a fetch dataset is refused
-// whatever the token; a user's service, and a service identity's batch
-// workflow, are not.
-func TestServiceFetchDataset(t *testing.T) {
-	svc := fetchWorkflow(t, fetchEntryYAML, true)
-	if _, isService, err := model.ValidateServiceWorkflow(svc); !isService || err != nil {
+// artifactServiceWorkflow parses a one-step service workflow whose tool
+// runs image (a dockerPull; a shock:// one gets its gowe:Image pin) and has
+// the datasets entries (YAML, indented as fetchEntryYAML; "" for none).
+// The parser refuses a Shock image and a dataset on different hosts
+// (ToModel), so that case is tested in the scheduler, store and worker.
+func artifactServiceWorkflow(t *testing.T, image, entries string) *model.Workflow {
+	t.Helper()
+	pin, rd := "", ""
+	if strings.HasPrefix(image, "shock://") {
+		pin = "      gowe:Image:\n        sha256: " + svcImgSHA + "\n        size_bytes: 1024\n"
+	}
+	if entries != "" {
+		rd = "      gowe:ResourceData:\n        datasets:\n" + entries
+	}
+	raw := `cwlVersion: v1.2
+$namespaces:
+  gowe: https://github.com/wilke/GoWe#
+$graph:
+  - id: srv
+    class: CommandLineTool
+    baseCommand: [serve]
+    inputs:
+      port:
+        type: int
+    outputs: []
+    requirements:
+      DockerRequirement:
+        dockerPull: "` + image + `"
+    hints:
+` + pin + `      gowe:Execution:
+        worker_group: llm
+      gowe:Service:
+        port_input: port
+` + rd + `  - id: main
+    class: Workflow
+    inputs:
+      port: int
+    outputs: []
+    steps:
+      s:
+        run: "#srv"
+        in:
+          port: port
+        out: []
+`
+	p := parser.New(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	graph, err := p.ParseGraph([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseGraph: %v", err)
+	}
+	wf, err := p.ToModel(graph, "svc")
+	if err != nil {
+		t.Fatalf("ToModel: %v", err)
+	}
+	wf.RawCWL = raw
+	if _, isService, err := model.ValidateServiceWorkflow(wf); !isService || err != nil {
 		t.Fatalf("not a valid service workflow: %v %v", isService, err)
 	}
-	plainSvc := fetchWorkflow(t, "          - id: ref\n            mode: prestage\n", true)
-	batch := fetchWorkflow(t, fetchEntryYAML, false)
+	return wf
+}
+
+// fetchEntryOn is fetchEntryYAML with its source on host.
+func fetchEntryOn(host string) string {
+	return strings.Replace(fetchEntryYAML, "shock.example.org", host, 1)
+}
+
+// A service workflow with a storage_token is accepted when its tool has at
+// least one Shock artifact (Shock image, fetch dataset) and every one is on
+// storage_host; without a storage token a service identity's service with
+// any Shock artifact is refused, a user's is not.
+func TestServiceArtifacts_FetchDataset(t *testing.T) {
+	const host = "shock.example.org"
+	localDS := artifactServiceWorkflow(t, "vllm.sif", fetchEntryOn(host))
+	shockDS := artifactServiceWorkflow(t, "shock://"+host+"/node/"+svcImgNode, fetchEntryOn(host))
+	localOtherDS := artifactServiceWorkflow(t, "vllm.sif", fetchEntryOn("other.example.org"))
+	none := artifactServiceWorkflow(t, "vllm.sif", "")
 	tests := []struct {
 		name            string
 		wf              *model.Workflow
+		hasStorageToken bool
 		serviceIdentity bool
-		refused         bool
+		want            string // "" = accepted
 	}{
-		{"service identity, fetch dataset", svc, true, true},
-		{"user, fetch dataset", svc, false, false},
-		{"service identity, no fetch dataset", plainSvc, true, false},
-		{"service identity, batch workflow", batch, true, false},
+		{"local image + dataset on the host", localDS, true, true, ""},
+		{"Shock image + dataset on the host", shockDS, true, true, ""},
+		{"dataset on another host", localOtherDS, true, true, model.ServiceStorageCredentialRefused},
+		{"storage token, no Shock artifact", none, true, true, model.ServiceStorageCredentialRefused},
+		{"dataset, no storage token", localDS, false, true, model.ServiceShockImageRefused},
+		{"Shock image + dataset, no storage token", shockDS, false, true, model.ServiceShockImageRefused},
+		{"no artifact, no storage token", none, false, true, ""},
+		{"user's service, dataset, no storage token", localDS, false, false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ServiceFetchDataset(tt.wf, tt.serviceIdentity)
-			if (got != nil) != tt.refused {
-				t.Fatalf("ServiceFetchDataset = %+v, want refused %v", got, tt.refused)
+			got := ServiceStorageToken(tt.wf, tt.hasStorageToken, host)
+			if got == nil {
+				got = ServiceShockImage(tt.wf, tt.hasStorageToken, tt.serviceIdentity)
 			}
-			if got != nil && (got.Code != model.ErrValidation || !strings.Contains(got.Message, "fetch dataset")) {
-				t.Errorf("error = %+v, want VALIDATION %q", got, model.ServiceFetchDatasetRefused)
+			if tt.want == "" {
+				if got != nil {
+					t.Fatalf("refused: %+v", got)
+				}
+				return
+			}
+			if got == nil || got.Code != model.ErrValidation || got.Message != tt.want {
+				t.Fatalf("error = %+v, want VALIDATION %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// A shock:// job location or destination refuses a service identity's
+// service with a fetch dataset, with or without a storage token.
+func TestServiceShockStaging_FetchDataset(t *testing.T) {
+	wf := artifactServiceWorkflow(t, "vllm.sif", fetchEntryOn("shock.example.org"))
+	shockFile := map[string]any{"class": "File", "location": "shock://shock.example.org/node/" + svcImgNode}
+	if got := ServiceShockStaging(wf, map[string]any{"in": shockFile}, "", true); got == nil || got.Message != model.ServiceShockStagingRefused {
+		t.Errorf("shock:// input: %+v", got)
+	}
+	if got := ServiceShockStaging(wf, map[string]any{"port": 8000}, "shock://shock.example.org", true); got == nil || got.Message != model.ServiceShockStagingRefused {
+		t.Errorf("shock:// destination: %+v", got)
 	}
 }

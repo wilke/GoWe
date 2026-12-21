@@ -516,7 +516,7 @@ func (l *Loop) addUserToken(task *model.Task, sub *model.Submission) {
 // shock:// output destination, a container image stored as a Shock node,
 // RuntimeHints.Image, or a fetch dataset), of a submission by a service identity that
 // carries a storage token. Never a BV-BRC (or any non-worker) task. A
-// gowe:Service task gets it only for its image (serviceImageCredential).
+// gowe:Service task gets it only for its Shock artifacts (serviceArtifactCredential).
 // The decision does not depend on the token grant or a
 // blessing, and the credential is never injected into a tool's environment.
 // Whether every Shock host the task names is the storage host is checked by
@@ -527,7 +527,7 @@ func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
 		return false
 	}
 	if isServiceTask(task) {
-		return serviceImageCredential(task, sub)
+		return serviceArtifactCredential(task, sub)
 	}
 	if isShockLocation(sub.OutputDestination) || hasShockArtifacts(task) {
 		return true
@@ -541,15 +541,31 @@ func taskNeedsStorageCredential(task *model.Task, sub *model.Submission) bool {
 	return found
 }
 
-// serviceImageCredential reports whether a gowe:Service task of a service
-// identity's submission with a storage token gets that credential: only to
-// fetch its container image, so only when the image is a Shock node on the
-// storage host and the task stages nothing else through Shock (no shock://
-// location or path in its job, any letter case, no shock:// output
-// destination).
-func serviceImageCredential(task *model.Task, sub *model.Submission) bool {
-	return hasShockImage(task) && staging.SameShockHost(task.RuntimeHints.Image.Host, sub.StorageHost) &&
+// serviceArtifactCredential reports whether a gowe:Service task of a
+// service identity's submission with a storage token gets that credential:
+// only to fetch its Shock artifacts (its container image when that is a
+// Shock node, and its fetch datasets), so only when it has at least one,
+// every one of them is on the storage host, and the task stages nothing
+// else through Shock (no shock:// location or path in its job, any letter
+// case, no shock:// output destination).
+func serviceArtifactCredential(task *model.Task, sub *model.Submission) bool {
+	return hasShockArtifacts(task) && serviceArtifactOffHost(task, sub.StorageHost) == "" &&
 		!isShockLocation(sub.OutputDestination) && !model.JobHasShockLocation(task.Job)
+}
+
+// serviceArtifactOffHost describes the first Shock artifact of task (its
+// Shock image, then its fetch datasets in order) whose host is not host,
+// or returns "" when every one is on host (or it has none).
+func serviceArtifactOffHost(task *model.Task, host string) string {
+	if hasShockImage(task) && !staging.SameShockHost(task.RuntimeHints.Image.Host, host) {
+		return fmt.Sprintf("the image is on Shock host %q", task.RuntimeHints.Image.Host)
+	}
+	for _, ds := range task.RuntimeHints.FetchDatasets() {
+		if !staging.SameShockHost(ds.Host, host) {
+			return fmt.Sprintf("fetch dataset %q is on Shock host %q", ds.ID, ds.Host)
+		}
+	}
+	return ""
 }
 
 // serviceStorageCredentialRefusal is storageCredentialRefusal for a
@@ -560,14 +576,13 @@ func serviceImageCredential(task *model.Task, sub *model.Submission) bool {
 //   - a service identity's service with a shock:// location or path in its
 //     job or a shock:// output destination, with or without a storage
 //     token: model.ServiceShockStagingRefused;
-//   - a service identity's service with a fetch dataset, with or without a
-//     storage token: model.ServiceFetchDatasetRefused;
-//   - a storage token while the tool's image is not a Shock node on the
-//     storage host: model.ServiceStorageCredentialRefused;
-//   - a Shock image without a storage token: model.ServiceShockImageRefused.
+//   - a storage token while the tool has no Shock artifact (Shock image or
+//     fetch dataset), or one of them is not on the storage host:
+//     model.ServiceStorageCredentialRefused (naming that artifact);
+//   - a Shock artifact without a storage token: model.ServiceShockImageRefused.
 //
-// Anything else is nil: serviceImageCredential then holds exactly when the
-// submission carries a storage token.
+// Anything else is nil: serviceArtifactCredential then holds exactly when
+// the submission carries a storage token.
 func serviceStorageCredentialRefusal(task *model.Task, sub *model.Submission) error {
 	if !model.IsServiceUsername(sub.SubmittedBy) {
 		if sub.StorageToken != "" {
@@ -578,21 +593,17 @@ func serviceStorageCredentialRefusal(task *model.Task, sub *model.Submission) er
 	if isShockLocation(sub.OutputDestination) || model.JobHasShockLocation(task.Job) {
 		return errors.New(model.ServiceShockStagingRefused)
 	}
-	if hasFetchDatasets(task) {
-		return errors.New(model.ServiceFetchDatasetRefused)
-	}
 	if sub.StorageToken == "" {
-		if hasShockImage(task) {
+		if hasShockArtifacts(task) {
 			return errors.New(model.ServiceShockImageRefused)
 		}
 		return nil
 	}
-	if !hasShockImage(task) {
+	if !hasShockArtifacts(task) {
 		return errors.New(model.ServiceStorageCredentialRefused)
 	}
-	if !staging.SameShockHost(task.RuntimeHints.Image.Host, sub.StorageHost) {
-		return fmt.Errorf("%s (the image is on Shock host %q, storage_host is %q)", model.ServiceStorageCredentialRefused,
-			task.RuntimeHints.Image.Host, sub.StorageHost)
+	if off := serviceArtifactOffHost(task, sub.StorageHost); off != "" {
+		return fmt.Errorf("%s (%s, storage_host is %q)", model.ServiceStorageCredentialRefused, off, sub.StorageHost)
 	}
 	return nil
 }
@@ -602,7 +613,7 @@ func serviceStorageCredentialRefusal(task *model.Task, sub *model.Submission) er
 // dispatchScatterStep, the retry re-attach and the web UI's requeue all pass
 // through attachCredentialsFor, which calls it:
 //   - a gowe:Service task: serviceStorageCredentialRefusal (a service gets
-//     the credential only for its Shock image on the storage host);
+//     the credential only for its Shock artifacts, all on the storage host);
 //   - a worker task of a service identity's submission that stages through
 //     Shock (a shock:// location or destination, any letter case, or a Shock
 //     container image or a fetch dataset) while the

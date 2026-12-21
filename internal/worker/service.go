@@ -627,18 +627,25 @@ func serviceRefusal(task *model.Task) error {
 		return errors.New("a service cannot receive the submitter's token (token injection is not supported for services)")
 	}
 	// A storage credential (a service identity's storage_token) only fetches
-	// the service's Shock container image on the credential's host; shockRefusal
-	// checks that host against --shock-host. Not a fetch dataset (yet).
+	// the service's Shock artifacts (its container image when that is a Shock
+	// node, and its fetch datasets), all on the credential's host;
+	// shockRefusal checks that host against --shock-host.
 	if taskStorageCredential(hints) != "" {
-		switch {
-		case len(hints.FetchDatasets()) > 0:
-			return errors.New("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock, not a fetch dataset (gowe:ResourceData mode: fetch)")
-		case hints.Image == nil:
-			return errors.New("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock, and its tool's image is not one")
-		case !staging.SameShockHost(hints.Image.Host, taskStorageCredentialHost(hints)):
-			return fmt.Errorf("a service accepts a storage credential (storage_token) only to fetch its container image stored in Shock on the credential's host, and the image is on Shock host %q, not %q", hints.Image.Host, taskStorageCredentialHost(hints))
-		case hasShockDestination(task) || model.JobHasShockLocation(task.Job):
-			return errors.New("a service with a storage credential (storage_token) cannot stage through Shock (shock:// location or output destination): the credential only fetches its container image; stage its shock:// data in a batch step instead")
+		credHost := taskStorageCredentialHost(hints)
+		fetch := hints.FetchDatasets()
+		if hints.Image == nil && len(fetch) == 0 {
+			return errors.New("a service accepts a storage credential (storage_token) only to fetch its Shock artifacts (a container image stored in Shock, fetch datasets), and its tool has none")
+		}
+		if hints.Image != nil && !staging.SameShockHost(hints.Image.Host, credHost) {
+			return fmt.Errorf("a service accepts a storage credential (storage_token) only to fetch its Shock artifacts on the credential's host, and the image is on Shock host %q, not %q", hints.Image.Host, credHost)
+		}
+		for _, ds := range fetch {
+			if !staging.SameShockHost(ds.Host, credHost) {
+				return fmt.Errorf("a service accepts a storage credential (storage_token) only to fetch its Shock artifacts on the credential's host, and fetch dataset %q is on Shock host %q, not %q", ds.ID, ds.Host, credHost)
+			}
+		}
+		if hasShockDestination(task) || model.JobHasShockLocation(task.Job) {
+			return errors.New("a service with a storage credential (storage_token) cannot stage through Shock (shock:// location or output destination): the credential only fetches its Shock artifacts; stage its shock:// data in a batch step instead")
 		}
 	}
 	return nil
@@ -716,7 +723,7 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 	var imageSHA, resolvedImage string
 	var cached *artifactSet
 	// A storage credential (a service identity's storage_token, accepted by
-	// serviceRefusal only for a Shock image on its host) serves this
+	// serviceRefusal only for Shock artifacts on its host) serves this
 	// artifact step only: dropped right after the whole step (a local image
 	// or a Shock one, and the datasets), whatever its outcome, so the
 	// stage-in, the tool, the state file and every report never see it. It

@@ -75,18 +75,22 @@ $graph:
 	return id
 }
 
-// A service identity's service workflow with a fetch dataset is refused
-// (400) with or without a storage token; a user's is accepted.
+// A service identity's service workflow with a local image and a fetch
+// dataset is accepted with a storage token for the dataset's host and
+// refused (400) without one or with one for another host; a user's is
+// accepted.
 func TestCreateSubmission_FetchDatasetService(t *testing.T) {
 	tests := []struct {
 		name     string
 		storage  bool
+		host     string
 		user     bool
 		wantCode int
 		wantMsg  string
 	}{
-		{name: "service identity with a storage token", storage: true, wantCode: http.StatusBadRequest, wantMsg: model.ServiceFetchDatasetRefused},
-		{name: "service identity without a storage token", wantCode: http.StatusBadRequest, wantMsg: model.ServiceFetchDatasetRefused},
+		{name: "service identity with a storage token", storage: true, host: storageAPIHost, wantCode: http.StatusCreated},
+		{name: "service identity, storage token for another host", storage: true, host: "other.example.org", wantCode: http.StatusBadRequest, wantMsg: model.ServiceStorageCredentialRefused},
+		{name: "service identity without a storage token", wantCode: http.StatusBadRequest, wantMsg: model.ServiceShockImageRefused},
 		{name: "user", user: true, wantCode: http.StatusCreated},
 	}
 	for i, tt := range tests {
@@ -96,7 +100,7 @@ func TestCreateSubmission_FetchDatasetService(t *testing.T) {
 			wfID := storeFetchServiceWorkflow(t, srv, "wf_svc_fetch_"+string(rune('a'+i)))
 			req := map[string]any{"workflow_id": wfID, "inputs": map[string]any{"port": 8000}}
 			if tt.storage {
-				req["storage_token"], req["storage_host"] = storageAPIToken, storageAPIHost
+				req["storage_token"], req["storage_host"] = storageAPIToken, tt.host
 			}
 			body, _ := json.Marshal(req)
 			caller := svcRaw

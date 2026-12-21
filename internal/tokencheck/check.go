@@ -350,41 +350,15 @@ func jobResourceDataRefusal() *model.APIError {
 		model.FieldError{Field: "inputs.cwl:requirements", Message: JobResourceDataRequirementRefused})
 }
 
-// ServiceFetchDataset refuses (a validation error, HTTP 400,
-// model.ServiceFetchDatasetRefused) the submission of a service workflow
-// (model.ValidateServiceWorkflow) by a service identity (serviceIdentity)
-// whose service step's tool (as the scheduler merges it, without job
-// requirements) declares a fetch dataset, with or without a storage_token:
-// a service identity's storage credential only fetches the service's Shock
-// container image. The scheduler refuses it again at dispatch
-// (authoritative). nil for any other submission, a user's service included.
-func ServiceFetchDataset(wf *model.Workflow, serviceIdentity bool) *model.APIError {
-	if !serviceIdentity {
-		return nil
-	}
-	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
-		return nil
-	}
-	if wf == nil || wf.RawCWL == "" || len(wf.Steps) != 1 {
-		return nil
-	}
-	res, err := toolhash.DigestForStep(wf.RawCWL, wf.Steps[0].ID, nil)
-	if err != nil || res == nil || !parser.ToolHasFetchEntry(res.Tool) {
-		return nil
-	}
-	return model.NewValidationError(model.ServiceFetchDatasetRefused,
-		model.FieldError{Field: "workflow_id", Message: model.ServiceFetchDatasetRefused})
-}
-
 // ServiceStorageToken refuses (a validation error, HTTP 400,
 // model.ServiceStorageCredentialRefused) the submission of a service
 // workflow (model.ValidateServiceWorkflow) with a storage_token unless the
 // service step's tool (as the scheduler merges it, without job
-// requirements: a service accepts none) runs a container image stored as a
-// Shock node whose host is storageHost (normalised by the caller): a
-// service's storage credential only fetches that image. The scheduler and
-// the worker check it again. nil without a storage token or for any other
-// workflow.
+// requirements: a service accepts none) has at least one Shock artifact (a
+// container image stored as a Shock node, a fetch dataset) and every one of
+// them is on storageHost (normalised by the caller): a service's storage
+// credential only fetches those. The scheduler and the worker check it
+// again. nil without a storage token or for any other workflow.
 func ServiceStorageToken(wf *model.Workflow, hasStorageToken bool, storageHost string) *model.APIError {
 	if !hasStorageToken {
 		return nil
@@ -392,30 +366,57 @@ func ServiceStorageToken(wf *model.Workflow, hasStorageToken bool, storageHost s
 	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
 		return nil
 	}
-	if host := serviceImageHost(wf); host != "" && staging.SameShockHost(host, storageHost) {
+	hosts, ok := serviceArtifactHosts(wf)
+	allOnHost := ok && len(hosts) > 0
+	for _, h := range hosts {
+		allOnHost = allOnHost && staging.SameShockHost(h, storageHost)
+	}
+	if allOnHost {
 		return nil
 	}
 	return model.NewValidationError(model.ServiceStorageCredentialRefused,
 		model.FieldError{Field: "storage_token", Message: model.ServiceStorageCredentialRefused})
 }
 
-// serviceImageHost returns the Shock host of the container image of the
-// one step of a service workflow, from its stored CWL (the tool as the
-// scheduler builds it at dispatch), or "" when there is none or it cannot
-// be read.
-func serviceImageHost(wf *model.Workflow) string {
+// serviceTool returns the tool of the one step of a service workflow, from
+// its stored CWL (the tool as the scheduler builds it at dispatch), or nil
+// when it cannot be read.
+func serviceTool(wf *model.Workflow) map[string]any {
 	if wf == nil || wf.RawCWL == "" || len(wf.Steps) != 1 {
-		return ""
+		return nil
 	}
 	res, err := toolhash.DigestForStep(wf.RawCWL, wf.Steps[0].ID, nil)
 	if err != nil || res == nil {
-		return ""
+		return nil
 	}
-	spec, err := parser.ImageSpecFromTool(res.Tool)
-	if err != nil || spec == nil {
-		return ""
+	return res.Tool
+}
+
+// serviceArtifactHosts returns the Shock hosts of the Shock artifacts of
+// the tool of the one step of a service workflow (serviceTool): its
+// container image when that is a Shock node, then each fetch dataset's.
+// ok is false when the tool, its image or its fetch datasets cannot be
+// read.
+func serviceArtifactHosts(wf *model.Workflow) (hosts []string, ok bool) {
+	tool := serviceTool(wf)
+	if tool == nil {
+		return nil, false
 	}
-	return spec.Host
+	spec, err := parser.ImageSpecFromTool(tool)
+	if err != nil {
+		return nil, false
+	}
+	if spec != nil {
+		hosts = append(hosts, spec.Host)
+	}
+	fetch, err := parser.FetchDatasetsFromTool(tool)
+	if err != nil {
+		return nil, false
+	}
+	for _, ds := range fetch {
+		hosts = append(hosts, ds.Host)
+	}
+	return hosts, true
 }
 
 // ServiceShockStaging refuses (a validation error, HTTP 400,
@@ -448,11 +449,12 @@ func ServiceShockStaging(wf *model.Workflow, inputs map[string]any, outputDestin
 
 // ServiceShockImage refuses (a validation error, HTTP 400,
 // model.ServiceShockImageRefused) the submission of a service workflow by a
-// service identity (serviceIdentity) whose tool's container image is a
-// Shock node when no storage_token came with it: a service identity has no
-// other credential to fetch the image. The scheduler refuses it again at
-// dispatch (authoritative). nil for any other submission, a user's service
-// included (its own token fetches the image).
+// service identity (serviceIdentity) whose tool has a Shock artifact (a
+// container image stored as a Shock node, or a fetch dataset, valid or not)
+// when no storage_token came with it: a service identity has no other
+// credential to fetch it. The scheduler refuses it again at dispatch
+// (authoritative). nil for any other submission, a user's service included
+// (its own token fetches the artifacts).
 func ServiceShockImage(wf *model.Workflow, hasStorageToken, serviceIdentity bool) *model.APIError {
 	if hasStorageToken || !serviceIdentity {
 		return nil
@@ -460,7 +462,11 @@ func ServiceShockImage(wf *model.Workflow, hasStorageToken, serviceIdentity bool
 	if _, isService, _ := model.ValidateServiceWorkflow(wf); !isService {
 		return nil
 	}
-	if serviceImageHost(wf) == "" {
+	tool := serviceTool(wf)
+	if tool == nil {
+		return nil
+	}
+	if spec, err := parser.ImageSpecFromTool(tool); (err != nil || spec == nil) && !parser.ToolHasFetchEntry(tool) {
 		return nil
 	}
 	return model.NewValidationError(model.ServiceShockImageRefused,

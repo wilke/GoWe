@@ -191,7 +191,8 @@ MUST name one Shock host, the tool MUST have a container, and the same placement
 spelling holding a fetch entry and an entry with a fetch-only key and another `mode` are also
 refused; a stored workflow is not re-checked for them at submission.
 Submission refuses a job `gowe:ResourceData` with a fetch entry, or for a workflow whose
-tools have one, and a service identity's service workflow with a fetch dataset (400). The
+tools have one (400); a service identity's service with a fetch dataset follows the storage
+credential rule below. The
 scheduler re-derives the entries from the final merged tool, requires them equal to the
 registered tool's, appends them to `RuntimeHints.RequiredDatasets` and sets
 `RuntimeHints.ArtifactHost` and `NeedsSquashFS`; such a task is pinned to the `worker`
@@ -485,22 +486,24 @@ server routed it), and MUST take the image and the datasets in ascending sha256 
 node read and checked first, the sum of the task's artifacts (cached or not) refused above
 `--artifact-cache-size`, then each used (authorised again), every use released on any failure, each artifact
 with its own 2-hour deadline. A storage credential MUST be sent only to its `storage_host`
-(an artifact on another host is refused before any request); a service carrying one with a
-fetch dataset FAILS (for now). A dataset's cached file MUST start with the SquashFS magic and
+(an artifact on another host is refused before any request). A dataset's cached file MUST start with the SquashFS magic and
 is mounted by Apptainer only (`--mount ...,image-src=<image_src>,ro`, source in the cache);
 a `path` equal to, above or below another mount of the container FAILS the task before
 launch. A service's state file lists the datasets' files (`artifact_paths`), each pinned
 while its process lives.
 
-A `gowe:Service` of a service identity fetches its Shock image with the submission's storage
+A `gowe:Service` of a service identity fetches its Shock artifacts (a Shock image, fetch
+datasets; e.g. a local `.sif` with weights in Shock) with the submission's storage
 credential, its only use for one: a service workflow with a `storage_token` MUST be refused
-(400) unless its tool's Shock image is on `storage_host`, and a service identity's service
-workflow with a `shock://` input or output destination MUST be refused (400) with or without
-one; the scheduler attaches the credential to the service task only under the same
-conditions and fails the step otherwise. The store MUST remove it from the task row and
-clear the submission's storage token and host in the transaction of the service's checkout
-(the checkout answer is its only copy), and the worker MUST drop it right after the image
-step, before any stage-in. See [docs/security/authentication.md](docs/security/authentication.md#the-service-image-credential).
+(400) unless its tool has at least one Shock artifact and every one is on `storage_host`, a
+service identity's service workflow with a Shock artifact and no `storage_token` MUST be
+refused (400), and one with a `shock://` input or output destination MUST be refused (400)
+with or without one; the scheduler attaches the credential to the service task only under
+the same conditions and fails the step otherwise, and the store and the worker refuse any
+other service task carrying one. The store MUST remove it from the task row and clear the
+submission's storage token and host in the transaction of the service's checkout (the
+checkout answer is its only copy), and the worker MUST drop it right after the whole artifact
+step, before any stage-in. See [docs/security/authentication.md](docs/security/authentication.md#the-service-artifact-credential).
 
 ---
 

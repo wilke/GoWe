@@ -16,9 +16,10 @@ import (
 // worker tasks that stage through Shock on that host only
 // (StagerOverrides.StorageCredential, StagerOverrides.StorageCredentialHost);
 // nothing else ever sees the token. A service (gowe:Service) gets it only to
-// fetch its Shock container image on that host, once: the store removes it
-// from the task row and the submission at checkout, and the worker drops it
-// right after the image step.
+// fetch its Shock artifacts (Shock container image, fetch datasets), all on
+// that host, once: the store removes it from the task row and the
+// submission at checkout, and the worker drops it right after the artifact
+// step.
 
 const (
 	// MinStorageTokenLen and MaxStorageTokenLen bound a storage token, in
@@ -41,10 +42,11 @@ const (
 	// ServiceStorageCredentialRefused is the reason a service workflow
 	// (gowe:Service) is refused a storage_token at submission (400), and a
 	// service step whose submission carries one fails before dispatch,
-	// unless the service's tool runs a container image stored as a Shock
-	// node on the storage host (the only use of a service's storage
-	// credential).
-	ServiceStorageCredentialRefused = "a service workflow (gowe:Service) accepts a storage_token only when its tool's container image is a Shock node (DockerRequirement shock://<host>/node/<id> with gowe:Image) on storage_host: a service's storage credential only fetches that image; stage shock:// data in a batch workflow instead"
+	// unless the service's tool has at least one Shock artifact (a container
+	// image stored as a Shock node, a fetch dataset) and every one of them
+	// is on the storage host (fetching them is the only use of a service's
+	// storage credential).
+	ServiceStorageCredentialRefused = "a service workflow (gowe:Service) accepts a storage_token only when its tool's container image or fetched dataset is stored in Shock (DockerRequirement shock://<host>/node/<id> with gowe:Image, gowe:ResourceData mode: fetch) and every such artifact is on storage_host: a service's storage credential only fetches them; stage shock:// data in a batch workflow instead"
 
 	// StorageCredentialMissing is the reason a worker task of a service
 	// identity's submission that stages through Shock fails before dispatch
@@ -57,19 +59,14 @@ const (
 	// job or a shock:// output destination is refused at submission (400)
 	// and its service step fails before dispatch, with or without a
 	// storage_token.
-	ServiceShockStagingRefused = "a service workflow (gowe:Service) of a service identity cannot stage through Shock (shock:// location or output destination): its storage credential only fetches the service's Shock container image; stage its shock:// data in a batch workflow instead"
+	ServiceShockStagingRefused = "a service workflow (gowe:Service) of a service identity cannot stage through Shock (shock:// location or output destination): its storage credential only fetches the service's Shock container image and fetched datasets; stage its shock:// data in a batch workflow instead"
 
-	// ServiceShockImageRefused is the reason a service step (gowe:Service)
-	// of a service identity's submission whose tool runs a container image
-	// stored in Shock fails before dispatch when the submission carries no
-	// storage token (never sent, or purged).
-	ServiceShockImageRefused = "a service identity's gowe:Service whose container image is stored in Shock needs the submission's storage_token and storage_host (the image's Shock host) to fetch it; submit the job again with both"
-
-	// ServiceFetchDatasetRefused is the reason a service workflow
-	// (gowe:Service) of a service identity whose tool has a fetch dataset
-	// (gowe:ResourceData mode: fetch) is refused at submission (400) and its
-	// service step fails before dispatch, with or without a storage_token.
-	ServiceFetchDatasetRefused = "a service workflow (gowe:Service) of a service identity cannot have a fetch dataset (gowe:ResourceData mode: fetch) yet: its storage credential only fetches the service's Shock container image; submit it as a user, or prestage the data on the worker (mode: prestage)"
+	// ServiceShockImageRefused is the reason a service workflow
+	// (gowe:Service) of a service identity whose tool runs a container
+	// image stored in Shock or has a fetch dataset is refused at submission
+	// (400), and its service step fails before dispatch, when the submission
+	// carries no storage token (never sent, or purged).
+	ServiceShockImageRefused = "a service identity's gowe:Service whose container image or fetched dataset is stored in Shock needs the submission's storage_token and storage_host (the Shock host of the image and datasets) to fetch them; submit the job again with both"
 )
 
 // JobHasShockLocation reports whether v (a job, or any value in it) holds a
