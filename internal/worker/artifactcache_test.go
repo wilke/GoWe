@@ -39,6 +39,8 @@ type artifactShock struct {
 	status         int            // != 0: every request answers this
 	refuse         map[string]int // per node: status every request for it answers (!= 0)
 	refuseDownload map[string]int // per node: status its downloads answer (!= 0)
+	refuseFromRead map[string]int // per node: its node reads from this one on (1-based) answer 403
+	readsOf        map[string]int // per node: node reads so far
 	echoAuth       bool           // an error answer quotes the Authorization header
 	dlDelay        time.Duration  // wait before a download's answer
 	dlActive       int            // downloads being answered now
@@ -57,6 +59,13 @@ func (f *artifactShock) serve(w http.ResponseWriter, r *http.Request) {
 		f.downloads++
 	} else {
 		f.nodeReads++
+		if f.readsOf == nil {
+			f.readsOf = map[string]int{}
+		}
+		f.readsOf[id]++
+		if n := f.refuseFromRead[id]; n != 0 && f.readsOf[id] >= n && status == 0 {
+			status = http.StatusForbidden
+		}
 	}
 	if s := f.refuse[id]; s != 0 && status == 0 {
 		status = s

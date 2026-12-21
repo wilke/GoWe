@@ -45,8 +45,8 @@ func TestService_FetchDataset(t *testing.T) {
 	run := startWorker(t, w)
 
 	waitLong(t, "ready", func() bool { s, _ := registryState(w, "svc_ds"); return s == model.ServiceStateReady })
-	if r, d := shock.counts(); r != 2 || d != 2 {
-		t.Errorf("node reads %d, downloads %d; want 2, 2", r, d)
+	if r, d := shock.counts(); r != 4 || d != 2 {
+		t.Errorf("node reads %d, downloads %d; want 4 (phase 1 and each use), 2", r, d)
 	}
 	st, err := readServiceState(filepath.Join(w.workDir, ".gowe-services", "svc_ds.json"))
 	wantImage := filepath.Join(w.artifacts.dir, spec.SHA256, artifactImageName)

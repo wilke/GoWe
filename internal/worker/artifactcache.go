@@ -389,17 +389,6 @@ func (c *artifactCache) imagePath(sha string) string {
 	return filepath.Join(c.dir, sha, artifactImageName)
 }
 
-// present reports, by stat only (no hashing), whether the entry sha holds a
-// regular file of size bytes: the early room check counts the artifacts that
-// are not.
-func (c *artifactCache) present(sha string, size int64) bool {
-	if dfi, err := os.Lstat(c.entryDir(sha)); err != nil || !dfi.IsDir() {
-		return false
-	}
-	fi, err := os.Lstat(c.imagePath(sha))
-	return err == nil && fi.Mode().IsRegular() && fi.Size() == size
-}
-
 // squashFSMagic is the first four bytes of a SquashFS image.
 const squashFSMagic = "hsqs"
 
@@ -502,13 +491,7 @@ func (c *artifactCache) authorise(ctx context.Context, spec artifactSpec, src ar
 // verified in a temporary file and dropped). A missing, wrong or changed
 // entry is downloaded (verified) after making room; that download is the
 // task's proof of access.
-func (c *artifactCache) use(ctx context.Context, spec artifactSpec, src artifactSource) (*artifactUse, error) {
-	return c.useNode(ctx, spec, nil, src)
-}
-
-// useNode is use with the node already read and checked by authorise for
-// this task (nil: read here, under the use lock).
-func (c *artifactCache) useNode(ctx context.Context, spec artifactSpec, node *staging.ShockNode, src artifactSource) (_ *artifactUse, retErr error) {
+func (c *artifactCache) use(ctx context.Context, spec artifactSpec, src artifactSource) (_ *artifactUse, retErr error) {
 	if !artifactSHAPattern.MatchString(spec.SHA256) {
 		return nil, fmt.Errorf("artifact cache: invalid %s sha256", spec.Label)
 	}
@@ -523,10 +506,9 @@ func (c *artifactCache) useNode(ctx context.Context, spec artifactSpec, node *st
 		}
 	}()
 
-	if node == nil {
-		if node, err = c.authorise(ctx, spec, src); err != nil {
-			return nil, err
-		}
+	node, err := c.authorise(ctx, spec, src)
+	if err != nil {
+		return nil, err
 	}
 	size := node.File.Size
 	nodeSHA := strings.ToLower(node.File.Checksum["sha256"])
@@ -743,7 +725,7 @@ func (c *artifactCache) download(ctx context.Context, spec artifactSpec, size in
 func (c *artifactCache) verifyAccess(ctx context.Context, spec artifactSpec, size int64, src artifactSource) error {
 	fetchLock, err := c.lockWait(ctx, c.lockPath(spec.SHA256+".fetch"), syscall.LOCK_EX)
 	if err != nil {
-		return fmt.Errorf("artifact cache: lock image %s for verification: %w", spec.SHA256, err)
+		return fmt.Errorf("artifact cache: lock artifact %s for verification: %w", spec.SHA256, err)
 	}
 	defer unlockFile(fetchLock)
 	entry, err := c.openDir(spec.SHA256)
@@ -958,7 +940,7 @@ func (c *artifactCache) scan() ([]cacheEntry, error) {
 // names the limits and the entries in use.
 func (c *artifactCache) evictLocked(need int64, keep string) error {
 	if need > 0 && c.maxBytes > 0 && need > c.maxBytes {
-		return fmt.Errorf("artifact cache %s: an image of %d bytes is larger than the cache's limit of %d bytes (--artifact-cache-size); nothing was removed", c.dir, need, c.maxBytes)
+		return fmt.Errorf("artifact cache %s: an artifact of %d bytes is larger than the cache's limit of %d bytes (--artifact-cache-size); nothing was removed", c.dir, need, c.maxBytes)
 	}
 	entries, err := c.scan()
 	if err != nil {
@@ -1012,7 +994,7 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 		}
 	}
 	if need > 0 && !fits(planTotal, planFree) {
-		msg := fmt.Sprintf("artifact cache %s cannot make room for an image of %d bytes (nothing was removed)", c.dir, need)
+		msg := fmt.Sprintf("artifact cache %s cannot make room for an artifact of %d bytes (nothing was removed)", c.dir, need)
 		if c.maxBytes > 0 {
 			msg += fmt.Sprintf("; limit %d bytes (--artifact-cache-size), %d in use by entries", c.maxBytes, total)
 		}
@@ -1035,7 +1017,7 @@ func (c *artifactCache) evictLocked(need int64, keep string) error {
 		c.logger.Info("artifact cache entry removed", "sha256", p.e.sha, "bytes", p.e.bytes, "last_used", p.e.lastUsed.UTC().Format(time.RFC3339), "expired", p.expired)
 	}
 	if need > 0 && !fits(total, free) {
-		return fmt.Errorf("artifact cache %s cannot make room for an image of %d bytes: an entry could not be removed completely", c.dir, need)
+		return fmt.Errorf("artifact cache %s cannot make room for an artifact of %d bytes: an entry could not be removed completely", c.dir, need)
 	}
 	return nil
 }

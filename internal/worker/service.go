@@ -98,9 +98,9 @@ var (
 	// step (its image, local or from Shock, and its fetch datasets), with the
 	// task.
 	testHookBeforeServiceArtifacts func(task *model.Task)
-	// testHookAfterServiceImage runs right after a service's artifact step
+	// testHookAfterServiceArtifacts runs right after a service's artifact step
 	// and the storage credential scrub, with the task and the step's error.
-	testHookAfterServiceImage func(task *model.Task, err error)
+	testHookAfterServiceArtifacts func(task *model.Task, err error)
 	// testHookAbandonService, when it returns true at the worker's shutdown,
 	// leaves the service running without stopping or reporting it and keeps
 	// its state file, as if the worker had died.
@@ -732,8 +732,8 @@ func (w *Worker) executeService(ctx context.Context, task *model.Task, taskDir s
 		cached, err = w.fetchTaskArtifacts(ctx, task)
 	}
 	task.RuntimeHints.ScrubStorageCredential()
-	if testHookAfterServiceImage != nil {
-		testHookAfterServiceImage(task, err)
+	if testHookAfterServiceArtifacts != nil {
+		testHookAfterServiceArtifacts(task, err)
 	}
 	if err != nil {
 		if ctx.Err() != nil {

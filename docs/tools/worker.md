@@ -1350,9 +1350,10 @@ must not (use a local directory).
 worker re-derives the image and the fetch datasets from the task's tool and requires them to equal the scheduler's
 `RuntimeHints.Image` and the fetch entries of `RuntimeHints.RequiredDatasets` (as sets; a tool with fetch entries the
 hints lack was routed by an older server: the task fails before staging), else the task fails. The image and the
-datasets are then taken in ascending sha256 order, in two phases: first every node is read and checked (below), and the
-artifacts not in the cache yet must fit `--artifact-cache-size` together (by file size, no hashing), else the task fails
-before any download; then each is used (a hit or a download), and on any failure every use taken is released. Each
+datasets are then taken in ascending sha256 order, in two phases (for more than one artifact): first every node is read
+and checked (below), and the sum of the task's artifacts, cached or not, must fit `--artifact-cache-size` (the task
+holds them all at once), else the task fails before any download; then each is used, its node read again under its
+use lock (a hit or a download), and on any failure every use taken is released. Each
 artifact's step has its own 2-hour deadline. The worker reads each node with the task's own Shock credential (the submitter's token, or a service identity's
 storage credential: for a service, its only use; the server removed it from the task row and the submission at
 checkout), through a Shock handler bound to one host: the storage credential to its `storage_host` (an artifact on

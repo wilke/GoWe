@@ -218,7 +218,7 @@ type imageStepProbe struct {
 
 func probeImageStep(t *testing.T) *imageStepProbe {
 	p := &imageStepProbe{}
-	setHook(t, &testHookAfterServiceImage, func(tk *model.Task, err error) {
+	setHook(t, &testHookAfterServiceArtifacts, func(tk *model.Task, err error) {
 		p.stepped.Add(1)
 		if err != nil {
 			p.failed.Add(1)

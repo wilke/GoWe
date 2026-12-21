@@ -11,7 +11,6 @@ import (
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/toolexec"
 	"github.com/me/gowe/pkg/model"
-	"github.com/me/gowe/pkg/staging"
 )
 
 // Shock artifacts: a container image stored as a Shock node
@@ -256,9 +255,10 @@ func hasTaskShockArtifacts(task *model.Task) bool {
 // its StorageCredentialHost (an artifact on another host is refused here,
 // before any request), the submitter's token to each artifact's own host.
 // The artifacts are taken in ascending sha256 order, in two phases: every
-// node is read and checked first (and the artifacts not in the cache yet
-// must fit within --artifact-cache-size together, by stat only), then each
-// is used (a hit, or a download after making room). Each artifact's step
+// node is read and checked first (fail fast; the task holds all its
+// artifacts at once, so their sizes together must fit within
+// --artifact-cache-size), then each is used, authorised again under its use
+// lock (a hit, or a download after making room). Each artifact's step
 // has its own artifactImageStepTimeout. Every dataset's file must start
 // with the SquashFS magic. Errors are masked with the task's credentials; a
 // checksum mismatch names only the expected value.
@@ -278,7 +278,6 @@ func (w *Worker) fetchTaskArtifacts(ctx context.Context, task *model.Task) (_ *a
 		spec artifactSpec
 		ds   *model.DatasetRequirement // nil: the image
 		src  artifactSource
-		node *staging.ShockNode
 	}
 	var items []artifact
 	if hints.Image != nil {
@@ -292,8 +291,8 @@ func (w *Worker) fetchTaskArtifacts(ctx context.Context, task *model.Task) (_ *a
 		return newRedactedError(fmt.Errorf("%s shock://%s/node/%s: %w", spec.Label, spec.Host, spec.NodeID, err), mask)
 	}
 
-	// Phase 1: every artifact authorised, and room for the missing ones.
-	var missing int64
+	// Every artifact bound to its host, the storage credential's first.
+	var total int64
 	for i := range items {
 		it := &items[i]
 		host := it.spec.Host
@@ -304,23 +303,28 @@ func (w *Worker) fetchTaskArtifacts(ctx context.Context, task *model.Task) (_ *a
 			host = boundHost
 		}
 		it.src = w.shock.WithTokenForHost(cred, host)
-		err := artifactStep(ctx, it.spec, func(stepCtx context.Context) error {
-			var err error
-			it.node, err = w.artifacts.authorise(stepCtx, it.spec, it.src)
-			return err
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fail(it.spec, err)
-		}
-		if !w.artifacts.present(it.spec.SHA256, it.node.File.Size) {
-			missing += it.node.File.Size
-		}
+		total += it.spec.SizeBytes
 	}
-	if limit := w.artifacts.maxBytes; limit > 0 && missing > limit {
-		return nil, fmt.Errorf("container image and fetch datasets: the artifacts not in the artifact cache yet need %d bytes together, more than its limit of %d bytes (--artifact-cache-size); nothing was fetched", missing, limit)
+
+	// Phase 1 (more than one artifact; one alone is decided by its use as
+	// before): every node read and checked (fail fast), and room for all of
+	// them, cached or not: the task holds every artifact at once.
+	if len(items) > 1 {
+		for _, it := range items {
+			err := artifactStep(ctx, it.spec, func(stepCtx context.Context) error {
+				_, err := w.artifacts.authorise(stepCtx, it.spec, it.src)
+				return err
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, fail(it.spec, err)
+			}
+		}
+		if limit := w.artifacts.maxBytes; limit > 0 && total > limit {
+			return nil, fmt.Errorf("container image and fetch datasets: the task's artifacts need %d bytes together in the artifact cache, more than its limit of %d bytes (--artifact-cache-size); nothing was fetched", total, limit)
+		}
 	}
 
 	// Phase 2: each used; every use taken is released on an error.
@@ -334,7 +338,7 @@ func (w *Worker) fetchTaskArtifacts(ctx context.Context, task *model.Task) (_ *a
 		var use *artifactUse
 		err := artifactStep(ctx, it.spec, func(stepCtx context.Context) error {
 			var err error
-			use, err = w.artifacts.useNode(stepCtx, it.spec, it.node, it.src)
+			use, err = w.artifacts.use(stepCtx, it.spec, it.src)
 			return err
 		})
 		if err != nil {

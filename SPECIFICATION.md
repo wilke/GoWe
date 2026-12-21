@@ -482,8 +482,8 @@ the formats without it. Before anything is staged the worker MUST re-derive the 
 datasets from the task's tool and find them equal (as a set) to the fetch entries of
 `RuntimeHints.RequiredDatasets` (a tool with fetch entries the hints lack FAILS: an older
 server routed it), and MUST take the image and the datasets in ascending sha256 order: every
-node read and checked first, the artifacts not yet cached refused together above
-`--artifact-cache-size`, then each used, every use released on any failure, each artifact
+node read and checked first, the sum of the task's artifacts (cached or not) refused above
+`--artifact-cache-size`, then each used (authorised again), every use released on any failure, each artifact
 with its own 2-hour deadline. A storage credential MUST be sent only to its `storage_host`
 (an artifact on another host is refused before any request); a service carrying one with a
 fetch dataset FAILS (for now). A dataset's cached file MUST start with the SquashFS magic and

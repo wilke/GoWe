@@ -135,16 +135,17 @@ func TestExecuteTask_FetchDatasets(t *testing.T) {
 	if !slices.Contains(args, filepath.Join(w.artifacts.dir, spec.SHA256, artifactImageName)) {
 		t.Errorf("the cached image is not launched:\n%s", raw)
 	}
-	if r, d := shock.counts(); r != 3 || d != 3 {
-		t.Errorf("node reads %d, downloads %d; want 3, 3", r, d)
+	// Each artifact's node is read in phase 1 and again under its use lock.
+	if r, d := shock.counts(); r != 6 || d != 3 {
+		t.Errorf("node reads %d, downloads %d; want 6, 3", r, d)
 	}
 
 	res = runCWLTask(t, w, withFetchDatasets(t, shockImageTask("task_ds_2", spec), a, b))
 	if res.State != model.TaskStateSuccess {
 		t.Fatalf("second task: state = %s, stderr = %q", res.State, res.Stderr)
 	}
-	if r, d := shock.counts(); r != 6 || d != 3 {
-		t.Errorf("after the second task: node reads %d, downloads %d; want 6, 3", r, d)
+	if r, d := shock.counts(); r != 12 || d != 3 {
+		t.Errorf("after the second task: node reads %d, downloads %d; want 12, 3", r, d)
 	}
 	shock.mu.Lock()
 	for i, au := range shock.auth {
@@ -201,7 +202,7 @@ func TestExecuteTask_FetchDatasetRefused(t *testing.T) {
 			if !onDownload && d != 0 {
 				t.Errorf("downloads = %d, want none", d)
 			}
-			if onDownload && !w.artifacts.present(first.SHA256, first.SizeBytes) {
+			if onDownload && !cachedEntry(w.artifacts, first.SHA256) {
 				t.Error("the first artifact was not fetched")
 			}
 			if !useFree(t, w.artifacts, first.SHA256) || !useFree(t, w.artifacts, second.SHA256) {
@@ -211,8 +212,14 @@ func TestExecuteTask_FetchDatasetRefused(t *testing.T) {
 	}
 }
 
-// The artifacts not in the cache yet must fit within --artifact-cache-size
-// together: refused before any download.
+// cachedEntry reports whether the cache holds a regular file for sha.
+func cachedEntry(c *artifactCache, sha string) bool {
+	fi, err := os.Lstat(c.imagePath(sha))
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// The task's artifacts must fit within --artifact-cache-size together:
+// refused before any download.
 func TestExecuteTask_FetchDatasetsAboveLimit(t *testing.T) {
 	appt := installRecordingApptainer(t)
 	shock, _, host := newArtifactShock(t)
@@ -231,10 +238,11 @@ func TestExecuteTask_FetchDatasetsAboveLimit(t *testing.T) {
 	}
 }
 
-// A task's own earlier artifact (held) is never evicted to make room for
-// its next one: the task fails, the entry stays.
-func TestExecuteTask_FetchDatasetsKeepOwnEarlier(t *testing.T) {
-	installRecordingApptainer(t)
+// The sum counts every artifact of the task, cached or not: with the larger
+// sha cached and the smaller missing, the task is refused before any
+// download (fetching the first would evict its own later artifact).
+func TestExecuteTask_FetchDatasetsSumAboveLimit(t *testing.T) {
+	appt := installRecordingApptainer(t)
 	shock, _, host := newArtifactShock(t)
 	a := shock.addDataset(host, 1, "a", "/models/a", squashContent("A", 1000))
 	b := shock.addDataset(host, 2, "b", "/models/b", squashContent("B", 1000))
@@ -242,17 +250,89 @@ func TestExecuteTask_FetchDatasetsKeepOwnEarlier(t *testing.T) {
 		a, b = b, a // a is taken first
 	}
 	w := newDatasetWorker(t, artifactCacheConfig{MaxBytes: 1500}, host)
+	u, err := w.artifacts.use(context.Background(), datasetArtifact(b), artifactSourceFor(host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.release()
+	_, before := shock.counts()
+	res := runCWLTask(t, w, withFetchDatasets(t, datasetBatchTask("task_ds_sum"), a, b))
+	if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, "--artifact-cache-size") || !strings.Contains(res.Stderr, "2008 bytes") {
+		t.Fatalf("state = %s, stderr = %q", res.State, res.Stderr)
+	}
+	if _, d := shock.counts(); d != before {
+		t.Errorf("downloads %d -> %d, want none", before, d)
+	}
+	if !cachedEntry(w.artifacts, b.SHA256) {
+		t.Error("the cached artifact was evicted")
+	}
+	if _, err := os.Stat(filepath.Join(appt, "args")); !os.IsNotExist(err) {
+		t.Error("apptainer ran")
+	}
+}
+
+// A task's own earlier artifact (held) is never evicted to make room for
+// its next one: the task fails, the entry stays. The task's artifacts fit
+// the limit together; another task's entry in use takes the rest.
+func TestExecuteTask_FetchDatasetsKeepOwnEarlier(t *testing.T) {
+	installRecordingApptainer(t)
+	shock, _, host := newArtifactShock(t)
+	a := shock.addDataset(host, 1, "a", "/models/a", squashContent("A", 1000))
+	b := shock.addDataset(host, 2, "b", "/models/b", squashContent("B", 1000))
+	other := shock.addDataset(host, 3, "other", "/models/other", squashContent("O", 1000))
+	if b.SHA256 < a.SHA256 {
+		a, b = b, a // a is taken first
+	}
+	w := newDatasetWorker(t, artifactCacheConfig{MaxBytes: 2500}, host)
 	u, err := w.artifacts.use(context.Background(), datasetArtifact(a), artifactSourceFor(host))
 	if err != nil {
 		t.Fatal(err)
 	}
 	u.release()
+	held, err := w.artifacts.use(context.Background(), datasetArtifact(other), artifactSourceFor(host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.release()
 	res := runCWLTask(t, w, withFetchDatasets(t, datasetBatchTask("task_ds_own"), a, b))
 	if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, "cannot make room") {
 		t.Fatalf("state = %s, stderr = %q", res.State, res.Stderr)
 	}
-	if !w.artifacts.present(a.SHA256, a.SizeBytes) {
+	if !cachedEntry(w.artifacts, a.SHA256) {
 		t.Error("the task's own earlier artifact was evicted")
+	}
+}
+
+// Phase 2 authorises each artifact again under its use lock: a node that
+// turns 403 after phase 1 fails the task, nothing launched, uses released.
+func TestExecuteTask_FetchDatasetReauthorised(t *testing.T) {
+	appt := installRecordingApptainer(t)
+	shock, _, host := newArtifactShock(t)
+	a := shock.addDataset(host, 1, "a", "/models/a", squashContent("A", 500))
+	b := shock.addDataset(host, 2, "b", "/models/b", squashContent("B", 500))
+	first, second := a, b
+	if second.SHA256 < first.SHA256 {
+		first, second = second, first
+	}
+	shock.mu.Lock()
+	shock.refuseFromRead = map[string]int{second.NodeID: 2} // phase 1 passes
+	shock.mu.Unlock()
+	w := newDatasetWorker(t, artifactCacheConfig{}, host)
+	res := runCWLTask(t, w, withFetchDatasets(t, datasetBatchTask("task_ds_reauth"), a, b))
+	if res.State != model.TaskStateFailed || !strings.Contains(res.Stderr, "HTTP 403") || !strings.Contains(res.Stderr, `dataset "`+second.ID+`"`) {
+		t.Fatalf("state = %s, stderr = %q", res.State, res.Stderr)
+	}
+	if _, err := os.Stat(filepath.Join(appt, "args")); !os.IsNotExist(err) {
+		t.Error("apptainer ran")
+	}
+	shock.mu.Lock()
+	reads := shock.readsOf[second.NodeID]
+	shock.mu.Unlock()
+	if reads != 2 {
+		t.Errorf("node reads of the second artifact = %d, want 2 (phase 1 and its use)", reads)
+	}
+	if !useFree(t, w.artifacts, first.SHA256) || !useFree(t, w.artifacts, second.SHA256) {
+		t.Error("a use is still held after the refusal")
 	}
 }
 
@@ -270,7 +350,7 @@ func TestExecuteTask_FetchDatasetNotSquashFS(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(appt, "args")); !os.IsNotExist(err) {
 		t.Error("apptainer ran")
 	}
-	if !w.artifacts.present(a.SHA256, a.SizeBytes) {
+	if !cachedEntry(w.artifacts, a.SHA256) {
 		t.Error("the entry was removed")
 	}
 	if !useFree(t, w.artifacts, a.SHA256) {

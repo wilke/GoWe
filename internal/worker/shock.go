@@ -216,7 +216,7 @@ func (w *Worker) shockRefusal(task *model.Task) error {
 		return refusal
 	}
 	if usesShock && taskShockToken(task.RuntimeHints) == "" {
-		return errors.New("the task has a shock:// output destination, input, container image or fetch dataset but no credential:Shock is never used anonymously (the submission needs the submitter's token, or a service identity's storage_token)")
+		return errors.New("the task has a shock:// output destination, input, container image or fetch dataset but no credential: Shock is never used anonymously (the submission needs the submitter's token, or a service identity's storage_token)")
 	}
 	return nil
 }
