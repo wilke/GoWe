@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.44.0](https://github.com/wilke/GoWe/compare/v0.43.0...v0.44.0) (2026-12-21)
+
+
+### Features
+
+* guards and routing for datasets fetched from Shock ([#442](https://github.com/wilke/GoWe/issues/442)) ([1ac82ed](https://github.com/wilke/GoWe/commit/1ac82edd445139922f78c70d96695e79ac34387d))
+* storage credential of a service identity's service for fetched datasets ([#445](https://github.com/wilke/GoWe/issues/445)) ([d0e9563](https://github.com/wilke/GoWe/commit/d0e9563230f84f9d07cef04a1a3f6ac8d276266a))
+* worker fetches and mounts SquashFS datasets from Shock ([#444](https://github.com/wilke/GoWe/issues/444)) ([f089425](https://github.com/wilke/GoWe/commit/f089425313c89c7cf1105121cc068258c4c12c88))
+
 ## [0.43.0](https://github.com/wilke/GoWe/compare/v0.42.0...v0.43.0) (2026-12-20)
 
 
