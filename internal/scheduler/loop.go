@@ -2643,9 +2643,22 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 				capGroup, wantRam, caps.MaxMemMBByGroup[capGroup]))
 		}
 	}
-	if wantGPU {
+	// The per-worker reasons below look at the workers that may take the
+	// task: for a labelled task those that accept its labels (exclusive
+	// ones included); none of them leaves the label reason alone.
+	pool := caps.Workers
+	if wantLabels != "" {
+		pool = nil
+		for _, w := range candidates {
+			if model.LabelsAccepted(wantLabels, w.RouteLabels, w.ExclusiveLabels) {
+				pool = append(pool, w)
+			}
+		}
+	}
+	poolReasons := wantLabels == "" || len(pool) > 0
+	if wantGPU && poolReasons {
 		hasGPU, largest := false, 0
-		for _, w := range caps.Workers {
+		for _, w := range pool {
 			if w.GPUEnabled {
 				hasGPU = true
 				if n := gpuLimit(w); n > largest {
@@ -2660,9 +2673,9 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 				wantGPUs, largest))
 		}
 	}
-	if hostTool {
+	if hostTool && poolReasons {
 		hasHostTools := false
-		for _, w := range caps.Workers {
+		for _, w := range pool {
 			wGroup := w.Group
 			if wGroup == "" {
 				wGroup = "default"
@@ -2681,9 +2694,9 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 				"so it needs a worker started with --allow-host-tools", where))
 		}
 	}
-	if wantImage {
+	if wantImage && poolReasons {
 		canFetch := false
-		for _, w := range caps.Workers {
+		for _, w := range pool {
 			wGroup := w.Group
 			if wGroup == "" {
 				wGroup = "default"
@@ -2701,9 +2714,9 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 			reasons = append(reasons, fmt.Sprintf("no worker %s can fetch a container image from Shock host %q", where, wantImageHost))
 		}
 	}
-	if wantFetch {
+	if wantFetch && poolReasons {
 		canFetch := false
-		for _, w := range caps.Workers {
+		for _, w := range pool {
 			wGroup := w.Group
 			if wGroup == "" {
 				wGroup = "default"
@@ -4532,7 +4545,8 @@ func staleLabelsError(graph *cwl.GraphDocument, step *model.Step, toolID string)
 		return nil
 	}
 	return fmt.Errorf("step %s: the workflow's text declares gowe:Execution.labels [%s] but its stored hints have [%s]: "+
-		"it was registered by a server that did not know labels; register the workflow again", step.ID, declared, stored)
+		"it was registered by a server that did not know labels; register the workflow again (the same text stores a new "+
+		"workflow with the labels) and submit again against the new workflow (by name, or by its new id)", step.ID, declared, stored)
 }
 
 // jobRequirements returns the job's cwl:requirements (from inputs) that are

@@ -46,6 +46,17 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 	// read in SQL like the group: a scalar, for the wait reason only.
 	labels := `COALESCE(CASE WHEN ` + s.dialect.jsonValid("t.runtime_hints") + ` THEN ` +
 		s.dialect.jsonText("t.runtime_hints", "labels") + ` END, '')`
+	// The requests CheckoutTask bounds by a worker's total capacity, as
+	// scalars (wait reason only): cores, RAM and the GPU count
+	// (model.RuntimeHints.GPUCount, CheckoutTask's gpuRequest).
+	validTask := func(expr string) string {
+		return `CASE WHEN ` + s.dialect.jsonValid("t.runtime_hints") + ` THEN ` + expr + ` END`
+	}
+	numTask := func(path string) string { return validTask(s.dialect.jsonNumber("t.runtime_hints", path)) }
+	reqCores := `CAST(COALESCE(` + numTask("cores") + `, 0) AS BIGINT)`
+	reqRam := `CAST(COALESCE(` + numTask("ram_mb") + `, 0) AS BIGINT)`
+	reqGPUs := `CAST(CASE WHEN COALESCE(` + numTask("gpus") + `, 0) > 0 THEN ` + numTask("gpus") +
+		` WHEN COALESCE(` + validTask(s.dialect.jsonIsTrue("t.runtime_hints", "requires_gpu")) + `, FALSE) THEN 1 ELSE 0 END AS BIGINT)`
 
 	// The visibility filter, shared by the count and the page.
 	where := []string{`t.executor_type != 'subworkflow'`}
@@ -131,7 +142,7 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 		`SELECT t.id, t.submission_id, t.step_id, t.scatter_index, t.state, t.executor_type, `+group+`,
 		        t.submission_priority, t.priority, t.created_at, t.started_at, t.charged_cores, t.charged_ram_mb, t.charged_gpus,
 		        COALESCE(sub.submitted_by, ''), COALESCE(sub.workflow_name, ''), COALESCE(wf.name, ''),
-		        COALESCE(w.name, ''), t.is_service, `+labels+from+`
+		        COALESCE(w.name, ''), t.is_service, `+labels+`, `+reqCores+`, `+reqRam+`, `+reqGPUs+from+`
 		 LEFT JOIN workflows wf ON wf.id = sub.workflow_id
 		 LEFT JOIN workers w ON t.state = 'RUNNING' AND t.executor_type = 'worker' AND t.external_id != '' AND w.id = t.external_id
 		 WHERE `+cond+` AND `+strings.Join(where, " AND ")+`
@@ -150,10 +161,12 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 			subWorkflowName, wfName string
 			isService               int
 			taskLabels              string
+			req                     batchRequest
 		)
 		if err := rows.Scan(&e.TaskID, &e.SubmissionID, &e.StepID, &e.ScatterIndex, &state, &exec, &e.WorkerGroup,
 			&e.SubmissionPriority, &e.Priority, &createdAt, &startedAt, &e.ChargedCores, &e.ChargedRamMB, &e.ChargedGPUs,
-			&e.Owner, &subWorkflowName, &wfName, &e.WorkerName, &isService, &taskLabels); err != nil {
+			&e.Owner, &subWorkflowName, &wfName, &e.WorkerName, &isService, &taskLabels,
+			&req.cores, &req.ramMB, &req.gpus); err != nil {
 			return nil, fmt.Errorf("list active tasks: scan: %w", err)
 		}
 		e.State, e.ExecutorType = model.TaskState(state), model.ExecutorType(exec)
@@ -171,7 +184,7 @@ func (s *SQLStore) ListActiveTasks(ctx context.Context, opts model.ActiveTaskLis
 			e.WorkflowName = subWorkflowName
 		}
 		if e.State == model.TaskStateQueued && e.ExecutorType == model.ExecutorTypeWorker && isService == 0 {
-			waits = append(waits, batchWait{idx: len(out.Tasks), group: e.WorkerGroup, labels: taskLabels})
+			waits = append(waits, batchWait{idx: len(out.Tasks), group: e.WorkerGroup, labels: taskLabels, req: req})
 		}
 		out.Tasks = append(out.Tasks, e)
 	}

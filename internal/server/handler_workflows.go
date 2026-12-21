@@ -271,6 +271,15 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 				existing = nil
 			}
 		}
+		// Worker labels, the same way for every workflow: a row stored by a
+		// server that ignored gowe:Execution.labels has the text but not the
+		// labels (its labelled steps fail at dispatch), so it is no hit and
+		// a fresh row is stored, as with force.
+		if existing != nil && !model.SameStepLabels(existing, mw) {
+			s.logger.Info("workflow dedup skipped: the stored row has other worker labels than the new parse",
+				"id", existing.ID, "hash", mw.ContentHash[:12])
+			existing = nil
+		}
 		if existing != nil {
 			s.logger.Info("workflow deduplicated", "id", existing.ID, "name", existing.Name, "hash", mw.ContentHash[:12])
 			respondOK(w, reqID, &workflowCreateResponse{

@@ -23,7 +23,6 @@ func TestLabels_Parsed(t *testing.T) {
 		{"step without labels keeps the tool's", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "worker_group: g"), "role=a"},
 		{"with worker executor", labelsHint(tool, "labels: [role=a]\nexecutor: worker"), "", "role=a"},
 		{"with container executor", labelsHint(tool, "labels: [role=a]\nexecutor: container"), "", "role=a"},
-		{"empty list", labelsHint(tool, "labels: []\nworker_group: g"), "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -133,6 +132,8 @@ steps:
 		doc     string
 		wantErr string
 	}{
+		{"empty list on the tool", graphDoc(labelsHint(tool, "labels: []"), "", "", ""), "at least one label"},
+		{"empty list on the step", graphDoc(labelsHint(tool, "labels: [role=a]"), "", labelsHint(step, "labels: []"), ""), "at least one label"},
 		{"not a list", graphDoc(labelsHint(tool, "labels: role=a"), "", "", ""), "must be a list"},
 		{"not strings", graphDoc(labelsHint(tool, "labels: [1, 2]"), "", "", ""), "must be a list"},
 		{"bad grammar", graphDoc(labelsHint(tool, "labels: [Role=A]"), "", "", ""), "key must match"},
@@ -189,11 +190,13 @@ func TestRegisteredStepLabels(t *testing.T) {
 		toolHints, stepHint string
 		want                string
 		has                 bool
+		wantErr             bool
 	}{
-		{"none", "", "", "", false},
-		{"tool", labelsHint(tool, "labels: [zone=x, role=a]"), "", "role=a,zone=x", true},
-		{"step wins", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "labels: [role=b]"), "role=b", true},
-		{"step without the key", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "worker_group: g"), "role=a", true},
+		{"none", "", "", "", false, false},
+		{"empty step list", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "labels: []"), "", true, true},
+		{"tool", labelsHint(tool, "labels: [zone=x, role=a]"), "", "role=a,zone=x", true, false},
+		{"step wins", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "labels: [role=b]"), "role=b", true, false},
+		{"step without the key", labelsHint(tool, "labels: [role=a]"), labelsHint(step, "worker_group: g"), "role=a", true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -202,7 +205,7 @@ func TestRegisteredStepLabels(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, has, err := RegisteredStepLabels(graph, "s1", "t")
-			if err != nil || got != tt.want || has != tt.has {
+			if (err != nil) != tt.wantErr || got != tt.want || has != tt.has {
 				t.Errorf("RegisteredStepLabels = %q, %v, %v; want %q, %v", got, has, err, tt.want, tt.has)
 			}
 		})

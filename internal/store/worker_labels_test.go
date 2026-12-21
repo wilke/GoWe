@@ -162,6 +162,27 @@ func TestCheckoutTask_LabelsLimitWindow(t *testing.T) {
 	}
 }
 
+// An exclusive worker gets its one labelled task behind 12 older unlabeled
+// QUEUED tasks: the label predicate keeps those out of the candidate window.
+func TestCheckoutTask_ExclusiveLimitWindow(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	w := labelWorker("wrk_x", false, []string{"role=a"}, []string{"role=a"})
+	mustCreateWorker(t, st, w)
+	for i := 0; i < 12; i++ {
+		mustCreateTask(t, st, labelTask("plain_"+string(rune('a'+i)), "", false, time.Hour+time.Duration(i)*time.Minute))
+	}
+	mustCreateTask(t, st, labelTask("mine", "role=a", false, time.Minute))
+
+	got, err := st.CheckoutTask(ctx, w.ID, w.Group, w.Runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.ID != "mine" {
+		t.Fatalf("checkout = %v, want the labelled task behind 12 older unlabeled tasks", got)
+	}
+}
+
 // A worker row whose label column cannot be decoded gets nothing (it must not
 // take tasks it may be barred from).
 func TestCheckoutTask_LabelsUndecodableColumn(t *testing.T) {

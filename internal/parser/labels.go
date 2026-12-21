@@ -40,6 +40,11 @@ func executionLabels(hints map[string]any) (string, bool, error) {
 			return "", true, labelsErr("must be a list of key=value strings, got %T", raw)
 		}
 	}
+	// An empty list would register as "no labels" while the text names the
+	// key, which the dispatch's stale-registration check cannot tell apart.
+	if len(list) == 0 {
+		return "", true, labelsErr("must name at least one label; omit the key instead")
+	}
 	labels := make([]string, 0, len(list))
 	for _, item := range list {
 		s, ok := item.(string)

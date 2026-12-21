@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/executor"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -291,6 +292,38 @@ func TestCanMatchTask_Labels(t *testing.T) {
 	}
 }
 
+// The per-worker reasons (GPU, host tools) of a labelled task look at the
+// workers that accept its labels, exclusive ones included.
+func TestCanMatchTask_LabelsReasonPool(t *testing.T) {
+	noHost := false
+	exclGPU := &model.Worker{ID: "excl", Group: "g", RouteLabels: []string{"role=a"}, ExclusiveLabels: []string{"role=a"},
+		GPUEnabled: true, GPUs: []model.GPUInfo{{Index: 0, UUID: "GPU-0"}}, HostTools: &noHost}
+	plainGPU := &model.Worker{ID: "plain", Group: "g", GPUEnabled: true,
+		GPUs: []model.GPUInfo{{Index: 0, UUID: "GPU-1"}, {Index: 1, UUID: "GPU-2"}, {Index: 2, UUID: "GPU-3"}}}
+	caps := &WorkerCapabilities{Groups: map[string]int{"g": 1}, Datasets: map[string]int{}, MaxCoresByGroup: map[string]int{},
+		MaxMemMBByGroup: map[string]int64{}, UncappedByGroup: map[string]int{"g": 1}, OnlineCount: 1,
+		Workers: []*model.Worker{plainGPU}, ExclusiveWorkers: []*model.Worker{exclGPU}}
+	tests := []struct {
+		name       string
+		hints      *model.RuntimeHints
+		hostTool   bool
+		wantReason string
+	}{
+		{"too few GPUs on the exclusive worker", &model.RuntimeHints{WorkerGroup: "g", Labels: "role=a", RequiresGPU: true, GPUs: 2},
+			false, "no online GPU worker can give a task 2 GPUs (largest 1"},
+		{"exclusive worker runs no host tools", &model.RuntimeHints{WorkerGroup: "g", Labels: "role=a"},
+			true, `no worker online in group "g" runs tools without a container`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ok, reason := canMatchTask(caps, tt.hints, tt.hostTool)
+			if ok || !strings.Contains(reason, tt.wantReason) {
+				t.Errorf("canMatchTask = %v %q, want false %q", ok, reason, tt.wantReason)
+			}
+		})
+	}
+}
+
 func TestRequirementKey_Labels(t *testing.T) {
 	task := &model.Task{RuntimeHints: &model.RuntimeHints{WorkerGroup: "g", Labels: "role=a,zone=x"}}
 	key := requirementKeyForTask(task)
@@ -335,5 +368,91 @@ func TestDetectStuckTasks_LabelsNeverFailed(t *testing.T) {
 	}
 	if got, _ := st.GetTask(ctx, "task_plain_unfit"); got.State != model.TaskStateFailed {
 		t.Errorf("unlabelled unfit task = %s, want FAILED (control)", got.State)
+	}
+}
+
+// labelsSubwfCWL is nonScatterSubwfCWL whose child's tool requires role=a.
+var labelsSubwfCWL = strings.Replace(nonScatterSubwfCWL, `    baseCommand: echo
+`, `    baseCommand: echo
+    hints:
+      "gowe:Execution":
+        labels: [role=a]
+`, 1)
+
+// M1, sub-workflow child: a child workflow row stored by a server that did
+// not know labels has the child's hash but no labels. The next submission
+// gets a fresh child row with the labels (not the stale one), and its
+// labelled step dispatches.
+func TestCreateChildSubmission_DedupSkipsRowWithoutLabels(t *testing.T) {
+	sched, st := testSetup(t)
+	sched.registry.Register(executor.NewWorkerExecutor(st, sched.logger))
+	ctx := context.Background()
+
+	// child ticks until the parent's step has a child whose step was
+	// dispatched, and returns the child and its step "echo".
+	child := func(subID string) (*model.Submission, *model.StepInstance) {
+		t.Helper()
+		for tick := 0; tick < 4; tick++ {
+			if err := sched.Tick(ctx); err != nil {
+				t.Fatalf("Tick: %v", err)
+			}
+		}
+		proxies := subworkflowProxies(t, st, subID)
+		if len(proxies) != 1 {
+			t.Fatalf("proxies = %d, want 1", len(proxies))
+		}
+		c := onlyChild(t, st, proxies[0].ID)
+		return c, getStepInstancesByStep(t, st, c.ID)["echo"]
+	}
+	labelsOf := func(wf *model.Workflow) string {
+		if len(wf.Steps) == 0 || wf.Steps[0].Hints == nil {
+			return ""
+		}
+		return wf.Steps[0].Hints.Labels
+	}
+
+	sub1 := registerGraphWorkflow(t, st, labelsSubwfCWL, map[string]any{"msg": "a"}, nil, "")
+	c1, si1 := child(sub1)
+	wf1, err := st.GetWorkflow(ctx, c1.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if si1.State == model.StepStateFailed {
+		t.Fatalf("first child: echo FAILED: %s", si1.Error)
+	}
+	if got := labelsOf(wf1); got != "role=a" {
+		t.Fatalf("first child row labels = %q, want role=a", got)
+	}
+	// Rewrite the child row as an older server would have stored it.
+	for i := range wf1.Steps {
+		if h := wf1.Steps[i].Hints; h != nil {
+			h.Labels = ""
+		}
+		if ti := wf1.Steps[i].ToolInline; ti != nil && ti.Hints != nil {
+			ti.Hints.Labels = ""
+		}
+	}
+	if err := st.UpdateWorkflow(ctx, wf1); err != nil {
+		t.Fatal(err)
+	}
+
+	sub2 := registerGraphWorkflow(t, st, labelsSubwfCWL, map[string]any{"msg": "b"}, nil, "")
+	c2, si2 := child(sub2)
+	if c2.WorkflowID == c1.WorkflowID {
+		t.Fatalf("second child reuses the stale row %s", c1.WorkflowID)
+	}
+	if si2.State == model.StepStateFailed {
+		t.Fatalf("second child: echo FAILED: %s", si2.Error)
+	}
+	wf2, err := st.GetWorkflow(ctx, c2.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := labelsOf(wf2); got != "role=a" {
+		t.Fatalf("second child row labels = %q, want role=a", got)
+	}
+	tasks := hintsByStep(t, sched, c2.ID)["echo"]
+	if len(tasks) != 1 || tasks[0].RuntimeHints == nil || tasks[0].RuntimeHints.Labels != "role=a" {
+		t.Fatalf("echo tasks = %+v, want one requiring role=a", tasks)
 	}
 }

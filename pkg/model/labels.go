@@ -166,3 +166,33 @@ func MissingLabels(have string, want []string) []string {
 	}
 	return missing
 }
+
+// SameStepLabels reports whether every step of a and b (matched by id)
+// requires the same worker labels (StepHints.Labels), with the same step
+// ids. A workflow row stored by a server that did not know
+// gowe:Execution.labels has the same text, hence the same content hash, as
+// a fresh parse but no labels: registration dedup treats such a row as no
+// hit.
+func SameStepLabels(a, b *Workflow) bool {
+	if len(a.Steps) != len(b.Steps) {
+		return false
+	}
+	labels := make(map[string]string, len(a.Steps))
+	for _, st := range a.Steps {
+		labels[st.ID] = stepHintLabels(st)
+	}
+	for _, st := range b.Steps {
+		l, ok := labels[st.ID]
+		if !ok || l != stepHintLabels(st) {
+			return false
+		}
+	}
+	return true
+}
+
+func stepHintLabels(st Step) string {
+	if st.Hints == nil {
+		return ""
+	}
+	return st.Hints.Labels
+}

@@ -211,7 +211,7 @@ hints:
 
 - **Grammar.** Each label is `key=value`; key and value each match `^[a-z0-9][a-z0-9._-]{0,62}$` (lower case).
   The key `host` and every key starting with `gowe` are reserved. At most 6 labels, unique keys. Anything else
-  fails registration (400).
+  fails registration (400), and so does an empty list (`labels: []`: omit the key instead).
 - **Placement.** On a CommandLineTool's hints, or on the hints of a step that runs a CommandLineTool; the step's
   list replaces the tool's as a whole (as `worker_group`). Refused (400) on a Workflow, on a step that runs a
   sub-workflow or an ExpressionTool, on a `gowe:Service` tool or its step, and together with an `executor` other
@@ -225,7 +225,11 @@ hints:
   priority** over the others. A worker with `--exclusive-label` takes only tasks that require every exclusive
   label (and never a task without labels); it is no capacity for the group's other tasks.
 - **Upgrade.** A workflow registered before the server knew `labels` keeps its old routing data: its labelled
-  steps fail with "register the workflow again". Register it again after the upgrade.
+  steps fail with "register the workflow again". Register the same text again after the upgrade (no `force`
+  needed): registration skips the deduplication against a stored row whose step labels differ from the new
+  parse and stores a new workflow with the labels. Then submit against the new workflow: by name (the newest
+  row of a name is used) or by its new id; submissions against the old id keep failing. A sub-workflow's child
+  row stored by an older server is replaced the same way at the next submission.
 
 **Override container image:**
 
