@@ -94,10 +94,12 @@ hints:
   step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
-- `gpu_placement: spread` makes the server prefer, among the devices the share fits on, one with no service at all,
-  then the one with the fewest shares, then the one with the most free memory, then inventory order (also for each of
-  the devices of a service with `gpu_count` above 1). Use it for copies of a GPU-bound service that should not share
-  a device while another is empty. It is a preference only: it never makes a service wait and never uses a device
+- `gpu_placement: spread` makes the server prefer, among the devices the share fits on, one with no GoWe hold at all
+  (no share and no whole-GPU service), then the one with the fewest shares, then the one with the most free memory,
+  then inventory order (also for each of the devices of a service with `gpu_count` above 1). "Empty" is GoWe's
+  accounting, not a physically idle GPU: a device used by a process GoWe did not start counts as empty when the share
+  fits by the usual rule (declared shares, reserve and the fresh usage report). Use it for copies of a GPU-bound
+  service that should not share a device while another is empty. It is a preference only: it never makes a service wait and never uses a device
   the default `pack` would not. It is valid wherever `gpu_memory` is and only with it (else 400); a step's value
   replaces the tool's.
 - Include the CUDA context in `gpu_memory`: every process adds its own context on the device, about 0.6 GiB more
@@ -147,8 +149,8 @@ hints:
   4 decimals of the device total, or an unknown device total), the worker reports the service FAILED before it starts
   instead of leaving the default in place.
 - Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`, or
-  `gpu_placement`) creates a new row instead of returning the old one, because the old row has no GPU memory (or no
-  placement).
+  `gpu_placement: spread`) creates a new row instead of returning the old one, because the old row has no GPU memory
+  (or no spread). `gpu_placement: pack` is the default, so a row without the key still matches it.
 
 ### Executor Selection
 
@@ -733,7 +735,8 @@ A task created from a service step is a service task (`is_service`). The server 
   shares: a service with `gpu_memory` fits a device when the declared memory of the shares already on it, plus its
   own, plus a reserve of 1024 MiB per device, is at most the device's total memory. Shares go to a device that
   already holds a share first (so empty devices stay free for whole-GPU services), then to the tightest fit, then in
-  inventory order (with `gpu_placement: spread`: a device without shares first, then the fewest shares, then the most
+  inventory order (with `gpu_placement: spread`: a device without a GoWe hold first, whatever processes outside GoWe use on it
+  as long as the share fits, then the fewest shares, then the most
   free memory, then inventory order); whole devices are the first free ones in inventory order. With `gpu_count` above 1 the service
   gets that many distinct devices with `gpu_memory` on each. A device whose fresh usage report (the worker's
   heartbeat, at most 2 minutes old) shows less free memory than the declared amount plus the 1024 MiB reserve is

@@ -106,7 +106,7 @@ hints:
     gpu: true                  # Needs 1 GPU (--gpu worker)
     gpu_count: 2               # Needs N GPUs (wins over gpu); also cwltool:CUDARequirement.cudaDeviceCountMin, larger wins
     gpu_memory: 24GiB          # gowe:Service tools only: GPU memory per GPU (MiB int or "24GiB"/"512MiB"); step's value wins; needs a --gpu-share worker and a server of the same release to share a GPU
-    gpu_placement: spread      # with gpu_memory only: "pack" (default, a shared GPU first) or "spread" (an empty GPU first); step's value wins
+    gpu_placement: spread      # with gpu_memory only: "pack" (default, a shared GPU first) or "spread" (a GPU with no GoWe hold first; foreign use counts only through the fit rule); step's value wins
 
   gowe:ResourceData:
     datasets:

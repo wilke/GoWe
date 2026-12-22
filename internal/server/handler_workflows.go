@@ -66,7 +66,8 @@ func registrationWarnings(validatorWarns []model.FieldError, other []string) []s
 }
 
 // sameGPUHints reports whether the steps of a and b carry the same GPU count,
-// GPU memory and GPU placement hints (steps compared by position; a service workflow has
+// GPU memory and effective GPU placement (spread or not: an explicit pack
+// equals no key) (steps compared by position; a service workflow has
 // exactly one).
 func sameGPUHints(a, b *model.Workflow) bool {
 	if len(a.Steps) != len(b.Steps) {
@@ -75,12 +76,12 @@ func sameGPUHints(a, b *model.Workflow) bool {
 	for i := range a.Steps {
 		var ga, gb int
 		var ma, mb int64
-		var pa, pb string
+		var pa, pb bool // effective placement: spread or not ("" = "pack")
 		if h := a.Steps[i].Hints; h != nil {
-			ga, ma, pa = h.GPUs, h.GPUMemoryMB, h.GPUPlacement
+			ga, ma, pa = h.GPUs, h.GPUMemoryMB, h.GPUPlacement == model.GPUPlacementSpread
 		}
 		if h := b.Steps[i].Hints; h != nil {
-			gb, mb, pb = h.GPUs, h.GPUMemoryMB, h.GPUPlacement
+			gb, mb, pb = h.GPUs, h.GPUMemoryMB, h.GPUPlacement == model.GPUPlacementSpread
 		}
 		if ga != gb || ma != mb || pa != pb {
 			return false
