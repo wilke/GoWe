@@ -108,7 +108,7 @@ func TestCreateSubmission_ServiceImageStorageToken(t *testing.T) {
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv, st, logs := storageAPIServer(t, WithGroupPolicy(svcGroupPolicy(t, "llm")))
+			srv, st, logs := storageAPIServer(t)
 			svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
 			wfID := storeServiceImageWorkflow(t, srv, "wf_svc_img_"+string(rune('a'+i)), tt.imageHost)
 			inputs := map[string]any{"port": 8000}

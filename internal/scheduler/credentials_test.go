@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/me/gowe/internal/executor"
-	"github.com/me/gowe/internal/groupacl"
 	"github.com/me/gowe/internal/parser"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/toolhash"
@@ -299,14 +298,6 @@ func newCredEnv(t *testing.T, rawCWL string, cfg func(*Config), outputDest strin
 	}
 	for _, m := range mods {
 		m(sub)
-	}
-	if model.IsServiceUsername(sub.SubmittedBy) {
-		// A service identity uses only groups whose rule lists it: list it
-		// in the groups these tests' workflows use.
-		l.SetGroupPolicy(loadTestGroupPolicy(t, st, testPolicy{rules: []model.WorkerGroupPolicy{
-			{Group: groupacl.DefaultGroup, Users: []string{sub.SubmittedBy}},
-			{Group: "llm", Users: []string{sub.SubmittedBy}},
-		}}))
 	}
 	if err := st.CreateSubmission(ctx, sub); err != nil {
 		t.Fatal(err)

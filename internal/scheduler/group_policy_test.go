@@ -260,9 +260,11 @@ func TestDispatchStep_GroupPolicy(t *testing.T) {
 
 // A manager of a group may send tasks to it without being in its users; a
 // manager of another group may not.
-// A service identity uses only a group whose rule lists it: no rules, a nil
-// policy, an unlisted group and the unlisted default group are all denied at
-// dispatch, without a task.
+// A service identity is treated like any signed-in user who is neither admin
+// nor manager: a group whose rule does not list it (admins: true included)
+// is denied at dispatch, without a task; a group without a rule, the default
+// group, no rules and a nil policy dispatch; default-deny closes an unlisted
+// group.
 func TestDispatchStep_GroupPolicy_ServiceIdentity(t *testing.T) {
 	const svc = "router@service.gowe"
 	gpuLabel := map[string]string{"worker_group": "gpu"}
@@ -274,10 +276,11 @@ func TestDispatchStep_GroupPolicy_ServiceIdentity(t *testing.T) {
 		policy   *testPolicy // nil = no policy set
 		deniedIn string      // "" = dispatched
 	}{
-		{"unlisted group denied", groupStepHintCWL, nil, &gpuPolicy, "gpu"},
-		{"default group not listed denied", groupNoHintCWL, nil, &gpuPolicy, "default"},
-		{"default-deny off and no rules denied", groupNoHintCWL, nil, &testPolicy{}, "default"},
-		{"nil policy denied", groupStepHintCWL, nil, nil, "gpu"},
+		{"rule not listing it (admins: true) denied", groupStepHintCWL, nil, &gpuPolicy, "gpu"},
+		{"default group without a rule dispatched", groupNoHintCWL, nil, &gpuPolicy, ""},
+		{"no rules dispatched", groupStepHintCWL, nil, &testPolicy{}, ""},
+		{"nil policy dispatched", groupStepHintCWL, nil, nil, ""},
+		{"default-deny, group without a rule denied", groupStepHintCWL, nil, &testPolicy{defaultDeny: true}, "gpu"},
 		{"listed by step hint dispatched", groupStepHintCWL, nil, &listed, ""},
 		{"listed by label dispatched", groupNoHintCWL, gpuLabel, &listed, ""},
 	}
@@ -295,8 +298,7 @@ func TestDispatchStep_GroupPolicy_ServiceIdentity(t *testing.T) {
 				if got.State != model.SubmissionStateFailed {
 					t.Fatalf("submission state = %s, want FAILED", got.State)
 				}
-				reason := `service identity "` + svc + `" may not use worker group "` + tt.deniedIn +
-					`": a service identity can use only worker groups whose rule lists it in users`
+				reason := `submitter "` + svc + `" may not use worker group "` + tt.deniedIn + `"`
 				si := getStepInstancesByStep(t, st, subID)["s"]
 				if si.State != model.StepStateFailed || si.Error != reason {
 					t.Errorf("step = %s %q, want FAILED %q", si.State, si.Error, reason)
@@ -622,7 +624,7 @@ func TestResubmitRetrying_GroupPolicy(t *testing.T) {
 }
 
 // A service identity's retry is refused once its group's rule no longer
-// lists it, with the service identity's reason.
+// lists it, with the same reason as for any submitter.
 func TestResubmitRetrying_GroupPolicy_ServiceIdentity(t *testing.T) {
 	ctx := context.Background()
 	const svc = "router@service.gowe"
@@ -653,9 +655,6 @@ func TestResubmitRetrying_GroupPolicy_ServiceIdentity(t *testing.T) {
 		t.Fatalf("GetTask: %v", err)
 	}
 	reason := groupacl.DeniedReason(svc, "gpu")
-	if !strings.HasPrefix(reason, `service identity "`+svc+`"`) {
-		t.Fatalf("DeniedReason = %q, want the service identity's text", reason)
-	}
 	if got.State != model.TaskStateFailed || got.Stderr != reason {
 		t.Fatalf("task = %s %q, want FAILED %q", got.State, got.Stderr, reason)
 	}

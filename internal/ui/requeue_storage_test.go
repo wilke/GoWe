@@ -47,15 +47,13 @@ func seedStorageSubmission(t *testing.T, st *store.SQLiteStore, subID, taskID st
 // reason and the task stays FAILED.
 func TestRequeueHandlers_StorageCredential(t *testing.T) {
 	admin := &model.Session{ID: "s1", Username: "ui-admin", Role: string(model.RoleAdmin)}
-	// A service identity uses only groups whose rule lists it.
-	routerPolicy := loadUIGroupPolicy(t, &model.WorkerGroupPolicy{Group: "default", Users: []string{model.ServiceUsername("router")}})
 	for _, handler := range []string{"resume", "recompute-failed", "task-recompute"} {
 		t.Run(handler+": attached again", func(t *testing.T) {
 			st := setupTestStore(t)
 			defer st.Close()
 			seedStorageSubmission(t, st, "sub_rqs", "task_rqs")
 			loop := scheduler.NewLoop(st, executor.NewRegistry(quietLogger()), scheduler.DefaultConfig(), quietLogger())
-			u := New(st, quietLogger(), Config{Credentials: loop, GroupPolicy: routerPolicy})
+			u := New(st, quietLogger(), Config{Credentials: loop})
 
 			w := callRequeue(t, u, handler, "sub_rqs", "task_rqs", admin)
 			if w.Code != http.StatusOK {
@@ -81,7 +79,7 @@ func TestRequeueHandlers_StorageCredential(t *testing.T) {
 				t.Fatal(err)
 			}
 			loop := scheduler.NewLoop(st, executor.NewRegistry(quietLogger()), scheduler.DefaultConfig(), quietLogger())
-			u := New(st, quietLogger(), Config{Credentials: loop, GroupPolicy: routerPolicy})
+			u := New(st, quietLogger(), Config{Credentials: loop})
 
 			w := callRequeue(t, u, handler, "sub_rqs", "task_rqs", admin)
 			if w.Code != http.StatusForbidden {

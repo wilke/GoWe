@@ -350,31 +350,25 @@ func (p *Policy) rules() *snapshot {
 }
 
 // userIsAdmin reports whether username is a server admin. The anonymous
-// (empty) username never is.
+// (empty) username and a username in the service realm
+// (model.IsServiceUsername) never are, whatever the admin lookup says.
 func (p *Policy) userIsAdmin(username string) bool {
-	return username != "" && p.isAdmin != nil && p.isAdmin(username)
+	return username != "" && !model.IsServiceUsername(username) && p.isAdmin != nil && p.isAdmin(username)
 }
 
 // Allowed reports whether username may use group ("" and "default" are the
 // default group). The anonymous username ("anonymous", as unauthenticated
 // REST submissions are stored) is treated exactly like "": never in a users
 // list, never an admin. A manager of a group may always use it. A username
-// in the service realm (model.IsServiceUsername) may use only a group whose
-// rule lists it in users: never an unlisted group (the default group
-// included), never without rules, a nil policy included.
+// in the service realm (model.IsServiceUsername) is treated like any other
+// signed-in user, except that it is never an admin and never a manager: a
+// group with a rule admits it only when the rule lists it in users.
 func (p *Policy) Allowed(username, group string) bool {
 	return p.allowedIn(p.rules(), username, group)
 }
 
 // allowedIn is Allowed against the snapshot s (nil = no rules).
 func (p *Policy) allowedIn(s *snapshot, username, group string) bool {
-	if model.IsServiceUsername(username) {
-		if s == nil {
-			return false
-		}
-		r, listed := s.groups[normalizeGroup(group)]
-		return listed && r.users[username]
-	}
 	if s == nil {
 		return true
 	}
@@ -463,16 +457,16 @@ func (p *Policy) Groups() []string {
 }
 
 // Check returns nil when username may use every group in groups, else an
-// error naming the first denied group: `user "X" may not use worker group "Y"`
-// (for a service identity serviceDenied's text). Every group is checked
-// against the same rules, even when a Reload happens meanwhile.
+// error naming the first denied group: `user "X" may not use worker group "Y"`.
+// Every group is checked against the same rules, even when a Reload happens
+// meanwhile.
 func (p *Policy) Check(username string, groups []string) error {
 	s := p.rules()
+	if s == nil {
+		return nil
+	}
 	for _, g := range groups {
 		if !p.allowedIn(s, username, g) {
-			if model.IsServiceUsername(username) {
-				return errors.New(serviceDenied(username, g))
-			}
 			return fmt.Errorf("user %q may not use worker group %q", username, normalizeGroup(g))
 		}
 	}
@@ -481,19 +475,10 @@ func (p *Policy) Check(username string, groups []string) error {
 
 // DeniedReason is the reason recorded when the task of a submission by
 // username is refused group: `submitter "X" may not use worker group "Y"`
-// ("" is reported as "default"; for a service identity serviceDenied's
-// text). Used at dispatch and where an existing task is re-queued (scheduler
-// retry, UI resume/recompute).
+// ("" is reported as "default"). Used at dispatch and where an existing task
+// is re-queued (scheduler retry, UI resume/recompute).
 func DeniedReason(username, group string) string {
-	if model.IsServiceUsername(username) {
-		return serviceDenied(username, group)
-	}
 	return fmt.Sprintf("submitter %q may not use worker group %q", username, normalizeGroup(group))
-}
-
-// serviceDenied is the refusal text for a service identity.
-func serviceDenied(username, group string) string {
-	return fmt.Sprintf("service identity %q may not use worker group %q: a service identity can use only worker groups whose rule lists it in users", username, normalizeGroup(group))
 }
 
 // SubmissionGroups returns the worker groups a submission is known to use at

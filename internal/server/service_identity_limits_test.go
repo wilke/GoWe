@@ -22,33 +22,39 @@ func svcLimitsRegister(t *testing.T, srv *Server, name, cwl, token string) (int,
 	return w.Code, wf.ID, env
 }
 
-// A service identity's submission is refused (403) for a worker group whose
-// rule does not list it, the default group included, and with no rules at
-// all; it is accepted for a group whose rule lists it. A human's is
+// A service identity's submission follows the worker group rules like any
+// signed-in user's: accepted with no rules at all, for a group without a rule
+// and for the default group; refused (403) for a group whose rule does not
+// list it (admins: true included) and, with default_deny, for a group
+// without a rule; accepted for a group whose rule lists it. A human's is
 // unchanged.
 func TestServiceIdentity_SubmissionGroups(t *testing.T) {
 	svcUser := model.ServiceUsername(svcTestName)
 	svcDenied := func(group string) string {
-		return `service identity "` + svcUser + `" may not use worker group "` + group +
-			`": a service identity can use only worker groups whose rule lists it in users`
+		return `user "` + svcUser + `" may not use worker group "` + group + `"`
 	}
 	tests := []struct {
-		name     string
-		rules    map[string]string // group -> rule body, set by the admin
-		hints    string
-		labels   map[string]string
-		human    bool
-		wantCode int
-		wantMsg  string
+		name        string
+		rules       map[string]string // group -> rule body, set by the admin
+		defaultDeny bool
+		hints       string
+		labels      map[string]string
+		human       bool
+		wantCode    int
+		wantMsg     string
 	}{
-		{name: "unlisted group refused", rules: map[string]string{"gpu": `{"users":["alice"]}`}, hints: gpStepHint,
+		{name: "group with a rule not listing it refused", rules: map[string]string{"gpu": `{"users":["alice"]}`}, hints: gpStepHint,
 			wantCode: http.StatusForbidden, wantMsg: svcDenied("gpu")},
-		{name: "group without a rule refused", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+		{name: "admins: true, not listed: refused", rules: map[string]string{"gpu": `{"users":["alice"],"admins":true}`},
+			labels: map[string]string{"worker_group": "gpu"}, wantCode: http.StatusForbidden, wantMsg: svcDenied("gpu")},
+		{name: "group without a rule accepted", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+			labels: map[string]string{"worker_group": "esmfold"}, wantCode: http.StatusCreated},
+		{name: "default group without a rule accepted", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+			labels: map[string]string{"worker_group": "default"}, wantCode: http.StatusCreated},
+		{name: "no rules at all accepted", labels: map[string]string{"worker_group": "gpu"},
+			wantCode: http.StatusCreated},
+		{name: "default_deny, group without a rule refused", defaultDeny: true,
 			labels: map[string]string{"worker_group": "esmfold"}, wantCode: http.StatusForbidden, wantMsg: svcDenied("esmfold")},
-		{name: "default group without a rule refused", rules: map[string]string{"gpu": `{"users":["alice"]}`},
-			labels: map[string]string{"worker_group": "default"}, wantCode: http.StatusForbidden, wantMsg: svcDenied("default")},
-		{name: "no rules at all refused", labels: map[string]string{"worker_group": "gpu"},
-			wantCode: http.StatusForbidden, wantMsg: svcDenied("gpu")},
 		{name: "listed group accepted", rules: map[string]string{"gpu": `{"users":["alice","` + svcUser + `"]}`}, hints: gpStepHint,
 			wantCode: http.StatusCreated},
 		{name: "human, no rules at all: accepted", labels: map[string]string{"worker_group": "gpu"}, human: true,
@@ -62,6 +68,11 @@ func TestServiceIdentity_SubmissionGroups(t *testing.T) {
 			for group, body := range tt.rules {
 				if w, _ := wgDo(t, srv, "PUT", workerGroupsPath+"/"+group, body, adminAuthToken); w.Code != http.StatusOK {
 					t.Fatalf("PUT %s: %d %s", group, w.Code, w.Body.String())
+				}
+			}
+			if tt.defaultDeny {
+				if w, _ := wgDo(t, srv, "PUT", workerGroupsPath+"-default-deny", `{"default_deny":true}`, adminAuthToken); w.Code != http.StatusOK {
+					t.Fatalf("PUT default-deny: %d %s", w.Code, w.Body.String())
 				}
 			}
 			svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)

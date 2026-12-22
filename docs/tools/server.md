@@ -418,11 +418,10 @@ gowe admin worker-groups delete model-router
   group name `default`.
 - Anonymous submitters (unauthenticated REST submissions, stored as user `anonymous`) are never in a `users` list
   and never admins; `anonymous` cannot be put in a `users` list.
-- A service identity (`<name>@service.gowe`, a service token) may use only a group whose rule lists it in `users`:
-  never a group without a rule (the default group included, whatever `default_deny` says), never with no rules at
-  all; `admins: true` does not admit it.
-- Nothing stored (no rules, no `default_deny`) means no restriction (the behaviour before this policy existed),
-  except for service identities.
+- A service identity (`<name>@service.gowe`, a service token) follows these rules like any signed-in user; it is
+  never a server admin or a manager, so `admins: true` does not admit it. To close a group to programs, give it a
+  rule that does not list them.
+- Nothing stored (no rules, no `default_deny`) means no restriction (the behaviour before this policy existed).
 
 The API refuses (400) a group name that is not letters, digits, `.`, `_` or `-` starting with a letter or digit (the
 rule tool blessings use; no surrounding whitespace, `default` for the default group) or is longer than 64 bytes, an
