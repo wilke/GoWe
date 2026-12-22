@@ -304,7 +304,15 @@ type taskRequirementKey struct {
 type stuckTracker struct {
 	lastCounts map[taskRequirementKey]int
 	staleTicks map[taskRequirementKey]int
+	// loggedAt is when the stuck message of a key was last logged
+	// (rate limit, stuckLogInterval); removed when the key makes progress
+	// or has no queued task any more.
+	loggedAt map[taskRequirementKey]time.Time
 }
+
+// stuckLogInterval is how often the stuck message of one requirement key is
+// logged again while its tasks stay queued without progress.
+const stuckLogInterval = 10 * time.Minute
 
 // NewLoop creates a new scheduler loop.
 func NewLoop(st store.Store, reg *executor.Registry, cfg Config, logger *slog.Logger) *Loop {
@@ -322,6 +330,7 @@ func NewLoop(st store.Store, reg *executor.Registry, cfg Config, logger *slog.Lo
 		stuck: stuckTracker{
 			lastCounts: make(map[taskRequirementKey]int),
 			staleTicks: make(map[taskRequirementKey]int),
+			loggedAt:   make(map[taskRequirementKey]time.Time),
 		},
 	}
 }
@@ -2481,12 +2490,20 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 // a hint — workers without container runtimes can still execute tools bare.
 // Container runtime matching is handled by CheckoutTask at checkout time.
 func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool) (bool, string) {
+	matched, reason := matchWorkers(caps, hints, hostTool, false)
+	return len(matched) > 0, reason
+}
+
+// matchWorkers is canMatchTask's rule: it returns the online workers that
+// could run the task (only the first one found unless all is set) and, when
+// there is none, the reason.
+func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool, all bool) ([]*model.Worker, string) {
 	wantLabels := ""
 	if hints != nil {
 		wantLabels = hints.Labels
 	}
 	if caps.OnlineCount == 0 && (wantLabels == "" || len(caps.ExclusiveWorkers) == 0) {
-		return false, "no online workers"
+		return nil, "no online workers"
 	}
 
 	wantGroup := ""
@@ -2519,9 +2536,13 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 	// Fast path: no constraints beyond "any worker" (caps.Workers holds no
 	// exclusive worker, and every other worker takes a task without labels).
 	if wantLabels == "" && wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage && !wantFetch {
-		return true, ""
+		if !all {
+			return caps.Workers[:1], ""
+		}
+		return caps.Workers, ""
 	}
 
+	var matched []*model.Worker
 	candidates := caps.Workers
 	if wantLabels != "" {
 		candidates = append(slices.Clone(caps.Workers), caps.ExclusiveWorkers...)
@@ -2584,7 +2605,13 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 				continue
 			}
 		}
-		return true, ""
+		matched = append(matched, w)
+		if !all {
+			break
+		}
+	}
+	if len(matched) > 0 {
+		return matched, ""
 	}
 
 	// Build descriptive reason.
@@ -2737,7 +2764,7 @@ func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool 
 	if len(reasons) == 0 {
 		reasons = append(reasons, "no single worker satisfies all constraints simultaneously")
 	}
-	return false, strings.Join(reasons, "; ")
+	return nil, strings.Join(reasons, "; ")
 }
 
 // runsHostTools reports whether w takes tasks that run without a container:
@@ -3651,7 +3678,11 @@ func formatChildError(child *model.Submission) string {
 // detectStuckTasks identifies classes of QUEUED worker tasks making zero progress.
 // Tasks are grouped by their scheduling requirements; if a group's count hasn't
 // decreased for StuckTaskThreshold consecutive ticks AND no capable worker exists,
-// an error is logged and optionally the oldest task is failed.
+// an error is logged and optionally the oldest task is failed. With a capable
+// worker it is a WARN, or an INFO when every capable worker has no free slot.
+// The message of a key is logged at the threshold, then at most once per
+// stuckLogInterval until the key makes progress; the fail action is not
+// rate limited.
 func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) error {
 	queuedTasks, err := l.store.GetTasksByState(ctx, model.TaskStateQueued)
 	if err != nil {
@@ -3674,6 +3705,10 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 	}
 
 	caps := l.workerCapabilities()
+	// RUNNING worker tasks per worker id, read at most once per call and
+	// only when a matchable key is due to be logged.
+	var running map[string]int
+	runningRead := false
 
 	for key, count := range currentCounts {
 		lastCount, existed := l.stuck.lastCounts[key]
@@ -3683,6 +3718,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 		} else {
 			// Progress made or new key.
 			l.stuck.staleTicks[key] = 0
+			delete(l.stuck.loggedAt, key)
 		}
 		l.stuck.lastCounts[key] = count
 
@@ -3705,20 +3741,38 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 			continue
 		}
 
-		if !canMatch {
-			l.logger.Error("stuck tasks: no capable worker",
-				"count", count, "reason", reason,
-				"group", key.WorkerGroup,
-				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
-				"stale_ticks", l.stuck.staleTicks[key])
-		} else {
-			l.logger.Warn("stuck tasks: queued but not being picked up",
-				"count", count,
-				"group", key.WorkerGroup,
-				"prestage", key.PrestageIDs,
-				"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
-				"stale_ticks", l.stuck.staleTicks[key])
+		// Logged when the threshold is reached, then at most once per
+		// stuckLogInterval while the key makes no progress.
+		if last, logged := l.stuck.loggedAt[key]; !logged || time.Since(last) >= stuckLogInterval {
+			l.stuck.loggedAt[key] = time.Now()
+			if !canMatch {
+				l.logger.Error("stuck tasks: no capable worker",
+					"count", count, "reason", reason,
+					"group", key.WorkerGroup,
+					"prestage", key.PrestageIDs,
+					"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
+					"stale_ticks", l.stuck.staleTicks[key])
+			} else {
+				level, msg := slog.LevelWarn, "stuck tasks: queued but not being picked up"
+				if !runningRead {
+					runningRead = true
+					if running, err = l.store.CountRunningTasksByWorker(ctx); err != nil {
+						// Unknown: keep the WARN.
+						l.logger.Debug("stuck detection: count running tasks", "error", err)
+						running = nil
+					}
+				}
+				// Every capable worker busy: the tasks wait their turn.
+				if running != nil && !anyFreeSlot(caps, hints, key.HostTool, running) {
+					level, msg = slog.LevelInfo, "tasks waiting for a free worker slot"
+				}
+				l.logger.Log(ctx, level, msg,
+					"count", count,
+					"group", key.WorkerGroup,
+					"prestage", key.PrestageIDs,
+					"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
+					"stale_ticks", l.stuck.staleTicks[key])
+			}
 		}
 
 		// A task that requires worker labels waits for a worker with them
@@ -3780,10 +3834,30 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 		if currentCounts[key] == 0 {
 			delete(l.stuck.lastCounts, key)
 			delete(l.stuck.staleTicks, key)
+			delete(l.stuck.loggedAt, key)
 		}
 	}
 
 	return nil
+}
+
+// anyFreeSlot reports whether a worker that could run tasks with these hints
+// holds fewer RUNNING tasks than its slots (--concurrency; a worker that did
+// not report slots runs one task at a time). running is
+// CountRunningTasksByWorker's map. Only the slot count is looked at: a
+// worker with a free slot whose cores, RAM or GPUs are taken counts as free.
+func anyFreeSlot(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool, running map[string]int) bool {
+	workers, _ := matchWorkers(caps, hints, hostTool, true)
+	for _, w := range workers {
+		slots := 1
+		if w.Slots != nil {
+			slots = *w.Slots
+		}
+		if running[w.ID] < slots {
+			return true
+		}
+	}
+	return false
 }
 
 // requirementKeyForTask builds a taskRequirementKey from a task's runtime hints.
