@@ -10,9 +10,11 @@ below cover the exceptions.
   does not list them, including groups without a rule, the default group and servers without rules. 0.45.1 treats
   them like signed-in users: groups without a rule and the default group are open to them (with `default_deny` on,
   only the default group among those), and a group with a rule admits them only when it lists them in `users`
-  (`admins: true` does not). Operators who want a group closed to programs give it a rule. Rules written for
-  0.45.0 that list a service identity keep working. The other 0.45.0 limits for service identities (workflow
-  replace, names, ownership) are unchanged.
+  (`admins: true` does not). **Before upgrading from 0.45.0**: every group without a rule, the default group
+  included, becomes open to every service token again; give a group a rule if it must stay closed to programs.
+  Rules written for 0.45.0 that list a service identity keep working. A rule on the default group that was created
+  only to admit a program under 0.45.0 still closes the default group to everyone it does not list, and can now be
+  deleted. The other 0.45.0 limits for service identities (workflow replace, names, ownership) are unchanged.
 
 ## 0.40.x → next
 
