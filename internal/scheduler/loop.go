@@ -308,7 +308,17 @@ type stuckTracker struct {
 	// last logged (rate limit, stuckLogInterval); kept across progress,
 	// removed only when the key has no queued task any more.
 	loggedAt map[taskRequirementKey]stuckLog
+	// freeSlotTicks counts the consecutive ticks at or past the threshold
+	// on which a capable worker of the key had a free slot (debounce,
+	// stuckFreeSlotTicks); reset when none had one.
+	freeSlotTicks map[taskRequirementKey]int
 }
+
+// stuckFreeSlotTicks is how many consecutive ticks a capable worker with a
+// free slot must be seen before queued tasks count as not being picked up:
+// a tick between a task's end and the worker's next checkout sees a free
+// slot for a moment although the tasks are only waiting.
+const stuckFreeSlotTicks = 10
 
 // stuckLog is the last stuck message logged for a key: when, and its level
 // (INFO waiting for a slot < WARN not picked up < ERROR no capable worker).
@@ -335,9 +345,10 @@ func NewLoop(st store.Store, reg *executor.Registry, cfg Config, logger *slog.Lo
 		unsupportedSteps:     make(map[string]string),
 		prestageFailures:     make(map[string]int),
 		stuck: stuckTracker{
-			lastCounts: make(map[taskRequirementKey]int),
-			staleTicks: make(map[taskRequirementKey]int),
-			loggedAt:   make(map[taskRequirementKey]stuckLog),
+			lastCounts:    make(map[taskRequirementKey]int),
+			staleTicks:    make(map[taskRequirementKey]int),
+			loggedAt:      make(map[taskRequirementKey]stuckLog),
+			freeSlotTicks: make(map[taskRequirementKey]int),
 		},
 	}
 }
@@ -2497,20 +2508,21 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 // a hint — workers without container runtimes can still execute tools bare.
 // Container runtime matching is handled by CheckoutTask at checkout time.
 func canMatchTask(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool) (bool, string) {
-	matched, reason := matchWorkers(caps, hints, hostTool, false)
-	return len(matched) > 0, reason
+	ok, _, reason := matchWorkers(caps, hints, hostTool, false)
+	return ok, reason
 }
 
-// matchWorkers is canMatchTask's rule: it returns the online workers that
-// could run the task (only the first one found unless all is set) and, when
-// there is none, the reason.
-func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool, all bool) ([]*model.Worker, string) {
+// matchWorkers is canMatchTask's rule: it reports whether the task can be
+// matched, the online workers that could run it (only the first one found
+// unless all is set; the fast path gives caps.Workers, which may be empty
+// when OnlineCount disagrees with it) and, when it cannot, the reason.
+func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool, all bool) (bool, []*model.Worker, string) {
 	wantLabels := ""
 	if hints != nil {
 		wantLabels = hints.Labels
 	}
 	if caps.OnlineCount == 0 && (wantLabels == "" || len(caps.ExclusiveWorkers) == 0) {
-		return nil, "no online workers"
+		return false, nil, "no online workers"
 	}
 
 	wantGroup := ""
@@ -2543,10 +2555,7 @@ func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool,
 	// Fast path: no constraints beyond "any worker" (caps.Workers holds no
 	// exclusive worker, and every other worker takes a task without labels).
 	if wantLabels == "" && wantGroup == "" && len(prestageIDs) == 0 && !wantGPU && wantCores == 0 && wantRam == 0 && !hostTool && !wantImage && !wantFetch {
-		if !all {
-			return caps.Workers[:1], ""
-		}
-		return caps.Workers, ""
+		return true, caps.Workers, ""
 	}
 
 	var matched []*model.Worker
@@ -2618,7 +2627,7 @@ func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool,
 		}
 	}
 	if len(matched) > 0 {
-		return matched, ""
+		return true, matched, ""
 	}
 
 	// Build descriptive reason.
@@ -2771,7 +2780,7 @@ func matchWorkers(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool,
 	if len(reasons) == 0 {
 		reasons = append(reasons, "no single worker satisfies all constraints simultaneously")
 	}
-	return nil, strings.Join(reasons, "; ")
+	return false, nil, strings.Join(reasons, "; ")
 }
 
 // runsHostTools reports whether w takes tasks that run without a container:
@@ -3726,6 +3735,8 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 		} else {
 			// Progress made or new key.
 			l.stuck.staleTicks[key] = 0
+			// Tasks were taken: the free slots seen were used.
+			delete(l.stuck.freeSlotTicks, key)
 		}
 		l.stuck.lastCounts[key] = count
 
@@ -3750,19 +3761,33 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 
 		level := slog.LevelError
 		if canMatch {
-			level = slog.LevelWarn
 			if !runningRead {
 				runningRead = true
 				if running, err = l.store.CountRunningTasksByWorker(ctx); err != nil {
-					// Unknown: keep the WARN.
 					l.logger.Debug("stuck detection: count running tasks", "error", err)
 					running = nil
 				}
 			}
-			// Every capable worker busy: the tasks wait their turn.
-			if running != nil && !anyFreeSlot(caps, hints, key.HostTool, running) {
+			switch {
+			case running == nil:
+				// Slots unknown: WARN, as before slots were looked at, so a
+				// store failure never hides tasks that are not picked up.
+				level = slog.LevelWarn
+			case anyFreeSlot(caps, hints, key.HostTool, running):
+				// A free slot counts only once seen on
+				// stuckFreeSlotTicks ticks in a row.
+				l.stuck.freeSlotTicks[key]++
+				level = slog.LevelInfo
+				if l.stuck.freeSlotTicks[key] >= stuckFreeSlotTicks {
+					level = slog.LevelWarn
+				}
+			default:
+				// Every capable worker busy: the tasks wait their turn.
+				l.stuck.freeSlotTicks[key] = 0
 				level = slog.LevelInfo
 			}
+		} else {
+			l.stuck.freeSlotTicks[key] = 0
 		}
 		// Logged when the threshold is reached, then at most once per
 		// stuckLogInterval while the key has queued tasks, except at once
@@ -3851,6 +3876,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 			delete(l.stuck.lastCounts, key)
 			delete(l.stuck.staleTicks, key)
 			delete(l.stuck.loggedAt, key)
+			delete(l.stuck.freeSlotTicks, key)
 		}
 	}
 
@@ -3863,7 +3889,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 // CountRunningTasksByWorker's map. Only the slot count is looked at: a
 // worker with a free slot whose cores, RAM or GPUs are taken counts as free.
 func anyFreeSlot(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool, running map[string]int) bool {
-	workers, _ := matchWorkers(caps, hints, hostTool, true)
+	_, workers, _ := matchWorkers(caps, hints, hostTool, true)
 	for _, w := range workers {
 		slots := 1
 		if w.Slots != nil {

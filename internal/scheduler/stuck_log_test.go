@@ -2,11 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -25,6 +27,26 @@ func (h *recordHandler) Handle(_ context.Context, r slog.Record) error {
 }
 func (h *recordHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *recordHandler) WithGroup(string) slog.Handler      { return h }
+
+// countAttr returns how many records with msg carry attribute key = value.
+func (h *recordHandler) countAttr(msg, key, value string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Message != msg {
+			continue
+		}
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == key && a.Value.String() == value {
+				n++
+				return false
+			}
+			return true
+		})
+	}
+	return n
+}
 
 // count returns how many records with msg were logged at level.
 func (h *recordHandler) count(level slog.Level, msg string) int {
@@ -87,7 +109,7 @@ func addStuckWorker(t *testing.T, sched *Loop, id string, slots, running int) {
 }
 
 // addRunningTask adds a RUNNING worker task held by workerID.
-func addRunningTask(t *testing.T, sched *Loop, workerID, suffix string) {
+func addRunningTask(t *testing.T, sched *Loop, workerID, suffix string) *model.Task {
 	t.Helper()
 	now := time.Now().UTC()
 	rt := &model.Task{
@@ -106,6 +128,7 @@ func addRunningTask(t *testing.T, sched *Loop, workerID, suffix string) {
 	if err := sched.store.CreateTask(context.Background(), rt); err != nil {
 		t.Fatalf("CreateTask(running): %v", err)
 	}
+	return rt
 }
 
 func detectTicks(t *testing.T, sched *Loop, n int) {
@@ -125,11 +148,9 @@ func TestDetectStuckTasks_LogRateLimit(t *testing.T) {
 		level   slog.Level
 		msg     string
 	}{
+		// The WARN (free slot) is covered by TestDetectStuckTasks_FreeSlotDebounce:
+		// it is reached only after stuckFreeSlotTicks ticks.
 		{"no capable worker", func(*testing.T, *Loop) {}, slog.LevelError, msgNoCapable},
-		{"capable worker with a free slot", func(t *testing.T, s *Loop) {
-			addStuckWorker(t, s, "w_free", 2, 1)
-			addStuckWorker(t, s, "w_busy", 1, 1)
-		}, slog.LevelWarn, msgNotPickedUp},
 		{"capable workers all busy", func(t *testing.T, s *Loop) {
 			addStuckWorker(t, s, "w_busy1", 1, 1)
 			addStuckWorker(t, s, "w_busy2", 2, 2)
@@ -244,13 +265,16 @@ func TestDetectStuckTasks_LogSeverityChange(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sched, h, task := stuckLogSetup(t)
 			tt.first(t, sched)
-			detectTicks(t, sched, 3)
+			// Baseline, one stale tick, then long enough for the free
+			// slot debounce.
+			detectTicks(t, sched, 2+stuckFreeSlotTicks)
 			if n := h.count(tt.firstLevel, tt.firstMsg); n != 1 {
 				t.Fatalf("first kind: %d logs, want 1", n)
 			}
+			before := h.count(tt.level, tt.msg)
 			tt.then(t, sched)
-			detectTicks(t, sched, 3)
-			if n := h.count(tt.level, tt.msg); n != tt.wantLogsOfSecond {
+			detectTicks(t, sched, stuckFreeSlotTicks)
+			if n := h.count(tt.level, tt.msg) - before; n != tt.wantLogsOfSecond {
 				t.Fatalf("second kind within the interval: %d logs, want %d", n, tt.wantLogsOfSecond)
 			}
 			if n := h.count(tt.firstLevel, tt.firstMsg); n != 1 {
@@ -259,7 +283,7 @@ func TestDetectStuckTasks_LogSeverityChange(t *testing.T) {
 			// After the interval the current kind is logged.
 			rewindStuckLog(sched, requirementKeyForTask(task))
 			detectTicks(t, sched, 1)
-			if n := h.count(tt.level, tt.msg); n != tt.wantLogsOfSecond+1 {
+			if n := h.count(tt.level, tt.msg) - before; n != tt.wantLogsOfSecond+1 {
 				t.Errorf("second kind after the interval: %d logs, want %d", n, tt.wantLogsOfSecond+1)
 			}
 		})
@@ -334,5 +358,182 @@ func TestDetectStuckTasks_FailActionNotRateLimited(t *testing.T) {
 	}
 	if n := h.count(slog.LevelError, msgNoCapable); n != 1 {
 		t.Errorf("%q logged %d times, want 1 (rate limited)", msgNoCapable, n)
+	}
+}
+
+// TestDetectStuckTasks_FreeSlotDebounce checks that a free slot makes the
+// kind WARN only once seen on stuckFreeSlotTicks ticks in a row, that the
+// WARN is then logged at once (more severe than the INFO before it), and
+// that it is rate limited after.
+func TestDetectStuckTasks_FreeSlotDebounce(t *testing.T) {
+	sched, h, task := stuckLogSetup(t)
+	key := requirementKeyForTask(task)
+	addStuckWorker(t, sched, "w_free", 2, 1)
+
+	// Baseline, stale 1, then threshold: free slot seen once, INFO.
+	detectTicks(t, sched, 3)
+	if n := h.count(slog.LevelInfo, msgWaiting); n != 1 {
+		t.Fatalf("at threshold: %d INFO, want 1", n)
+	}
+	// Up to stuckFreeSlotTicks-1 free ticks in a row: no WARN.
+	detectTicks(t, sched, stuckFreeSlotTicks-2)
+	if n := h.count(slog.LevelWarn, msgNotPickedUp); n != 0 {
+		t.Fatalf("after %d free ticks: %d WARN, want 0", stuckFreeSlotTicks-1, n)
+	}
+	// A busy tick resets the count.
+	rt := addRunningTask(t, sched, "w_free", "x")
+	detectTicks(t, sched, 1)
+	if sched.stuck.freeSlotTicks[key] != 0 {
+		t.Fatalf("freeSlotTicks = %d after a busy tick, want 0", sched.stuck.freeSlotTicks[key])
+	}
+	// Free again: WARN only on the stuckFreeSlotTicks-th tick in a row.
+	rt.State = model.TaskStateSuccess
+	if err := sched.store.UpdateTask(context.Background(), rt); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	detectTicks(t, sched, stuckFreeSlotTicks-1)
+	if n := h.count(slog.LevelWarn, msgNotPickedUp); n != 0 {
+		t.Fatalf("after %d free ticks: %d WARN, want 0", stuckFreeSlotTicks-1, n)
+	}
+	detectTicks(t, sched, 1)
+	if n := h.count(slog.LevelWarn, msgNotPickedUp); n != 1 {
+		t.Fatalf("after %d free ticks: %d WARN, want 1", stuckFreeSlotTicks, n)
+	}
+	// Then rate limited.
+	detectTicks(t, sched, 5)
+	if n := h.count(slog.LevelWarn, msgNotPickedUp); n != 1 {
+		t.Fatalf("after the WARN: %d WARN, want 1", n)
+	}
+	if n := h.count(slog.LevelInfo, msgWaiting); n != 1 {
+		t.Errorf("INFO logged %d times, want 1", n)
+	}
+}
+
+// TestAnyFreeSlot_SlotsUnset checks that a worker that reported no slots
+// counts as one slot.
+func TestAnyFreeSlot_SlotsUnset(t *testing.T) {
+	w := &model.Worker{ID: "w", Group: "g1", State: model.WorkerStateOnline, Runtime: model.RuntimeDocker}
+	caps := &WorkerCapabilities{OnlineCount: 1, HasContainer: true, Workers: []*model.Worker{w},
+		Groups: map[string]int{"g1": 1}}
+	hints := &model.RuntimeHints{WorkerGroup: "g1"}
+	tests := []struct {
+		name    string
+		running int
+		want    bool
+	}{
+		{"idle", 0, true},
+		{"one running", 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := anyFreeSlot(caps, hints, false, map[string]int{"w": tt.running}); got != tt.want {
+				t.Errorf("anyFreeSlot = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCanMatchTask_FastPathEmptyWorkers checks that a capability snapshot
+// whose OnlineCount disagrees with an empty Workers list matches an
+// unconstrained task as on main, without a panic.
+func TestCanMatchTask_FastPathEmptyWorkers(t *testing.T) {
+	caps := &WorkerCapabilities{OnlineCount: 1}
+	ok, reason := canMatchTask(caps, &model.RuntimeHints{}, false)
+	if !ok || reason != "" {
+		t.Errorf("canMatchTask = %v, %q; want true, \"\"", ok, reason)
+	}
+	if anyFreeSlot(caps, &model.RuntimeHints{}, false, map[string]int{}) {
+		t.Error("anyFreeSlot = true with no worker")
+	}
+}
+
+// runningCountErrStore fails CountRunningTasksByWorker.
+type runningCountErrStore struct {
+	store.Store
+}
+
+func (runningCountErrStore) CountRunningTasksByWorker(context.Context) (map[string]int, error) {
+	return nil, errors.New("boom")
+}
+
+// TestDetectStuckTasks_RunningCountErrorWarns checks the fallback: when the
+// running counts cannot be read the kind is WARN at once, although every
+// capable worker is busy.
+func TestDetectStuckTasks_RunningCountErrorWarns(t *testing.T) {
+	sched, h, _ := stuckLogSetup(t)
+	addStuckWorker(t, sched, "w_busy", 1, 1)
+	sched.store = runningCountErrStore{sched.store}
+	detectTicks(t, sched, 3)
+	if n := h.count(slog.LevelWarn, msgNotPickedUp); n != 1 {
+		t.Errorf("WARN logged %d times, want 1", n)
+	}
+	if n := h.count(slog.LevelInfo, msgWaiting); n != 0 {
+		t.Errorf("INFO logged %d times, want 0", n)
+	}
+}
+
+// TestDetectStuckTasks_KeysLimitedIndependently checks that two keys in one
+// tick each log at the threshold and each have their own interval.
+func TestDetectStuckTasks_KeysLimitedIndependently(t *testing.T) {
+	sched, h, task := stuckLogSetup(t)
+	other := &model.Task{
+		ID:           "task_stuck_log_g2",
+		SubmissionID: "sub_test",
+		StepID:       "step1",
+		State:        model.TaskStateQueued,
+		ExecutorType: model.ExecutorTypeWorker,
+		RuntimeHints: &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "g2"},
+		Inputs:       map[string]any{},
+		Outputs:      map[string]any{},
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := sched.store.CreateTask(context.Background(), other); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	detectTicks(t, sched, 3)
+	if g1, g2 := h.countAttr(msgNoCapable, "group", "g1"), h.countAttr(msgNoCapable, "group", "g2"); g1 != 1 || g2 != 1 {
+		t.Fatalf("at threshold: g1 %d, g2 %d logs, want 1 each", g1, g2)
+	}
+	// Only the first key's interval has passed.
+	rewindStuckLog(sched, requirementKeyForTask(task))
+	detectTicks(t, sched, 3)
+	if g1, g2 := h.countAttr(msgNoCapable, "group", "g1"), h.countAttr(msgNoCapable, "group", "g2"); g1 != 2 || g2 != 1 {
+		t.Errorf("after g1's interval: g1 %d, g2 %d logs, want 2 and 1", g1, g2)
+	}
+}
+
+// TestDetectStuckTasks_LabelledNeverFailedPastInterval checks that a key
+// with labels and the fail action is never failed, also when its rate
+// limited log comes again.
+func TestDetectStuckTasks_LabelledNeverFailedPastInterval(t *testing.T) {
+	sched, h, _ := stuckLogSetup(t)
+	sched.config.StuckTaskAction = "fail"
+	labelled := &model.Task{
+		ID:           "task_stuck_labels",
+		SubmissionID: "sub_test",
+		StepID:       "step1",
+		State:        model.TaskStateQueued,
+		ExecutorType: model.ExecutorTypeWorker,
+		RuntimeHints: &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "g1", Labels: "role=a"},
+		Inputs:       map[string]any{},
+		Outputs:      map[string]any{},
+		MaxRetries:   3,
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := sched.store.CreateTask(context.Background(), labelled); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	detectTicks(t, sched, 5)
+	rewindStuckLog(sched, requirementKeyForTask(labelled))
+	detectTicks(t, sched, 5)
+	got, err := sched.store.GetTask(context.Background(), labelled.ID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.State != model.TaskStateQueued {
+		t.Errorf("labelled task = %s, want QUEUED (never failed as stuck)", got.State)
+	}
+	if n := h.countAttr(msgNoCapable, "labels", "role=a"); n != 2 {
+		t.Errorf("labelled key logged %d times, want 2 (threshold, then after the interval)", n)
 	}
 }
