@@ -2332,6 +2332,10 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 			// Only a service carries a GPU memory declaration.
 			if step.Hints.GPUMemoryMB > 0 {
 				task.RuntimeHints.GPUMemoryMB = step.Hints.GPUMemoryMB
+				// Only spread is stored; pack (the default) leaves it empty.
+				if step.Hints.GPUPlacement == model.GPUPlacementSpread {
+					task.RuntimeHints.GPUPlacement = model.GPUPlacementSpread
+				}
 			}
 		}
 	}
@@ -2344,11 +2348,13 @@ func (l *Loop) createTaskFromStep(si *model.StepInstance, tmpTask *model.Task, s
 			"submission_id", sub.ID, "parent_task_id", sub.ParentTaskID, "step_id", si.StepID)
 		task.RuntimeHints.Service = nil
 		task.RuntimeHints.GPUMemoryMB = 0
+		task.RuntimeHints.GPUPlacement = ""
 	}
 	// Only a service task carries a GPU memory declaration, whatever the
 	// template held.
 	if task.RuntimeHints != nil && task.RuntimeHints.Service == nil {
 		task.RuntimeHints.GPUMemoryMB = 0
+		task.RuntimeHints.GPUPlacement = ""
 	}
 
 	// Worker group: tool hints, then step hints, then the submission label

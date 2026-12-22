@@ -259,6 +259,15 @@ func TestListServices_WaitReason(t *testing.T) {
 			want: waitNeutral,
 		},
 		{
+			name: "neutral: a share fits next to another share or on an empty GPU",
+			seed: func(t *testing.T, st *SQLStore) {
+				mustCreateWorker(t, st, shareWorker("wrk_a", []int64{card, card}, func(w *model.Worker) { w.Slots = intP(4) }))
+				seedRunningService(t, st, "run1", "wrk_a", 1, []model.GPUAssignment{{UUID: "GPU-0", MemMB: 8192}})
+			},
+			task: func() *model.Task { return shareTask("svc", 1, 8192, time.Minute) },
+			want: waitNeutral,
+		},
+		{
 			name: "neutral: whole GPU free on a count row",
 			seed: func(t *testing.T, st *SQLStore) {
 				mustCreateWorker(t, st, svcWorker("wrk_a", true, func(w *model.Worker) { oneGPU(w); w.HostID = "host-1" }))
@@ -277,12 +286,32 @@ func TestListServices_WaitReason(t *testing.T) {
 			want: waitNeutral,
 		},
 	}
+	// Every case with GPU memory runs again with gpu_placement spread (#450):
+	// placement never makes a service wait, so the reason is the same.
+	type waitCase struct {
+		name   string
+		seed   func(t *testing.T, st *SQLStore)
+		task   func() *model.Task
+		want   string
+		spread bool
+	}
+	var cases []waitCase
 	for _, tt := range tests {
+		cases = append(cases, waitCase{tt.name, tt.seed, tt.task, tt.want, false})
+		if tt.task().RuntimeHints.GPUMemoryMB > 0 {
+			cases = append(cases, waitCase{tt.name + " (gpu_placement spread)", tt.seed, tt.task, tt.want, true})
+		}
+	}
+	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			st := testStore(t)
 			ctx := context.Background()
 			tt.seed(t, st)
-			mustCreateTask(t, st, tt.task())
+			tk := tt.task()
+			if tt.spread {
+				tk.RuntimeHints.GPUPlacement = model.GPUPlacementSpread
+			}
+			mustCreateTask(t, st, tk)
 			got, err := st.ListServices(ctx, model.ServiceListOptions{})
 			if err != nil {
 				t.Fatalf("ListServices: %v", err)
