@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.1](https://github.com/wilke/GoWe/compare/v0.45.0...v0.45.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* service identities use open worker groups like signed-in users ([#454](https://github.com/wilke/GoWe/issues/454)) ([68b5a83](https://github.com/wilke/GoWe/commit/68b5a838657c77d72844f416702aea78e430804a))
+
 ## [0.45.0](https://github.com/wilke/GoWe/compare/v0.44.0...v0.45.0) (2026-12-22)
 
 
