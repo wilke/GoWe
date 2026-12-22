@@ -186,6 +186,16 @@ type gpuDevicePlan struct {
 // share first (packing, so empty devices stay free for whole-GPU services),
 // then to the tightest fit, then in inventory order.
 func (p *gpuDevicePlan) assign(k int, memMB int64) []model.GPUAssignment {
+	return p.place(k, memMB, false)
+}
+
+// place is assign with the service's placement: with spread
+// (gowe:Execution.gpu_placement: spread) shares go to the devices without a
+// share first, then to those with the fewest shares, then to the most free
+// memory, then in inventory order. The devices that fit are the same in
+// both modes, so spread changes only which ones are taken, never whether
+// the task fits.
+func (p *gpuDevicePlan) place(k int, memMB int64, spread bool) []model.GPUAssignment {
 	if k <= 0 {
 		return nil
 	}
@@ -204,6 +214,12 @@ func (p *gpuDevicePlan) assign(k int, memMB int64) []model.GPUAssignment {
 		}
 		sort.SliceStable(picked, func(i, j int) bool {
 			a, b := picked[i], picked[j]
+			if spread {
+				if a.shares != b.shares {
+					return a.shares < b.shares
+				}
+				return a.shareFree() > b.shareFree()
+			}
 			if (a.shares > 0) != (b.shares > 0) {
 				return a.shares > 0
 			}

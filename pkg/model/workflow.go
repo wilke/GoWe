@@ -106,6 +106,10 @@ type StepHints struct {
 	// 0 = not stated (the whole device).
 	GPUMemoryMB int64 `json:"gpu_memory_mb,omitempty"`
 
+	// GPUPlacement is gowe:Execution.gpu_placement as written ("pack" or
+	// "spread"; "" = not stated, which is pack). Valid only with GPUMemoryMB.
+	GPUPlacement string `json:"gpu_placement,omitempty"`
+
 	// SecretEnv names submission secrets (by name) this step's tool may see,
 	// parsed from gowe:Execution.secret_env.
 	SecretEnv []string `json:"secret_env,omitempty"`

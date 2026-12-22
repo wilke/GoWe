@@ -42,6 +42,7 @@ hints:
 | `gpu` | boolean | `true`: the tool needs one GPU (a `--gpu` worker) |
 | `gpu_count` | integer >= 1 | Number of GPUs the tool needs; wins over `gpu`. Anything else (0, a string, an expression) fails registration (400) |
 | `gpu_memory` | integer (MiB) or string | GPU memory a **service** declares for each of its GPUs: `24576`, `"24576"`, `"512MiB"`, `"24GiB"` (a space before the unit is allowed; units are case-sensitive; no `GB`, no decimals, 0, negatives or more than 1 TiB: 400). Sets `gpu_count` to 1 when no GPU count is stated. Only valid on a `gowe:Service` tool (see [GPU memory for services](#gpu-memory-for-services)) |
+| `gpu_placement` | string | Where the server puts a service's GPU shares: `pack` (default: a device that already holds shares first) or `spread` (a device with no hold first, then the fewest shares, then the most free memory). Any other value: 400. Only valid together with `gpu_memory` (see [GPU memory for services](#gpu-memory-for-services)) |
 
 ### GPUs
 
@@ -93,6 +94,12 @@ hints:
   step. On a tool without `gowe:Service`, on the workflow, an `ExpressionTool`, a tool no top-level step runs, or
   anywhere inside a sub-workflow it fails registration (400). A bad value fails registration (400) too.
 - A step's `gpu_memory` replaces the tool's, also a lower one (unlike `gpu_count`, where the larger wins).
+- `gpu_placement: spread` makes the server prefer, among the devices the share fits on, one with no service at all,
+  then the one with the fewest shares, then the one with the most free memory, then inventory order (also for each of
+  the devices of a service with `gpu_count` above 1). Use it for copies of a GPU-bound service that should not share
+  a device while another is empty. It is a preference only: it never makes a service wait and never uses a device
+  the default `pack` would not. It is valid wherever `gpu_memory` is and only with it (else 400); a step's value
+  replaces the tool's.
 - Include the CUDA context in `gpu_memory`: every process adds its own context on the device, about 0.6 GiB more
   than it allocates (measured: a probe declaring 8192 MiB used 8756 MiB on a 143771 MiB card, the fraction being taken
   over the device's total). Declare about 0.6 GiB more than the model needs, more for frameworks with larger contexts.
@@ -139,8 +146,9 @@ hints:
   only what a reader of the tool sees. When the fraction cannot be expressed above 0 (a `gpu_memory` too small for
   4 decimals of the device total, or an unknown device total), the worker reports the service FAILED before it starts
   instead of leaving the default in place.
-- Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`) creates a
-  new row instead of returning the old one, because the old row has no GPU memory.
+- Re-registering the same text of a service workflow that an older server stored (it ignored `gpu_memory`, or
+  `gpu_placement`) creates a new row instead of returning the old one, because the old row has no GPU memory (or no
+  placement).
 
 ### Executor Selection
 
@@ -725,7 +733,8 @@ A task created from a service step is a service task (`is_service`). The server 
   shares: a service with `gpu_memory` fits a device when the declared memory of the shares already on it, plus its
   own, plus a reserve of 1024 MiB per device, is at most the device's total memory. Shares go to a device that
   already holds a share first (so empty devices stay free for whole-GPU services), then to the tightest fit, then in
-  inventory order; whole devices are the first free ones in inventory order. With `gpu_count` above 1 the service
+  inventory order (with `gpu_placement: spread`: a device without shares first, then the fewest shares, then the most
+  free memory, then inventory order); whole devices are the first free ones in inventory order. With `gpu_count` above 1 the service
   gets that many distinct devices with `gpu_memory` on each. A device whose fresh usage report (the worker's
   heartbeat, at most 2 minutes old) shows less free memory than the declared amount plus the 1024 MiB reserve is
   skipped for shares, so a device held by a process GoWe did not start does not get the same service again and

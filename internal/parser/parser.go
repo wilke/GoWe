@@ -1940,6 +1940,9 @@ func (p *Parser) ToModel(graph *cwl.GraphDocument, name string) (*model.Workflow
 		if ms.Hints != nil && ms.Hints.GPUMemoryMB > 0 && ms.Hints.Service == nil {
 			return nil, fmt.Errorf("step %s: %w: gowe:Execution.gpu_memory is only valid on a gowe:Service tool", stepID, ErrInvalidExecutionHint)
 		}
+		if ms.Hints != nil && ms.Hints.GPUPlacement != "" && ms.Hints.GPUMemoryMB == 0 {
+			return nil, fmt.Errorf("step %s: %w: gowe:Execution.gpu_placement is only valid together with gpu_memory", stepID, ErrInvalidExecutionHint)
+		}
 		// Labels (the step's, else the tool's) need the worker executor and
 		// are not for a service.
 		if err := checkLabelsExecutor(ms.Hints); err != nil {
@@ -2428,7 +2431,8 @@ func rejectExecutionUnderRequirements(where string, requirements map[string]any)
 //   - GPUs: the larger count (a step's plain gpu: true must not lower a
 //     tool's gpu_count).
 //   - GPUMemoryMB (gowe:Execution.gpu_memory): the step's value wins when
-//     it sets one, even a lower one (unlike GPUs).
+//     it sets one, even a lower one (unlike GPUs). GPUPlacement
+//     (gpu_placement) the same way.
 //   - Service (gowe:Service): like the routing fields, the step's spec,
 //     as a whole, wins when it sets one; otherwise the tool's stands.
 //
@@ -2467,6 +2471,9 @@ func mergeStepHints(tool, step *model.StepHints) *model.StepHints {
 	}
 	if step.GPUMemoryMB > 0 {
 		out.GPUMemoryMB = step.GPUMemoryMB
+	}
+	if step.GPUPlacement != "" {
+		out.GPUPlacement = step.GPUPlacement
 	}
 	if out.GPUs > 0 {
 		out.RequiresGPU = true
@@ -2534,6 +2541,13 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 			if h.GPUs == 0 {
 				h.GPUs = 1
 			}
+		}
+		if raw, ok := goweMap[gpuPlacementKey]; ok {
+			v, _ := raw.(string)
+			if v != model.GPUPlacementPack && v != model.GPUPlacementSpread {
+				return nil, fmt.Errorf("%w: gowe:Execution.gpu_placement %#v is not valid; use %q or %q", ErrInvalidExecutionHint, raw, model.GPUPlacementPack, model.GPUPlacementSpread)
+			}
+			h.GPUPlacement = v
 		}
 		if inject, ok := goweMap["inject_bvbrc_token"].(bool); ok && inject {
 			h.InjectBVBRCToken = true
@@ -2636,7 +2650,7 @@ func extractStepHintsNS(hints, requirements map[string]any, namespaces map[strin
 
 	if h.BVBRCAppID == "" && h.ExecutorType == "" && h.DockerImage == "" && h.WorkerGroup == "" && h.Labels == "" &&
 		len(h.RequiredDatasets) == 0 && len(h.SecretEnv) == 0 && !h.InjectSecrets && !h.InjectBVBRCToken &&
-		!h.RequiresGPU && h.GPUs == 0 && h.GPUMemoryMB == 0 && h.Service == nil {
+		!h.RequiresGPU && h.GPUs == 0 && h.GPUMemoryMB == 0 && h.GPUPlacement == "" && h.Service == nil {
 		return nil, nil
 	}
 	return &h, nil
@@ -2689,30 +2703,39 @@ func checkContainerImages(hints, requirements map[string]any) (*model.ImageSpec,
 // memory per GPU.
 const gpuMemoryKey = "gpu_memory"
 
+// gpuPlacementKey is the gowe:Execution key that chooses how a service's GPU
+// shares are placed (pack or spread); valid only with gpu_memory.
+const gpuPlacementKey = "gpu_placement"
+
 // ErrInvalidExecutionHint is wrapped by the registration errors of a wrongly
-// valued or misplaced gowe:Execution key (gpu_count, gpu_memory): the
+// valued or misplaced gowe:Execution key (gpu_count, gpu_memory,
+// gpu_placement): the
 // author's mistake, answered with 400.
 var ErrInvalidExecutionHint = errors.New("invalid gowe:Execution hint")
 
-// hasGPUMemory reports whether a hints or requirements map declares
-// gowe:Execution.gpu_memory (requirements too, as hasServiceHint: a misplaced
-// declaration must not escape the placement rule).
-func hasGPUMemory(hints, requirements map[string]any) bool {
-	for _, m := range []map[string]any{hints, requirements} {
-		if body, ok := executionHintMap(m); ok {
-			if _, ok := body[gpuMemoryKey]; ok {
-				return true
+// gpuMemoryKeyIn returns the first of gowe:Execution.gpu_memory and
+// gpu_placement that a hints or requirements map declares, "" for neither
+// (requirements too, as hasServiceHint: a misplaced declaration must not
+// escape the placement rule).
+func gpuMemoryKeyIn(hints, requirements map[string]any) string {
+	for _, key := range []string{gpuMemoryKey, gpuPlacementKey} {
+		for _, m := range []map[string]any{hints, requirements} {
+			if body, ok := executionHintMap(m); ok {
+				if _, ok := body[key]; ok {
+					return key
+				}
 			}
 		}
 	}
-	return false
+	return ""
 }
 
-func gpuMemoryPlacementErr(format string, args ...any) error {
-	return fmt.Errorf("%w: gowe:Execution.gpu_memory %s", ErrInvalidExecutionHint, fmt.Sprintf(format, args...))
+func gpuMemoryPlacementErr(key, format string, args ...any) error {
+	return fmt.Errorf("%w: gowe:Execution.%s %s", ErrInvalidExecutionHint, key, fmt.Sprintf(format, args...))
 }
 
-// checkGPUMemoryPlacement refuses gowe:Execution.gpu_memory declared
+// checkGPUMemoryPlacement refuses gowe:Execution.gpu_memory (and
+// gpu_placement, named in the error) declared
 // anywhere but on a CommandLineTool run by a step of the top-level
 // workflow, or on such a step: on the workflow itself, on an ExpressionTool,
 // on a tool no top-level step runs, and anywhere inside a sub-workflow.
@@ -2721,51 +2744,64 @@ func checkGPUMemoryPlacement(graph *cwl.GraphDocument) error {
 	if graph == nil || graph.Workflow == nil {
 		return nil
 	}
-	if hasGPUMemory(graph.Workflow.Hints, graph.Workflow.Requirements) {
-		return gpuMemoryPlacementErr("is declared on the workflow; declare it on the CommandLineTool or its step")
+	if key := gpuMemoryKeyIn(graph.Workflow.Hints, graph.Workflow.Requirements); key != "" {
+		return gpuMemoryPlacementErr(key, "is declared on the workflow; declare it on the CommandLineTool or its step")
 	}
 	topLevel := make(map[string]bool, len(graph.Workflow.Steps))
 	for _, st := range graph.Workflow.Steps {
 		topLevel[strings.TrimPrefix(st.Run, "#")] = true
 	}
 	for id, t := range graph.Tools {
-		if t != nil && hasGPUMemory(t.Hints, t.Requirements) && !topLevel[id] {
-			return gpuMemoryPlacementErr("is declared on tool %s, which no step of the top-level workflow runs", id)
+		if t == nil || topLevel[id] {
+			continue
+		}
+		if key := gpuMemoryKeyIn(t.Hints, t.Requirements); key != "" {
+			return gpuMemoryPlacementErr(key, "is declared on tool %s, which no step of the top-level workflow runs", id)
 		}
 	}
 	for id, et := range graph.ExpressionTools {
-		if et != nil && hasGPUMemory(et.Hints, et.Requirements) {
-			return gpuMemoryPlacementErr("is declared on ExpressionTool %s; it is only valid on a gowe:Service CommandLineTool", id)
+		if et == nil {
+			continue
+		}
+		if key := gpuMemoryKeyIn(et.Hints, et.Requirements); key != "" {
+			return gpuMemoryPlacementErr(key, "is declared on ExpressionTool %s; it is only valid on a gowe:Service CommandLineTool", id)
 		}
 	}
 	return checkSubWorkflowGPUMemory(graph.SubWorkflows)
 }
 
-// checkSubWorkflowGPUMemory refuses gowe:Execution.gpu_memory anywhere
-// inside a sub-workflow, at any depth (as checkSubWorkflowServices).
+// checkSubWorkflowGPUMemory refuses gowe:Execution.gpu_memory (and
+// gpu_placement) anywhere inside a sub-workflow, at any depth (as
+// checkSubWorkflowServices).
 func checkSubWorkflowGPUMemory(subs map[string]*cwl.GraphDocument) error {
 	for id, sub := range subs {
 		if sub == nil {
 			continue
 		}
 		if sub.Workflow != nil {
-			if hasGPUMemory(sub.Workflow.Hints, sub.Workflow.Requirements) {
-				return gpuMemoryPlacementErr("is declared on sub-workflow %s; a service cannot run inside a sub-workflow", id)
+			if key := gpuMemoryKeyIn(sub.Workflow.Hints, sub.Workflow.Requirements); key != "" {
+				return gpuMemoryPlacementErr(key, "is declared on sub-workflow %s; a service cannot run inside a sub-workflow", id)
 			}
 			for stepID, st := range sub.Workflow.Steps {
-				if hasGPUMemory(st.Hints, st.Requirements) {
-					return gpuMemoryPlacementErr("is declared on step %s of sub-workflow %s; a service cannot run inside a sub-workflow", stepID, id)
+				if key := gpuMemoryKeyIn(st.Hints, st.Requirements); key != "" {
+					return gpuMemoryPlacementErr(key, "is declared on step %s of sub-workflow %s; a service cannot run inside a sub-workflow", stepID, id)
 				}
 			}
 		}
 		for toolID, t := range sub.Tools {
-			if t != nil && hasGPUMemory(t.Hints, t.Requirements) {
-				return gpuMemoryPlacementErr("is declared on tool %s of sub-workflow %s; a service cannot run inside a sub-workflow", toolID, id)
+			if t == nil {
+				continue
+			}
+			if key := gpuMemoryKeyIn(t.Hints, t.Requirements); key != "" {
+				return gpuMemoryPlacementErr(key, "is declared on tool %s of sub-workflow %s; a service cannot run inside a sub-workflow", toolID, id)
 			}
 		}
 		for toolID, et := range sub.ExpressionTools {
-			if et != nil && hasGPUMemory(et.Hints, et.Requirements) {
-				return gpuMemoryPlacementErr("is declared on ExpressionTool %s of sub-workflow %s", toolID, id)
+			if et == nil {
+				continue
+			}
+			if key := gpuMemoryKeyIn(et.Hints, et.Requirements); key != "" {
+				return gpuMemoryPlacementErr(key, "is declared on ExpressionTool %s of sub-workflow %s", toolID, id)
 			}
 		}
 		if err := checkSubWorkflowGPUMemory(sub.SubWorkflows); err != nil {
