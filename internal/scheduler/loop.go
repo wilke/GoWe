@@ -304,10 +304,17 @@ type taskRequirementKey struct {
 type stuckTracker struct {
 	lastCounts map[taskRequirementKey]int
 	staleTicks map[taskRequirementKey]int
-	// loggedAt is when the stuck message of a key was last logged
-	// (rate limit, stuckLogInterval); removed when the key makes progress
-	// or has no queued task any more.
-	loggedAt map[taskRequirementKey]time.Time
+	// loggedAt is when and at which level the stuck message of a key was
+	// last logged (rate limit, stuckLogInterval); kept across progress,
+	// removed only when the key has no queued task any more.
+	loggedAt map[taskRequirementKey]stuckLog
+}
+
+// stuckLog is the last stuck message logged for a key: when, and its level
+// (INFO waiting for a slot < WARN not picked up < ERROR no capable worker).
+type stuckLog struct {
+	at    time.Time
+	level slog.Level
 }
 
 // stuckLogInterval is how often the stuck message of one requirement key is
@@ -330,7 +337,7 @@ func NewLoop(st store.Store, reg *executor.Registry, cfg Config, logger *slog.Lo
 		stuck: stuckTracker{
 			lastCounts: make(map[taskRequirementKey]int),
 			staleTicks: make(map[taskRequirementKey]int),
-			loggedAt:   make(map[taskRequirementKey]time.Time),
+			loggedAt:   make(map[taskRequirementKey]stuckLog),
 		},
 	}
 }
@@ -3681,8 +3688,9 @@ func formatChildError(child *model.Submission) string {
 // an error is logged and optionally the oldest task is failed. With a capable
 // worker it is a WARN, or an INFO when every capable worker has no free slot.
 // The message of a key is logged at the threshold, then at most once per
-// stuckLogInterval until the key makes progress; the fail action is not
-// rate limited.
+// stuckLogInterval while the key has queued tasks (progress does not reset
+// it), except at once when its kind is more severe than the last logged;
+// the fail action is not rate limited.
 func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) error {
 	queuedTasks, err := l.store.GetTasksByState(ctx, model.TaskStateQueued)
 	if err != nil {
@@ -3706,7 +3714,7 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 
 	caps := l.workerCapabilities()
 	// RUNNING worker tasks per worker id, read at most once per call and
-	// only when a matchable key is due to be logged.
+	// only when a matchable key is at or past the threshold.
 	var running map[string]int
 	runningRead := false
 
@@ -3718,7 +3726,6 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 		} else {
 			// Progress made or new key.
 			l.stuck.staleTicks[key] = 0
-			delete(l.stuck.loggedAt, key)
 		}
 		l.stuck.lastCounts[key] = count
 
@@ -3741,30 +3748,39 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 			continue
 		}
 
+		level := slog.LevelError
+		if canMatch {
+			level = slog.LevelWarn
+			if !runningRead {
+				runningRead = true
+				if running, err = l.store.CountRunningTasksByWorker(ctx); err != nil {
+					// Unknown: keep the WARN.
+					l.logger.Debug("stuck detection: count running tasks", "error", err)
+					running = nil
+				}
+			}
+			// Every capable worker busy: the tasks wait their turn.
+			if running != nil && !anyFreeSlot(caps, hints, key.HostTool, running) {
+				level = slog.LevelInfo
+			}
+		}
 		// Logged when the threshold is reached, then at most once per
-		// stuckLogInterval while the key makes no progress.
-		if last, logged := l.stuck.loggedAt[key]; !logged || time.Since(last) >= stuckLogInterval {
-			l.stuck.loggedAt[key] = time.Now()
-			if !canMatch {
+		// stuckLogInterval while the key has queued tasks, except at once
+		// when the kind is more severe than the one last logged.
+		if last, logged := l.stuck.loggedAt[key]; !logged || level > last.level || time.Since(last.at) >= stuckLogInterval {
+			l.stuck.loggedAt[key] = stuckLog{at: time.Now(), level: level}
+			switch level {
+			case slog.LevelError:
 				l.logger.Error("stuck tasks: no capable worker",
 					"count", count, "reason", reason,
 					"group", key.WorkerGroup,
 					"prestage", key.PrestageIDs,
 					"cores", key.Cores, "ram_mb", key.RamMB, "host_tool", key.HostTool, "image_host", key.ImageHost, "fetch_host", key.FetchHost, "labels", key.Labels,
 					"stale_ticks", l.stuck.staleTicks[key])
-			} else {
-				level, msg := slog.LevelWarn, "stuck tasks: queued but not being picked up"
-				if !runningRead {
-					runningRead = true
-					if running, err = l.store.CountRunningTasksByWorker(ctx); err != nil {
-						// Unknown: keep the WARN.
-						l.logger.Debug("stuck detection: count running tasks", "error", err)
-						running = nil
-					}
-				}
-				// Every capable worker busy: the tasks wait their turn.
-				if running != nil && !anyFreeSlot(caps, hints, key.HostTool, running) {
-					level, msg = slog.LevelInfo, "tasks waiting for a free worker slot"
+			default:
+				msg := "stuck tasks: queued but not being picked up"
+				if level == slog.LevelInfo {
+					msg = "tasks waiting for a free worker slot"
 				}
 				l.logger.Log(ctx, level, msg,
 					"count", count,

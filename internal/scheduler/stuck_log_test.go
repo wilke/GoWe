@@ -82,23 +82,29 @@ func addStuckWorker(t *testing.T, sched *Loop, id string, slots, running int) {
 		t.Fatalf("CreateWorker: %v", err)
 	}
 	for i := 0; i < running; i++ {
-		started := now
-		rt := &model.Task{
-			ID:           id + "_running_" + string(rune('a'+i)),
-			SubmissionID: "sub_other",
-			StepID:       "step1",
-			State:        model.TaskStateRunning,
-			ExecutorType: model.ExecutorTypeWorker,
-			ExternalID:   id,
-			RuntimeHints: &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "g1"},
-			Inputs:       map[string]any{},
-			Outputs:      map[string]any{},
-			CreatedAt:    now,
-			StartedAt:    &started,
-		}
-		if err := sched.store.CreateTask(ctx, rt); err != nil {
-			t.Fatalf("CreateTask(running): %v", err)
-		}
+		addRunningTask(t, sched, id, string(rune('a'+i)))
+	}
+}
+
+// addRunningTask adds a RUNNING worker task held by workerID.
+func addRunningTask(t *testing.T, sched *Loop, workerID, suffix string) {
+	t.Helper()
+	now := time.Now().UTC()
+	rt := &model.Task{
+		ID:           workerID + "_running_" + suffix,
+		SubmissionID: "sub_other",
+		StepID:       "step1",
+		State:        model.TaskStateRunning,
+		ExecutorType: model.ExecutorTypeWorker,
+		ExternalID:   workerID,
+		RuntimeHints: &model.RuntimeHints{DockerImage: "alpine", WorkerGroup: "g1"},
+		Inputs:       map[string]any{},
+		Outputs:      map[string]any{},
+		CreatedAt:    now,
+		StartedAt:    &now,
+	}
+	if err := sched.store.CreateTask(context.Background(), rt); err != nil {
+		t.Fatalf("CreateTask(running): %v", err)
 	}
 }
 
@@ -163,23 +169,99 @@ func TestDetectStuckTasks_LogRateLimit(t *testing.T) {
 				t.Fatalf("after threshold: %d logs, want 1", n)
 			}
 			// The interval passed: logged again, once.
-			sched.stuck.loggedAt[key] = sched.stuck.loggedAt[key].Add(-stuckLogInterval)
+			rewindStuckLog(sched, key)
 			detectTicks(t, sched, 3)
 			if n := h.count(tt.level, tt.msg); n != 2 {
 				t.Fatalf("after interval: %d logs, want 2", n)
 			}
-			// Progress (stale ticks reset) resets the limiter: the next
-			// episode logs as soon as it reaches the threshold.
+			// Progress resets the stale ticks but not the limiter: the
+			// next episode does not log within the interval.
 			sched.stuck.lastCounts[key] = 2
 			detectTicks(t, sched, 1)
-			if _, ok := sched.stuck.loggedAt[key]; ok {
-				t.Fatal("limiter not reset by progress")
+			if sched.stuck.staleTicks[key] != 0 {
+				t.Fatalf("stale ticks = %d after progress, want 0", sched.stuck.staleTicks[key])
 			}
-			detectTicks(t, sched, 2)
-			if n := h.count(tt.level, tt.msg); n != 3 {
-				t.Fatalf("after progress: %d logs, want 3", n)
+			if _, ok := sched.stuck.loggedAt[key]; !ok {
+				t.Fatal("limiter reset by progress")
+			}
+			detectTicks(t, sched, 5)
+			if n := h.count(tt.level, tt.msg); n != 2 {
+				t.Fatalf("after progress: %d logs, want 2", n)
 			}
 			checkOthers()
+		})
+	}
+}
+
+// rewindStuckLog makes the last stuck log of key one interval older.
+func rewindStuckLog(sched *Loop, key taskRequirementKey) {
+	last := sched.stuck.loggedAt[key]
+	last.at = last.at.Add(-stuckLogInterval)
+	sched.stuck.loggedAt[key] = last
+}
+
+// TestDetectStuckTasks_LogSeverityChange checks that a more severe kind is
+// logged at once within the interval, a less severe one is not.
+func TestDetectStuckTasks_LogSeverityChange(t *testing.T) {
+	tests := []struct {
+		name              string
+		first             func(t *testing.T, s *Loop)
+		then              func(t *testing.T, s *Loop)
+		firstLevel, level slog.Level
+		firstMsg, msg     string
+		wantLogsOfSecond  int
+	}{
+		{
+			name:       "INFO then WARN logs the WARN at once",
+			first:      func(t *testing.T, s *Loop) { addStuckWorker(t, s, "w_busy", 1, 1) },
+			then:       func(t *testing.T, s *Loop) { addStuckWorker(t, s, "w_free", 1, 0) },
+			firstLevel: slog.LevelInfo, firstMsg: msgWaiting,
+			level: slog.LevelWarn, msg: msgNotPickedUp,
+			wantLogsOfSecond: 1,
+		},
+		{
+			name:  "WARN then ERROR logs the ERROR at once",
+			first: func(t *testing.T, s *Loop) { addStuckWorker(t, s, "w_free", 1, 0) },
+			then: func(t *testing.T, s *Loop) {
+				if err := s.store.DeleteWorker(context.Background(), "w_free"); err != nil {
+					t.Fatalf("DeleteWorker: %v", err)
+				}
+			},
+			firstLevel: slog.LevelWarn, firstMsg: msgNotPickedUp,
+			level: slog.LevelError, msg: msgNoCapable,
+			wantLogsOfSecond: 1,
+		},
+		{
+			name:       "WARN then INFO does not log within the interval",
+			first:      func(t *testing.T, s *Loop) { addStuckWorker(t, s, "w_free", 1, 0) },
+			then:       func(t *testing.T, s *Loop) { addRunningTask(t, s, "w_free", "late") },
+			firstLevel: slog.LevelWarn, firstMsg: msgNotPickedUp,
+			level: slog.LevelInfo, msg: msgWaiting,
+			wantLogsOfSecond: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sched, h, task := stuckLogSetup(t)
+			tt.first(t, sched)
+			detectTicks(t, sched, 3)
+			if n := h.count(tt.firstLevel, tt.firstMsg); n != 1 {
+				t.Fatalf("first kind: %d logs, want 1", n)
+			}
+			tt.then(t, sched)
+			detectTicks(t, sched, 3)
+			if n := h.count(tt.level, tt.msg); n != tt.wantLogsOfSecond {
+				t.Fatalf("second kind within the interval: %d logs, want %d", n, tt.wantLogsOfSecond)
+			}
+			if n := h.count(tt.firstLevel, tt.firstMsg); n != 1 {
+				t.Errorf("first kind logged %d times, want 1", n)
+			}
+			// After the interval the current kind is logged.
+			rewindStuckLog(sched, requirementKeyForTask(task))
+			detectTicks(t, sched, 1)
+			if n := h.count(tt.level, tt.msg); n != tt.wantLogsOfSecond+1 {
+				t.Errorf("second kind after the interval: %d logs, want %d", n, tt.wantLogsOfSecond+1)
+			}
 		})
 	}
 }
