@@ -4,12 +4,22 @@ Version-specific operator guidance. Routine upgrades (stop server, replace binar
 restart) need no special steps — schema migrations run automatically at startup. Entries
 below cover the exceptions.
 
+## 0.45.0 → 0.45.1
+
+- **Behaviour change**: 0.45.0 refused service identities (`<name>@service.gowe`) on every worker group whose rule
+  does not list them, including groups without a rule, the default group and servers without rules. 0.45.1 treats
+  them like signed-in users: groups without a rule and the default group are open to them (with `default_deny` on,
+  only the default group among those), and a group with a rule admits them only when it lists them in `users`
+  (`admins: true` does not). Operators who want a group closed to programs give it a rule. Rules written for
+  0.45.0 that list a service identity keep working. The other 0.45.0 limits for service identities (workflow
+  replace, names, ownership) are unchanged.
+
 ## 0.40.x → next
 
-- **Behaviour change**: a service identity (`<name>@service.gowe`) may use only worker groups whose rule lists it in
-  `users`; a group without a rule (the default group included) and a server without rules are closed to it. Before
-  upgrading, list each service identity in the rules of the groups it uses
-  (`gowe admin worker-groups set <group> --user <name>@service.gowe`, keeping the rule's other users), or its
+- **Behaviour change** (group part superseded by 0.45.1, see above): a service identity (`<name>@service.gowe`) may
+  use only worker groups whose rule lists it in `users`; a group without a rule (the default group included) and a
+  server without rules are closed to it. Before upgrading, list each service identity in the rules of the groups it
+  uses (`gowe admin worker-groups set <group> --user <name>@service.gowe`, keeping the rule's other users), or its
   submissions are refused (`403`) and its queued steps fail at dispatch. A service identity's
   `PUT /api/v1/workflows/{id}` is now `403`, and its `POST /api/v1/workflows` under a name another creator's workflow
   has is `409`; it may delete or relabel only workflow rows it created (ownerless rows included: `403`).

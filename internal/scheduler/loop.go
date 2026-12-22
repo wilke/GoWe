@@ -3333,9 +3333,7 @@ func isServiceTask(task *model.Task) bool {
 // the check is left to reattachCredentialsForRetry, which fails a worker task
 // for that reason anyway.
 func (l *Loop) retryGroupDenied(ctx context.Context, task *model.Task) (string, bool) {
-	// A nil policy allows everyone but a service identity (Allowed), so
-	// it is not a shortcut once the submitter is known.
-	if task.ExecutorType != model.ExecutorTypeWorker {
+	if l.groupPolicy == nil || task.ExecutorType != model.ExecutorTypeWorker {
 		return "", false
 	}
 	sub, err := l.cache.getSubmission(ctx, l.store, task.SubmissionID)
