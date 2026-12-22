@@ -4513,7 +4513,7 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	// then NULL, as before).
 	var assignment []model.GPUAssignment
 	if plan != nil && chargedGPUs > 0 {
-		if assignment = plan.assign(chargedGPUs, taskGPUMemory(selected)); assignment == nil {
+		if assignment = plan.place(chargedGPUs, taskGPUMemory(selected), taskGPUSpread(selected)); assignment == nil {
 			return nil, nil // loadEligible already left out every task that does not fit
 		}
 	}
@@ -4794,6 +4794,12 @@ func taskGPUMemory(t *model.Task) int64 {
 		return 0
 	}
 	return t.RuntimeHints.GPUMemoryMB
+}
+
+// taskGPUSpread reports whether a task's GPU shares prefer an empty device
+// (RuntimeHints.GPUPlacement spread, with GPU memory declared).
+func taskGPUSpread(t *model.Task) bool {
+	return taskGPUMemory(t) > 0 && t.RuntimeHints.GPUPlacement == model.GPUPlacementSpread
 }
 
 // taskCharge is what checkout charges for one dimension of a task: its
