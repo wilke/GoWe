@@ -18,6 +18,15 @@ const (
 	MaxGPUMemoryMB int64 = 1 << 20
 )
 
+// The values of gowe:Execution.gpu_placement: where the server puts a
+// service's GPU shares among the devices they fit on. Pack (the default)
+// prefers a device that already holds shares; spread prefers one with no
+// hold, then the fewest shares, then the most free memory.
+const (
+	GPUPlacementPack   = "pack"
+	GPUPlacementSpread = "spread"
+)
+
 const gpuMemoryForms = `an integer number of MiB (24576), or a string "<integer>", "<integer>MiB" or "<integer>GiB" (for example "24GiB"; units are case-sensitive)`
 
 // ParseGPUMemory parses the value of gowe:Execution.gpu_memory into MiB. It

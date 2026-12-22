@@ -1309,7 +1309,11 @@ service that loads last then runs out of memory and exits (FAILED with its stder
 **Concurrency.** `--concurrency` is the total number of services the worker runs at once, whole-GPU and shared
 together. At `--concurrency 1` nothing is shared (the worker logs one WARN, `one service at a time: nothing is
 shared`, and starts); above it the server packs new shares onto devices that already have shares, so even
-`--concurrency 2` on an 8-GPU worker can put two services on one device. A higher `--concurrency` also lowers the default CPU and RAM share of a service that
+`--concurrency 2` on an 8-GPU worker can put two services on one device. A service that declares
+[`gowe:Execution.gpu_placement: spread`](../cwl-hints.md#gpu-memory-for-services) is put on a device without services
+first (no GoWe share or whole-GPU service on it; memory used by processes GoWe did not start counts only through the
+usual fit rule), then the fewest shares, then the most free memory, wherever its share fits; the worker needs no change for it,
+as it follows the server's assignment. A higher `--concurrency` also lowers the default CPU and RAM share of a service that
 requests none (`max(1, CPUs/N)` cores, memory/N): set `--default-task-cores` / `--default-task-ram`, or give the tool
 a `ResourceRequirement`.
 

@@ -232,6 +232,11 @@ type RuntimeHints struct {
 	// 0 = the whole device.
 	GPUMemoryMB int64 `json:"gpu_memory_mb,omitempty"`
 
+	// GPUPlacement is GPUPlacementSpread when the service prefers an empty
+	// GPU for its shares (gowe:Execution.gpu_placement: spread); "" = pack.
+	// Set only together with GPUMemoryMB.
+	GPUPlacement string `json:"gpu_placement,omitempty"`
+
 	// InjectBVBRCToken indicates the worker should inject the user's BV-BRC
 	// token as BVBRC_TOKEN env var into the container execution.
 	InjectBVBRCToken bool `json:"inject_bvbrc_token,omitempty"`

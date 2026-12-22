@@ -292,6 +292,70 @@ func TestRegisterService_DedupSkipsRowWithoutGPUMemory(t *testing.T) {
 	}
 }
 
+// gpu_placement (#450): a stored row without spread is no dedup hit for a
+// spread document; "" and "pack" are the same placement.
+func TestRegisterService_DedupSkipsRowWithoutGPUPlacement(t *testing.T) {
+	ctx := context.Background()
+	register := func(t *testing.T, srv *Server, doc string, force bool) (model.Workflow, bool, int) {
+		t.Helper()
+		body := wfRegisterNoForce("svc", doc)
+		if force {
+			body = wfRegisterBody("svc", doc)
+		}
+		w, env := mgDo(t, srv, "POST", "/api/v1/workflows", body, adminAuthToken)
+		if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+			t.Fatalf("register: %d %s", w.Code, w.Body.String())
+		}
+		got, dedup := createdWorkflow(t, env)
+		return got, dedup, w.Code
+	}
+	blankPlacement := func(t *testing.T, st store.Store, id string) {
+		t.Helper()
+		stored, err := st.GetWorkflow(ctx, id)
+		if err != nil || stored == nil {
+			t.Fatalf("GetWorkflow: %v", err)
+		}
+		stored.Steps[0].Hints.GPUPlacement = ""
+		if err := st.UpdateWorkflow(ctx, stored); err != nil {
+			t.Fatalf("UpdateWorkflow: %v", err)
+		}
+	}
+
+	t.Run("spread: dedup, then a fresh row once the stored placement is gone", func(t *testing.T) {
+		srv, st, _ := newManagedGroupServer(t)
+		doc := withGPUMemory(svcDoc(), "gpu_memory: 24GiB", "gpu_placement: spread")
+		first, _, _ := register(t, srv, doc, true)
+		if got, dedup, _ := register(t, srv, doc, false); !dedup || got.ID != first.ID {
+			t.Fatalf("same row expected: dedup=%v id=%s want %s", dedup, got.ID, first.ID)
+		}
+		blankPlacement(t, st, first.ID)
+		got, dedup, code := register(t, srv, doc, false)
+		if code != http.StatusCreated || dedup || got.ID == first.ID {
+			t.Fatalf("stale row handed out: code=%d dedup=%v id=%s", code, dedup, got.ID)
+		}
+		if h := got.Steps[0].Hints; h == nil || h.GPUPlacement != model.GPUPlacementSpread {
+			t.Errorf("answer hints = %+v, want gpu_placement spread", h)
+		}
+	})
+	t.Run("no placement key: dedup", func(t *testing.T) {
+		srv, _, _ := newManagedGroupServer(t)
+		doc := withGPUMemory(svcDoc(), "gpu_memory: 24GiB")
+		first, _, _ := register(t, srv, doc, true)
+		if got, dedup, _ := register(t, srv, doc, false); !dedup || got.ID != first.ID {
+			t.Fatalf("same row expected: dedup=%v id=%s want %s", dedup, got.ID, first.ID)
+		}
+	})
+	t.Run("pack against a stored row without the key: dedup", func(t *testing.T) {
+		srv, st, _ := newManagedGroupServer(t)
+		doc := withGPUMemory(svcDoc(), "gpu_memory: 24GiB", "gpu_placement: pack")
+		first, _, _ := register(t, srv, doc, true)
+		blankPlacement(t, st, first.ID)
+		if got, dedup, _ := register(t, srv, doc, false); !dedup || got.ID != first.ID {
+			t.Fatalf("same row expected: dedup=%v id=%s want %s", dedup, got.ID, first.ID)
+		}
+	})
+}
+
 // Misplaced or badly valued gowe:Execution keys are the author's mistake: 400.
 func TestRegister_ExecutionHintErrors400(t *testing.T) {
 	srv, _, _ := newManagedGroupServer(t)
