@@ -484,8 +484,13 @@ func TestServiceWorkflow_OrdinaryWorkflowUnaffected(t *testing.T) {
 				t.Errorf("step hints = %+v, want hints without a service", h)
 			}
 			body, _ := json.Marshal(map[string]any{"cwl": gpDoc("")})
-			if w, _ := mgDo(t, srv, "PUT", "/api/v1/workflows/"+wf.ID, string(body), c.token); w.Code != http.StatusOK {
-				t.Errorf("update: %d %s", w.Code, w.Body.String())
+			// A service identity never replaces a workflow (403).
+			want := http.StatusOK
+			if c.token == svcRaw {
+				want = http.StatusForbidden
+			}
+			if w, _ := mgDo(t, srv, "PUT", "/api/v1/workflows/"+wf.ID, string(body), c.token); w.Code != want {
+				t.Errorf("update: %d %s, want %d", w.Code, w.Body.String(), want)
 			}
 		})
 	}

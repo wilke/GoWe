@@ -95,7 +95,7 @@ func TestCreateSubmission_FetchDatasetService(t *testing.T) {
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv, st, _ := storageAPIServer(t)
+			srv, st, _ := storageAPIServer(t, WithGroupPolicy(svcGroupPolicy(t, "llm")))
 			svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
 			wfID := storeFetchServiceWorkflow(t, srv, "wf_svc_fetch_"+string(rune('a'+i)))
 			req := map[string]any{"workflow_id": wfID, "inputs": map[string]any{"port": 8000}}

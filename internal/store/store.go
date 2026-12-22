@@ -21,6 +21,9 @@ type Store interface {
 	GetWorkflow(ctx context.Context, id string) (*model.Workflow, error)
 	GetWorkflowByHash(ctx context.Context, hash string) (*model.Workflow, error)
 	GetWorkflowByName(ctx context.Context, name string) (*model.Workflow, error)
+	// WorkflowNameTakenByOther reports whether a workflow named name exists
+	// whose creator is not createdBy.
+	WorkflowNameTakenByOther(ctx context.Context, name, createdBy string) (bool, error)
 	ListWorkflows(ctx context.Context, opts model.ListOptions) ([]*model.Workflow, int, error)
 	UpdateWorkflow(ctx context.Context, wf *model.Workflow) error
 	DeleteWorkflow(ctx context.Context, id string) error

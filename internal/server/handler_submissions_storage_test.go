@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/me/gowe/internal/config"
+	"github.com/me/gowe/internal/groupacl"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/pkg/model"
 )
@@ -28,17 +29,34 @@ const (
 
 // storageAPIServer is a server with "admin" as CLI admin, anonymous access
 // on, and its log (DEBUG and up) in the returned buffer.
-func storageAPIServer(t *testing.T) (*Server, store.Store, *bytes.Buffer) {
+func storageAPIServer(t *testing.T, opts ...Option) (*Server, store.Store, *bytes.Buffer) {
 	t.Helper()
 	st := testAuthStore(t)
 	adminCfg := NewAdminConfig(st, "GOWE_TEST_ADMINS_UNSET_VAR", "")
 	adminCfg.WithCLIAdmins([]string{"admin"})
 	logs := &bytes.Buffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	srv := New(config.DefaultServerConfig(), st, nil, logger,
+	srv := New(config.DefaultServerConfig(), st, nil, logger, append([]Option{
 		WithAnonymousConfig(&AnonymousConfig{Enabled: true, AllowedExecutors: []model.ExecutorType{model.ExecutorTypeLocal, model.ExecutorTypeWorker}}),
-		WithAdminConfig(adminCfg))
+		WithAdminConfig(adminCfg)}, opts...)...)
 	return srv, st, logs
+}
+
+// svcGroupPolicy is a live worker-group policy whose rule for group lists
+// the service identity of svcTestName (a service identity uses only such
+// groups) and the user of userAuthToken.
+func svcGroupPolicy(t *testing.T, group string) *groupacl.Policy {
+	t.Helper()
+	ctx := context.Background()
+	st := testAuthStore(t)
+	if err := st.UpsertWorkerGroupPolicy(ctx, &model.WorkerGroupPolicy{Group: group, Users: []string{model.ServiceUsername(svcTestName), "tester"}}); err != nil {
+		t.Fatal(err)
+	}
+	p := groupacl.New()
+	if err := p.Reload(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 // registerStorageWorkflow registers gpDoc("") as the service identity and

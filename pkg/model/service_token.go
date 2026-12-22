@@ -39,6 +39,16 @@ type ServiceToken struct {
 // and the server's own BV-BRC account is never used for it.
 const ServiceBVBRCDenied = "service identities cannot use the BV-BRC executor"
 
+// ServiceWorkflowReplaceDenied is the reason every workflow replace (PUT
+// /api/v1/workflows/{id}) by a service identity is refused (403, before the
+// workflow is looked up): a program registers with POST only.
+const ServiceWorkflowReplaceDenied = "service identities cannot replace workflows; register a new workflow with POST"
+
+// ServiceWorkflowNameTaken is the reason a service identity's workflow
+// registration is refused (409) when a workflow of that name was created by
+// somebody else.
+const ServiceWorkflowNameTaken = "workflow name is taken by another owner; service identities may register only names that are free or their own"
+
 // ServiceNotRerun is the reason a service task (gowe:Service) or a service
 // workflow's submission is refused a re-run: submission retry (409), UI
 // resume/recompute, and the scheduler's retry.

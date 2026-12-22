@@ -77,6 +77,7 @@ func (l *Loop) createChildSubmission(ctx context.Context, parentTask *model.Task
 	}
 	childWf.RawCWL = childRawCWL
 	childWf.Class = "Workflow"
+	childWf.CreatedBy = parentSub.SubmittedBy
 	if err := fillChildStepLabels(p, childWf); err != nil {
 		return nil, err
 	}

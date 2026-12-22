@@ -246,6 +246,30 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	mw.RawCWL = req.CWL
 	mw.ContentHash = computeContentHash(parseSchemaVersion, req.CWL)
 
+	// A service identity may not register under a name a workflow of
+	// another creator already has: checked before the dedup (so no row of
+	// another owner is handed out under that name) and in the handler, not
+	// in the insert's transaction. The backstop for a row that slips past
+	// it (a concurrent registration, a row stored earlier) is the by-name
+	// resolution, which ranks service identities' rows last
+	// (store.GetWorkflowByName).
+	if uc := UserFromContext(r.Context()); uc != nil && model.IsServiceUsername(uc.User.Username) {
+		taken, err := s.store.WorkflowNameTakenByOther(r.Context(), mw.Name, uc.User.Username)
+		if err != nil {
+			s.respondInternal(w, r, reqID,
+				&model.APIError{Code: model.ErrInternal, Message: err.Error()})
+			return
+		}
+		if taken {
+			s.logger.Warn("workflow registration refused: name taken by another owner",
+				"user", uc.User.Username, "name", mw.Name)
+			respondError(w, reqID, http.StatusConflict, &model.APIError{
+				Code: model.ErrConflict, Message: fmt.Sprintf("%s: %q", model.ServiceWorkflowNameTaken, mw.Name),
+			})
+			return
+		}
+	}
+
 	// Check for existing workflow with same content, unless the caller
 	// explicitly asked to bypass dedup (force: true) — an escape hatch
 	// that always produces a new row with a fresh parse.
@@ -422,6 +446,15 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	id := chi.URLParam(r, "id")
 
+	// A service identity never replaces a workflow; refused before the
+	// lookup, so the answer is the same whether the workflow exists.
+	if uc := UserFromContext(r.Context()); uc != nil && model.IsServiceUsername(uc.User.Username) {
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code: model.ErrForbidden, Message: model.ServiceWorkflowReplaceDenied,
+		})
+		return
+	}
+
 	existing, err := s.store.GetWorkflow(r.Context(), id)
 	if err != nil {
 		s.respondInternal(w, r, reqID,
@@ -486,7 +519,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	// hash via computeContentHash) and returns it — i.e. it publishes a
 	// new version. The response's "id" therefore differs from the {id}
 	// in the URL; callers that want "latest" should resolve by name
-	// (GetWorkflowByName already returns newest-created-at). The
+	// (GetWorkflowByName: rows not created by a service identity first, then newest). The
 	// original row at {id} is left untouched, so anything already
 	// pinned to it (e.g. a RUNNING submission's WorkflowID) keeps seeing
 	// its original definition. Metadata-only PUT (no `cwl`) is
@@ -604,6 +637,14 @@ func (s *Server) getOwnedWorkflow(w http.ResponseWriter, r *http.Request, reqID,
 	}
 	userCtx := UserFromContext(r.Context())
 	if userCtx != nil && !userCtx.User.IsAdmin() && existing.CreatedBy != "" && existing.CreatedBy != userCtx.User.Username {
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code: model.ErrForbidden, Message: "you can only modify workflows you created",
+		})
+		return nil
+	}
+	// A service identity changes only rows it created: an ownerless row is
+	// not its own.
+	if userCtx != nil && model.IsServiceUsername(userCtx.User.Username) && existing.CreatedBy != userCtx.User.Username {
 		respondError(w, reqID, http.StatusForbidden, &model.APIError{
 			Code: model.ErrForbidden, Message: "you can only modify workflows you created",
 		})

@@ -418,7 +418,11 @@ gowe admin worker-groups delete model-router
   group name `default`.
 - Anonymous submitters (unauthenticated REST submissions, stored as user `anonymous`) are never in a `users` list
   and never admins; `anonymous` cannot be put in a `users` list.
-- Nothing stored (no rules, no `default_deny`) means no restriction (the behaviour before this policy existed).
+- A service identity (`<name>@service.gowe`, a service token) may use only a group whose rule lists it in `users`:
+  never a group without a rule (the default group included, whatever `default_deny` says), never with no rules at
+  all; `admins: true` does not admit it.
+- Nothing stored (no rules, no `default_deny`) means no restriction (the behaviour before this policy existed),
+  except for service identities.
 
 The API refuses (400) a group name that is not letters, digits, `.`, `_` or `-` starting with a letter or digit (the
 rule tool blessings use; no surrounding whitespace, `default` for the default group) or is longer than 64 bytes, an
@@ -710,6 +714,8 @@ API endpoint discovery. No auth required.
 #### `POST /api/v1/workflows`
 
 Create a workflow from CWL. If CWL content matches an existing workflow, returns the existing one (deduplication by content hash).
+A service identity (`<name>@service.gowe`) gets `409` when a workflow of that name was created by somebody else
+(checked before the deduplication); its own names and new names are unaffected.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/workflows \
@@ -767,7 +773,8 @@ curl -X PUT http://localhost:8080/api/v1/workflows/wf_abc123 \
   -d '{"name": "new-name", "cwl": "cwlVersion: v1.2\n..."}'
 ```
 
-If `cwl` is provided, the workflow is re-parsed and re-validated.
+If `cwl` is provided, the workflow is re-parsed and re-validated. A service identity gets `403` for every id,
+existing or not (programs register with `POST`).
 
 #### `DELETE /api/v1/workflows/{id}`
 
