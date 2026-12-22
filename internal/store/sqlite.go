@@ -363,17 +363,26 @@ func (s *SQLStore) GetWorkflowByHash(ctx context.Context, hash string) (*model.W
 	return &wf, nil
 }
 
+// GetWorkflowByName returns the workflow of that name, nil when none. Rows
+// whose creator is not a service identity (model.IsServiceUsername; an empty
+// creator included) win over rows of service identities; among equals the
+// newest wins.
 func (s *SQLStore) GetWorkflowByName(ctx context.Context, name string) (*model.Workflow, error) {
 	s.logger.Debug("sql", "op", "select_by_name", "table", "workflows", "name", name)
+
+	id, err := s.workflowIDByName(ctx, name)
+	if err != nil || id == "" {
+		return nil, err
+	}
 
 	var wf model.Workflow
 	var inputsJSON, outputsJSON, stepsJSON, labelsJSON string
 	var createdAt, updatedAt string
 	var secretInputsCol *string
 
-	err := s.db.QueryRowContext(ctx,
+	err = s.db.QueryRowContext(ctx,
 		`SELECT id, name, description, class, cwl_version, content_hash, raw_cwl, inputs, outputs, steps, labels, created_by, created_at, updated_at, secret_inputs
-		 FROM workflows WHERE name = ? ORDER BY created_at DESC LIMIT 1`, name,
+		 FROM workflows WHERE id = ?`, id,
 	).Scan(&wf.ID, &wf.Name, &wf.Description, &wf.Class, &wf.CWLVersion, &wf.ContentHash, &wf.RawCWL,
 		&inputsJSON, &outputsJSON, &stepsJSON, &labelsJSON, &wf.CreatedBy, &createdAt, &updatedAt, &secretInputsCol)
 
@@ -407,6 +416,32 @@ func (s *SQLStore) GetWorkflowByName(ctx context.Context, name string) (*model.W
 	}
 
 	return &wf, nil
+}
+
+// workflowIDByName picks the id GetWorkflowByName returns ("" when no row has
+// the name). The realm is decided in Go by model.IsServiceUsername, so it
+// is the same rule on every backend.
+func (s *SQLStore) workflowIDByName(ctx context.Context, name string) (string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, created_by FROM workflows WHERE name = ? ORDER BY created_at DESC`, name)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var serviceID string
+	for rows.Next() {
+		var id, createdBy string
+		if err := rows.Scan(&id, &createdBy); err != nil {
+			return "", err
+		}
+		if !model.IsServiceUsername(createdBy) {
+			return id, nil
+		}
+		if serviceID == "" {
+			serviceID = id
+		}
+	}
+	return serviceID, rows.Err()
 }
 
 // WorkflowNameTakenByOther reports whether a workflow named name exists

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/me/gowe/pkg/model"
 )
@@ -170,5 +171,88 @@ func TestServiceIdentity_WorkflowNames(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A service identity deletes and relabels only rows it created: an
+// ownerless row and a human's row are 403 and stay; its own row works as
+// before. The ownerless row's name stays taken for it (409), and a by-name
+// read prefers the human's row over a newer one of the service identity.
+func TestServiceIdentity_WorkflowOwnership(t *testing.T) {
+	ctx := t.Context()
+	srv, st, _ := newWorkerGroupServer(t)
+	svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
+	old := time.Now().UTC().Add(-time.Hour)
+	ownerless := &model.Workflow{ID: "wf_ownerless", Name: "ownerless", Class: "Workflow", CWLVersion: "v1.2",
+		RawCWL: gpDoc(""), CreatedAt: old, UpdatedAt: old}
+	if err := st.CreateWorkflow(ctx, ownerless); err != nil {
+		t.Fatal(err)
+	}
+	code, humanWF, env := svcLimitsRegister(t, srv, "human-wf", gpDoc(""), plainToken)
+	if code != http.StatusCreated {
+		t.Fatalf("human register: %d %+v", code, env.Error)
+	}
+	labels := `{"labels":{}}`
+
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		wantCode int
+		gone     string // id deleted by the request
+	}{
+		{"PATCH labels of an ownerless row", "PATCH", "/api/v1/workflows/" + ownerless.ID + "/labels", http.StatusForbidden, ""},
+		{"PATCH labels of a human's row", "PATCH", "/api/v1/workflows/" + humanWF + "/labels", http.StatusForbidden, ""},
+		{"DELETE an ownerless row", "DELETE", "/api/v1/workflows/" + ownerless.ID, http.StatusForbidden, ""},
+		{"DELETE a human's row", "DELETE", "/api/v1/workflows/" + humanWF, http.StatusForbidden, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := ""
+			if tt.method == "PATCH" {
+				body = labels
+			}
+			w, _ := mgDo(t, srv, tt.method, tt.path, body, svcRaw)
+			if w.Code != tt.wantCode {
+				t.Fatalf("%s %s: %d %s, want %d", tt.method, tt.path, w.Code, w.Body.String(), tt.wantCode)
+			}
+		})
+	}
+	for _, id := range []string{ownerless.ID, humanWF} {
+		if wf, err := st.GetWorkflow(ctx, id); err != nil || wf == nil {
+			t.Errorf("workflow %s is gone after the refused requests: %v", id, err)
+		}
+	}
+
+	// Its own row: relabel and delete work.
+	code, own, env := svcLimitsRegister(t, srv, "svc-own-del", gpDoc(gpStepHint), svcRaw)
+	if code != http.StatusCreated {
+		t.Fatalf("service register: %d %+v", code, env.Error)
+	}
+	if w, _ := mgDo(t, srv, "PATCH", "/api/v1/workflows/"+own+"/labels", labels, svcRaw); w.Code != http.StatusOK {
+		t.Errorf("PATCH own labels: %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := mgDo(t, srv, "DELETE", "/api/v1/workflows/"+own, "", svcRaw); w.Code != http.StatusOK {
+		t.Errorf("DELETE own: %d %s", w.Code, w.Body.String())
+	}
+
+	// The ownerless row's name stays taken for the service identity.
+	if code, _, env := svcLimitsRegister(t, srv, "ownerless", gpDoc(gpStepHint), svcRaw); code != http.StatusConflict {
+		t.Errorf("POST under the ownerless row's name: %d %+v, want 409", code, env.Error)
+	}
+
+	// A newer service row of a human's name (stored past the handler's
+	// check) does not win a by-name read.
+	now := time.Now().UTC()
+	svcRow := &model.Workflow{ID: "wf_svc_newer", Name: "human-wf", CreatedBy: model.ServiceUsername(svcTestName),
+		Class: "Workflow", CWLVersion: "v1.2", RawCWL: gpDoc(gpStepHint), CreatedAt: now.Add(time.Minute), UpdatedAt: now}
+	if err := st.CreateWorkflow(ctx, svcRow); err != nil {
+		t.Fatal(err)
+	}
+	w, env := mgDo(t, srv, "GET", "/api/v1/workflows/human-wf", "", plainToken)
+	var got model.Workflow
+	_ = json.Unmarshal(env.Data, &got)
+	if w.Code != http.StatusOK || got.ID != humanWF {
+		t.Errorf("GET by name: %d id %q, want the human's row %q", w.Code, got.ID, humanWF)
 	}
 }

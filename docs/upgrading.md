@@ -12,7 +12,15 @@ below cover the exceptions.
   (`gowe admin worker-groups set <group> --user <name>@service.gowe`, keeping the rule's other users), or its
   submissions are refused (`403`) and its queued steps fail at dispatch. A service identity's
   `PUT /api/v1/workflows/{id}` is now `403`, and its `POST /api/v1/workflows` under a name another creator's workflow
-  has is `409`.
+  has is `409`; it may delete or relabel only workflow rows it created (ownerless rows included: `403`).
+  - Creating a rule for a group that had none makes it a listed group, which closes it to every human user not in
+    that rule. List the humans who use the group too, or set `admins: true` where only admins should keep it.
+  - Work already QUEUED or RUNNING is not stopped by the new rule; it applies to new submissions, dispatches and
+    retries.
+  - Resolution by name now prefers a workflow row whose creator is not a service identity (newest first among
+    equals): a row a service identity created earlier under a name someone else also uses no longer wins a by-name
+    lookup (submission by name, `GET /api/v1/workflows/{name}`, `gowe://<name>`). Child workflow rows of sub-workflow
+    steps now record the parent submission's submitter as creator.
 - **Deprecation**: `--upload-shock-token` and `--upload-s3-secret-key` (secrets on the server's command line, readable
   by every local process in `/proc/<pid>/cmdline`) still work in this release with a start-up WARN and will be refused
   in the next one. Move the secret to a file and pass `--upload-shock-token-file` / `--upload-s3-secret-key-file`

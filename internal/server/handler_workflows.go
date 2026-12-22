@@ -247,7 +247,10 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	// A service identity may not register under a name a workflow of
 	// another creator already has: checked before the dedup (so no row of
 	// another owner is handed out under that name) and in the handler, not
-	// in the insert's transaction.
+	// in the insert's transaction. The backstop for a row that slips past
+	// it (a concurrent registration, a row stored earlier) is the by-name
+	// resolution, which ranks service identities' rows last
+	// (store.GetWorkflowByName).
 	if uc := UserFromContext(r.Context()); uc != nil && model.IsServiceUsername(uc.User.Username) {
 		taken, err := s.store.WorkflowNameTakenByOther(r.Context(), mw.Name, uc.User.Username)
 		if err != nil {
@@ -632,6 +635,14 @@ func (s *Server) getOwnedWorkflow(w http.ResponseWriter, r *http.Request, reqID,
 	}
 	userCtx := UserFromContext(r.Context())
 	if userCtx != nil && !userCtx.User.IsAdmin() && existing.CreatedBy != "" && existing.CreatedBy != userCtx.User.Username {
+		respondError(w, reqID, http.StatusForbidden, &model.APIError{
+			Code: model.ErrForbidden, Message: "you can only modify workflows you created",
+		})
+		return nil
+	}
+	// A service identity changes only rows it created: an ownerless row is
+	// not its own.
+	if userCtx != nil && model.IsServiceUsername(userCtx.User.Username) && existing.CreatedBy != userCtx.User.Username {
 		respondError(w, reqID, http.StatusForbidden, &model.APIError{
 			Code: model.ErrForbidden, Message: "you can only modify workflows you created",
 		})
