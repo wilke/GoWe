@@ -517,7 +517,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	// hash via computeContentHash) and returns it — i.e. it publishes a
 	// new version. The response's "id" therefore differs from the {id}
 	// in the URL; callers that want "latest" should resolve by name
-	// (GetWorkflowByName already returns newest-created-at). The
+	// (GetWorkflowByName: rows not created by a service identity first, then newest). The
 	// original row at {id} is left untouched, so anything already
 	// pinned to it (e.g. a RUNNING submission's WorkflowID) keeps seeing
 	// its original definition. Metadata-only PUT (no `cwl`) is

@@ -19,7 +19,9 @@ below cover the exceptions.
     retries.
   - Resolution by name now prefers a workflow row whose creator is not a service identity (newest first among
     equals): a row a service identity created earlier under a name someone else also uses no longer wins a by-name
-    lookup (submission by name, `GET /api/v1/workflows/{name}`, `gowe://<name>`). Child workflow rows of sub-workflow
+    lookup (a name in a submission's `workflow_id`, `GET /api/v1/workflows/{name}`, `gowe://<name>`). Programs
+    should submit by workflow id: a person's workflow registered later under the same name wins every by-name
+    lookup, the service identity's own included. Child workflow rows of sub-workflow
     steps now record the parent submission's submitter as creator.
 - **Deprecation**: `--upload-shock-token` and `--upload-s3-secret-key` (secrets on the server's command line, readable
   by every local process in `/proc/<pid>/cmdline`) still work in this release with a start-up WARN and will be refused

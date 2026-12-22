@@ -193,6 +193,11 @@ func TestServiceIdentity_WorkflowOwnership(t *testing.T) {
 		t.Fatalf("human register: %d %+v", code, env.Error)
 	}
 	labels := `{"labels":{}}`
+	otherSvc := &model.Workflow{ID: "wf_other_svc", Name: "other-svc", CreatedBy: model.ServiceUsername("other-program"),
+		Class: "Workflow", CWLVersion: "v1.2", RawCWL: gpDoc(""), CreatedAt: old, UpdatedAt: old}
+	if err := st.CreateWorkflow(ctx, otherSvc); err != nil {
+		t.Fatal(err)
+	}
 
 	tests := []struct {
 		name     string
@@ -205,6 +210,8 @@ func TestServiceIdentity_WorkflowOwnership(t *testing.T) {
 		{"PATCH labels of a human's row", "PATCH", "/api/v1/workflows/" + humanWF + "/labels", http.StatusForbidden, ""},
 		{"DELETE an ownerless row", "DELETE", "/api/v1/workflows/" + ownerless.ID, http.StatusForbidden, ""},
 		{"DELETE a human's row", "DELETE", "/api/v1/workflows/" + humanWF, http.StatusForbidden, ""},
+		{"PATCH labels of another service identity's row", "PATCH", "/api/v1/workflows/" + otherSvc.ID + "/labels", http.StatusForbidden, ""},
+		{"DELETE another service identity's row", "DELETE", "/api/v1/workflows/" + otherSvc.ID, http.StatusForbidden, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,7 +225,7 @@ func TestServiceIdentity_WorkflowOwnership(t *testing.T) {
 			}
 		})
 	}
-	for _, id := range []string{ownerless.ID, humanWF} {
+	for _, id := range []string{ownerless.ID, humanWF, otherSvc.ID} {
 		if wf, err := st.GetWorkflow(ctx, id); err != nil || wf == nil {
 			t.Errorf("workflow %s is gone after the refused requests: %v", id, err)
 		}
