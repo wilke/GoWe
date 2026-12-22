@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.45.0](https://github.com/wilke/GoWe/compare/v0.44.0...v0.45.0) (2026-12-22)
+
+
+### Features
+
+* gpu_placement hint lets a shared service prefer an empty GPU ([#450](https://github.com/wilke/GoWe/issues/450)) ([#451](https://github.com/wilke/GoWe/issues/451)) ([b6d029f](https://github.com/wilke/GoWe/commit/b6d029fd1d36c432fafb810dd95865e3cf75b9bf))
+* worker labels, required labels and exclusive workers ([#448](https://github.com/wilke/GoWe/issues/448)) ([23998f4](https://github.com/wilke/GoWe/commit/23998f44fb3d6170b180f1834de35b04cc18b5a5))
+
+
+### Bug Fixes
+
+* log queued-task stuck warnings once per 10 minutes and tell waiting from not picked up ([#452](https://github.com/wilke/GoWe/issues/452)) ([a317ac9](https://github.com/wilke/GoWe/commit/a317ac9b418e3a9307da45289d0429bcd4545784))
+* service identities use only worker groups that list them, cannot replace workflows or take another owner's name ([#453](https://github.com/wilke/GoWe/issues/453)) ([0c8c311](https://github.com/wilke/GoWe/commit/0c8c311e57a531cd4af46b7bf0e0e1f14b9312fa))
+
 ## [0.44.0](https://github.com/wilke/GoWe/compare/v0.43.0...v0.44.0) (2026-12-21)
 
 
