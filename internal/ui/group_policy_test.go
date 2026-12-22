@@ -35,6 +35,7 @@ func TestHandleSubmissionCreatePost_GroupPolicy(t *testing.T) {
 		{"label: listed user accepted", policy, "alice", "gpu", "", false},
 		{"unlisted group open", policy, "mallory", "esmfold", "", false},
 		{"no policy", nil, "mallory", "gpu", "gpu", false},
+		{"service identity: unlisted group refused", policy, "router@service.gowe", "esmfold", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -76,6 +77,9 @@ func TestHandleSubmissionCreatePost_GroupPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := `FORBIDDEN: user "mallory" may not use worker group "gpu"`
+			if tt.user == "router@service.gowe" {
+				want = `FORBIDDEN: service identity "router@service.gowe" may not use worker group "esmfold": a service identity can use only worker groups whose rule lists it in users`
+			}
 			if got := q.Query().Get("error"); got != want {
 				t.Errorf("error = %q, want %q", got, want)
 			}
@@ -238,6 +242,10 @@ func TestHandleTaskRecompute_GroupPolicy(t *testing.T) {
 		{"listed submitter requeued", "alice", model.ExecutorTypeWorker, "gpu", ""},
 		{"unlisted group open", "mallory", model.ExecutorTypeWorker, "esmfold", ""},
 		{"non-worker task not checked", "mallory", model.ExecutorTypeLocal, "gpu", ""},
+		{"service identity: unlisted group refused", "router@service.gowe", model.ExecutorTypeWorker, "esmfold",
+			`service identity "router@service.gowe" may not use worker group "esmfold": a service identity can use only worker groups whose rule lists it in users`},
+		{"service identity: group listing other users refused", "router@service.gowe", model.ExecutorTypeWorker, "gpu",
+			`service identity "router@service.gowe" may not use worker group "gpu": a service identity can use only worker groups whose rule lists it in users`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

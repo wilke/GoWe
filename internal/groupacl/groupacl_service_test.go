@@ -111,3 +111,76 @@ func TestServiceIdentityNeverManager(t *testing.T) {
 		}
 	})
 }
+
+// A service identity may use only a group whose rule lists it in users:
+// never without rules (nil policy, never reloaded, no rules stored), never an
+// unlisted group (the default group included, default-deny on or off), never
+// as an admin of a group with admins: true. Humans and anonymous are
+// unchanged. Check and DeniedReason name the rule and the group.
+func TestServiceIdentityOnlyListedGroups(t *testing.T) {
+	ctx := context.Background()
+	const svc = "model-router@service.gowe"
+	// The admin lookup claims svc too: it must not matter.
+	isAdmin := func(u string) bool { return u == "root" || u == svc }
+	load := func(src *memSource) func(t *testing.T) *Policy {
+		return func(t *testing.T) *Policy {
+			t.Helper()
+			p := New().WithAdmins(isAdmin)
+			if err := p.Reload(ctx, src); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+	}
+	none := func(*testing.T) *Policy { return nil }
+	never := func(*testing.T) *Policy { return New().WithAdmins(isAdmin) }
+	empty := &memSource{}
+	listed := &memSource{rules: []*model.WorkerGroupPolicy{gp("llm", false, svc), gp("gpu", true, "alice")}}
+	listedDeny := &memSource{defaultDeny: "true", rules: listed.rules}
+	listedDefault := &memSource{rules: []*model.WorkerGroupPolicy{gp("default", false, svc)}}
+
+	tests := []struct {
+		name   string
+		policy func(t *testing.T) *Policy
+		user   string
+		group  string
+		want   bool
+	}{
+		{"nil policy: service denied", none, svc, "llm", false},
+		{"nil policy: human allowed", none, "mallory", "llm", true},
+		{"never reloaded: service denied", never, svc, "default", false},
+		{"no rules: service denied in default", load(empty), svc, "default", false},
+		{"no rules: service denied in a named group", load(empty), svc, "llm", false},
+		{"no rules: human allowed", load(empty), "mallory", "llm", true},
+		{"no rules: anonymous allowed", load(empty), "anonymous", "default", true},
+		{"listed group: service allowed", load(listed), svc, "llm", true},
+		{"unlisted group: service denied", load(listed), svc, "esmfold", false},
+		{"unlisted group: human allowed", load(listed), "mallory", "esmfold", true},
+		{"unlisted default group: service denied", load(listed), svc, "", false},
+		{"unlisted default group: human allowed", load(listed), "mallory", "", true},
+		{"admins: true, not listed: service denied", load(listed), svc, "gpu", false},
+		{"admins: true: human admin allowed", load(listed), "root", "gpu", true},
+		{"listed default group: service allowed", load(listedDefault), svc, "", true},
+		{"default-deny, unlisted group: service denied", load(listedDeny), svc, "esmfold", false},
+		{"default-deny, listed group: service allowed", load(listedDeny), svc, "llm", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.policy(t)
+			if got := p.Allowed(tt.user, tt.group); got != tt.want {
+				t.Errorf("Allowed(%q, %q) = %v, want %v", tt.user, tt.group, got, tt.want)
+			}
+			err := p.Check(tt.user, []string{tt.group})
+			if (err == nil) != tt.want {
+				t.Errorf("Check(%q, [%q]) = %v, want allowed %v", tt.user, tt.group, err, tt.want)
+			}
+			if err != nil && model.IsServiceUsername(tt.user) {
+				want := DeniedReason(tt.user, tt.group)
+				if err.Error() != want || !strings.Contains(want, "a service identity can use only worker groups whose rule lists it") ||
+					!strings.Contains(want, `"`+normalizeGroup(tt.group)+`"`) {
+					t.Errorf("Check error = %q, DeniedReason = %q; want the service identity's text naming the group", err, want)
+				}
+			}
+		})
+	}
+}

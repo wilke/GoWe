@@ -260,6 +260,64 @@ func TestDispatchStep_GroupPolicy(t *testing.T) {
 
 // A manager of a group may send tasks to it without being in its users; a
 // manager of another group may not.
+// A service identity uses only a group whose rule lists it: no rules, a nil
+// policy, an unlisted group and the unlisted default group are all denied at
+// dispatch, without a task.
+func TestDispatchStep_GroupPolicy_ServiceIdentity(t *testing.T) {
+	const svc = "router@service.gowe"
+	gpuLabel := map[string]string{"worker_group": "gpu"}
+	listed := testPolicy{rules: []model.WorkerGroupPolicy{{Group: "gpu", Users: []string{"alice", svc}}}}
+	tests := []struct {
+		name     string
+		cwl      string
+		labels   map[string]string
+		policy   *testPolicy // nil = no policy set
+		deniedIn string      // "" = dispatched
+	}{
+		{"unlisted group denied", groupStepHintCWL, nil, &gpuPolicy, "gpu"},
+		{"default group not listed denied", groupNoHintCWL, nil, &gpuPolicy, "default"},
+		{"default-deny off and no rules denied", groupNoHintCWL, nil, &testPolicy{}, "default"},
+		{"nil policy denied", groupStepHintCWL, nil, nil, "gpu"},
+		{"listed by step hint dispatched", groupStepHintCWL, nil, &listed, ""},
+		{"listed by label dispatched", groupNoHintCWL, gpuLabel, &listed, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sched, st := testSetup(t)
+			queueOnlyWorkerExecutor(sched, st)
+			if tt.policy != nil {
+				sched.SetGroupPolicy(loadTestGroupPolicy(t, st, *tt.policy))
+			}
+			subID := registerGraphWorkflowAs(t, st, tt.cwl, tt.labels, svc)
+
+			if tt.deniedIn != "" {
+				got := runToTerminal(t, sched, st, subID, 5)
+				if got.State != model.SubmissionStateFailed {
+					t.Fatalf("submission state = %s, want FAILED", got.State)
+				}
+				reason := `service identity "` + svc + `" may not use worker group "` + tt.deniedIn +
+					`": a service identity can use only worker groups whose rule lists it in users`
+				si := getStepInstancesByStep(t, st, subID)["s"]
+				if si.State != model.StepStateFailed || si.Error != reason {
+					t.Errorf("step = %s %q, want FAILED %q", si.State, si.Error, reason)
+				}
+				if tasks := hintsByStep(t, sched, subID)["s"]; len(tasks) != 0 {
+					t.Errorf("no task may be created for a denied step, got %d", len(tasks))
+				}
+				return
+			}
+			if err := sched.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			tasks := hintsByStep(t, sched, subID)["s"]
+			if len(tasks) != 1 || tasks[0].State != model.TaskStateQueued {
+				si := getStepInstancesByStep(t, st, subID)["s"]
+				t.Fatalf("tasks = %d (step %s %q), want one QUEUED task", len(tasks), si.State, si.Error)
+			}
+		})
+	}
+}
+
 func TestDispatchStep_GroupPolicy_Manager(t *testing.T) {
 	managed := testPolicy{rules: []model.WorkerGroupPolicy{
 		{Group: "gpu", Users: []string{"alice"}, Managers: []string{"mgr"}},
@@ -560,5 +618,45 @@ func TestResubmitRetrying_GroupPolicy(t *testing.T) {
 				t.Errorf("WARN %q logged %d times, want 1:\n%s", warnMsg, n, logs.String())
 			}
 		})
+	}
+}
+
+// A service identity's retry is refused once its group's rule no longer
+// lists it, with the service identity's reason.
+func TestResubmitRetrying_GroupPolicy_ServiceIdentity(t *testing.T) {
+	ctx := context.Background()
+	const svc = "router@service.gowe"
+	sched, st := testSetup(t)
+	queueOnlyWorkerExecutor(sched, st)
+	policy := loadTestGroupPolicy(t, st, testPolicy{rules: []model.WorkerGroupPolicy{{Group: "gpu", Users: []string{"alice", svc}}}})
+	sched.SetGroupPolicy(policy)
+	subID := registerGraphWorkflowAs(t, st, groupStepHintCWL, nil, svc)
+	if err := sched.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tasks := hintsByStep(t, sched, subID)["s"]
+	if len(tasks) != 1 || tasks[0].State != model.TaskStateQueued {
+		t.Fatalf("setup: tasks = %+v, want one QUEUED task", tasks)
+	}
+	task := tasks[0]
+	if applied, err := st.CASTaskState(ctx, task.ID, model.TaskStateQueued, model.TaskStateFailed); err != nil || !applied {
+		t.Fatalf("fail task: applied=%v err=%v", applied, err)
+	}
+	storeTestPolicy(t, st, policy, gpuPolicy) // svc no longer listed
+	for i := 0; i < 2; i++ {
+		if err := sched.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.GetTask(ctx, task.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	reason := groupacl.DeniedReason(svc, "gpu")
+	if !strings.HasPrefix(reason, `service identity "`+svc+`"`) {
+		t.Fatalf("DeniedReason = %q, want the service identity's text", reason)
+	}
+	if got.State != model.TaskStateFailed || got.Stderr != reason {
+		t.Fatalf("task = %s %q, want FAILED %q", got.State, got.Stderr, reason)
 	}
 }

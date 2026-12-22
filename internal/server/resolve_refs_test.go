@@ -28,6 +28,10 @@ func (m *mockStore) GetWorkflowByHash(_ context.Context, _ string) (*model.Workf
 	return nil, nil
 }
 
+func (m *mockStore) WorkflowNameTakenByOther(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
 // Stub the rest of the Store interface (unused in these tests).
 func (m *mockStore) CreateWorkflow(context.Context, *model.Workflow) error { return nil }
 func (m *mockStore) ListWorkflows(context.Context, model.ListOptions) ([]*model.Workflow, int, error) {

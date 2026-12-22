@@ -1,0 +1,174 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/me/gowe/pkg/model"
+)
+
+// svcLimitsRegister registers cwl under name as the caller of token, without
+// force (dedup applies), and returns the answer's status and workflow id.
+func svcLimitsRegister(t *testing.T, srv *Server, name, cwl, token string) (int, string, envelope) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "cwl": cwl})
+	w, env := mgDo(t, srv, "POST", "/api/v1/workflows", string(body), token)
+	var wf struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(env.Data, &wf)
+	return w.Code, wf.ID, env
+}
+
+// A service identity's submission is refused (403) for a worker group whose
+// rule does not list it, the default group included, and with no rules at
+// all; it is accepted for a group whose rule lists it. A human's is
+// unchanged.
+func TestServiceIdentity_SubmissionGroups(t *testing.T) {
+	svcUser := model.ServiceUsername(svcTestName)
+	svcDenied := func(group string) string {
+		return `service identity "` + svcUser + `" may not use worker group "` + group +
+			`": a service identity can use only worker groups whose rule lists it in users`
+	}
+	tests := []struct {
+		name     string
+		rules    map[string]string // group -> rule body, set by the admin
+		hints    string
+		labels   map[string]string
+		human    bool
+		wantCode int
+		wantMsg  string
+	}{
+		{name: "unlisted group refused", rules: map[string]string{"gpu": `{"users":["alice"]}`}, hints: gpStepHint,
+			wantCode: http.StatusForbidden, wantMsg: svcDenied("gpu")},
+		{name: "group without a rule refused", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+			labels: map[string]string{"worker_group": "esmfold"}, wantCode: http.StatusForbidden, wantMsg: svcDenied("esmfold")},
+		{name: "default group without a rule refused", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+			labels: map[string]string{"worker_group": "default"}, wantCode: http.StatusForbidden, wantMsg: svcDenied("default")},
+		{name: "no rules at all refused", labels: map[string]string{"worker_group": "gpu"},
+			wantCode: http.StatusForbidden, wantMsg: svcDenied("gpu")},
+		{name: "listed group accepted", rules: map[string]string{"gpu": `{"users":["alice","` + svcUser + `"]}`}, hints: gpStepHint,
+			wantCode: http.StatusCreated},
+		{name: "human, no rules at all: accepted", labels: map[string]string{"worker_group": "gpu"}, human: true,
+			wantCode: http.StatusCreated},
+		{name: "human, group without a rule: accepted", rules: map[string]string{"gpu": `{"users":["alice"]}`},
+			labels: map[string]string{"worker_group": "esmfold"}, human: true, wantCode: http.StatusCreated},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, st, _ := newWorkerGroupServer(t)
+			for group, body := range tt.rules {
+				if w, _ := wgDo(t, srv, "PUT", workerGroupsPath+"/"+group, body, adminAuthToken); w.Code != http.StatusOK {
+					t.Fatalf("PUT %s: %d %s", group, w.Code, w.Body.String())
+				}
+			}
+			svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
+			token := svcRaw
+			if tt.human {
+				token = plainToken
+			}
+			code, wfID, env := svcLimitsRegister(t, srv, "svc-groups", gpDoc(tt.hints), token)
+			if code != http.StatusCreated || wfID == "" {
+				t.Fatalf("register: %d %+v", code, env.Error)
+			}
+			body, _ := json.Marshal(map[string]any{"workflow_id": wfID, "inputs": map[string]any{}, "labels": tt.labels})
+			w, env := mgDo(t, srv, "POST", "/api/v1/submissions", string(body), token)
+			if w.Code != tt.wantCode {
+				t.Fatalf("submit: %d %s, want %d", w.Code, w.Body.String(), tt.wantCode)
+			}
+			if tt.wantMsg != "" && (env.Error == nil || env.Error.Message != tt.wantMsg) {
+				t.Errorf("error = %+v, want %q", env.Error, tt.wantMsg)
+			}
+		})
+	}
+}
+
+// Every PUT /api/v1/workflows/{id} by a service identity is 403 with the same
+// answer whether the workflow exists (its own) or not; the human owner's
+// replace still works.
+func TestServiceIdentity_WorkflowReplace(t *testing.T) {
+	srv, st, _ := newWorkerGroupServer(t)
+	svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
+	code, svcWF, env := svcLimitsRegister(t, srv, "svc-own", gpDoc(""), svcRaw)
+	if code != http.StatusCreated {
+		t.Fatalf("register as the service identity: %d %+v", code, env.Error)
+	}
+	code, humanWF, env := svcLimitsRegister(t, srv, "human-own", gpDoc(gpStepHint), plainToken)
+	if code != http.StatusCreated {
+		t.Fatalf("register as the human: %d %+v", code, env.Error)
+	}
+	body, _ := json.Marshal(map[string]any{"cwl": gpDoc(gpStepHint)})
+
+	tests := []struct {
+		name     string
+		id       string
+		token    string
+		wantCode int
+	}{
+		{"service identity, its own workflow", svcWF, svcRaw, http.StatusForbidden},
+		{"service identity, another's workflow", humanWF, svcRaw, http.StatusForbidden},
+		{"service identity, missing id", "wf_does-not-exist", svcRaw, http.StatusForbidden},
+		{"human owner", humanWF, plainToken, http.StatusOK},
+		{"human, missing id", "wf_does-not-exist", plainToken, http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, env := mgDo(t, srv, "PUT", "/api/v1/workflows/"+tt.id, string(body), tt.token)
+			if w.Code != tt.wantCode {
+				t.Fatalf("PUT: %d %s, want %d", w.Code, w.Body.String(), tt.wantCode)
+			}
+			if tt.wantCode == http.StatusForbidden && (env.Error == nil || env.Error.Message != model.ServiceWorkflowReplaceDenied) {
+				t.Errorf("error = %+v, want %q", env.Error, model.ServiceWorkflowReplaceDenied)
+			}
+		})
+	}
+	// The refused replace changed nothing.
+	if wf, err := st.GetWorkflow(t.Context(), svcWF); err != nil || wf == nil || wf.RawCWL != gpDoc("") {
+		t.Errorf("service identity's workflow changed: %v", err)
+	}
+}
+
+// A service identity's registration under a name another creator's workflow
+// has is 409; its own existing name (new content or dedup), a new name, and
+// a human's registrations are unaffected.
+func TestServiceIdentity_WorkflowNames(t *testing.T) {
+	srv, st, _ := newWorkerGroupServer(t)
+	svcRaw, _ := mintServiceToken(t, st, svcTestName, nil)
+	if code, _, env := svcLimitsRegister(t, srv, "taken", gpDoc(""), plainToken); code != http.StatusCreated {
+		t.Fatalf("human register: %d %+v", code, env.Error)
+	}
+	if code, _, env := svcLimitsRegister(t, srv, "mine", gpDoc(gpStepHint), svcRaw); code != http.StatusCreated {
+		t.Fatalf("service register: %d %+v", code, env.Error)
+	}
+
+	tests := []struct {
+		name     string
+		wfName   string
+		cwl      string
+		token    string
+		wantCode int
+	}{
+		{"service identity, another owner's name, other content", "taken", gpDoc(gpStepHint + "        label: x\n"), svcRaw, http.StatusConflict},
+		{"service identity, another owner's name, same content", "taken", gpDoc(""), svcRaw, http.StatusConflict},
+		{"service identity, its own name, same content (dedup)", "mine", gpDoc(gpStepHint), svcRaw, http.StatusOK},
+		{"service identity, its own name, new content", "mine", gpDoc(gpStepHint + "        label: y\n"), svcRaw, http.StatusCreated},
+		{"service identity, new name", "fresh", gpDoc(gpStepHint + "        label: z\n"), svcRaw, http.StatusCreated},
+		{"human, the service identity's name", "mine", gpDoc(gpStepHint + "        label: h\n"), plainToken, http.StatusCreated},
+		{"human, another owner's name", "taken", gpDoc(gpStepHint + "        label: h2\n"), mgrToken, http.StatusCreated},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, _, env := svcLimitsRegister(t, srv, tt.wfName, tt.cwl, tt.token)
+			if code != tt.wantCode {
+				t.Fatalf("register: %d %+v, want %d", code, env.Error, tt.wantCode)
+			}
+			if tt.wantCode == http.StatusConflict {
+				want := model.ServiceWorkflowNameTaken + `: "` + tt.wfName + `"`
+				if env.Error == nil || env.Error.Code != model.ErrConflict || env.Error.Message != want {
+					t.Errorf("error = %+v, want %s %q", env.Error, model.ErrConflict, want)
+				}
+			}
+		})
+	}
+}

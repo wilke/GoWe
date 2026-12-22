@@ -409,6 +409,22 @@ func (s *SQLStore) GetWorkflowByName(ctx context.Context, name string) (*model.W
 	return &wf, nil
 }
 
+// WorkflowNameTakenByOther reports whether a workflow named name exists
+// whose created_by is not createdBy.
+func (s *SQLStore) WorkflowNameTakenByOther(ctx context.Context, name, createdBy string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM workflows WHERE name = ? AND created_by <> ? LIMIT 1`, name, createdBy,
+	).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("workflow name lookup: %w", err)
+	}
+	return true, nil
+}
+
 func (s *SQLStore) ListWorkflows(ctx context.Context, opts model.ListOptions) ([]*model.Workflow, int, error) {
 	s.logger.Debug("sql", "op", "list", "table", "workflows", "limit", opts.Limit, "offset", opts.Offset)
 	opts.Clamp()

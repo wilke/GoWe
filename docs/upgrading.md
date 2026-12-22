@@ -6,6 +6,13 @@ below cover the exceptions.
 
 ## 0.40.x → next
 
+- **Behaviour change**: a service identity (`<name>@service.gowe`) may use only worker groups whose rule lists it in
+  `users`; a group without a rule (the default group included) and a server without rules are closed to it. Before
+  upgrading, list each service identity in the rules of the groups it uses
+  (`gowe admin worker-groups set <group> --user <name>@service.gowe`, keeping the rule's other users), or its
+  submissions are refused (`403`) and its queued steps fail at dispatch. A service identity's
+  `PUT /api/v1/workflows/{id}` is now `403`, and its `POST /api/v1/workflows` under a name another creator's workflow
+  has is `409`.
 - **Deprecation**: `--upload-shock-token` and `--upload-s3-secret-key` (secrets on the server's command line, readable
   by every local process in `/proc/<pid>/cmdline`) still work in this release with a start-up WARN and will be refused
   in the next one. Move the secret to a file and pass `--upload-shock-token-file` / `--upload-s3-secret-key-file`

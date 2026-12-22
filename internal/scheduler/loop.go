@@ -1319,7 +1319,7 @@ func (l *Loop) failStepGroupDenied(ctx context.Context, si *model.StepInstance, 
 	delete(l.deferredSteps, si.ID)
 	now := time.Now().UTC()
 	si.State = model.StepStateFailed
-	si.Error = fmt.Sprintf("submitter %q may not use worker group %q", sub.SubmittedBy, group)
+	si.Error = groupacl.DeniedReason(sub.SubmittedBy, group)
 	si.CompletedAt = &now
 	l.logger.Warn("step failed: worker group not allowed for submitter",
 		"submission_id", sub.ID, "si_id", si.ID, "step_id", si.StepID,
@@ -3284,7 +3284,9 @@ func isServiceTask(task *model.Task) bool {
 // the check is left to reattachCredentialsForRetry, which fails a worker task
 // for that reason anyway.
 func (l *Loop) retryGroupDenied(ctx context.Context, task *model.Task) (string, bool) {
-	if l.groupPolicy == nil || task.ExecutorType != model.ExecutorTypeWorker {
+	// A nil policy allows everyone but a service identity (Allowed), so
+	// it is not a shortcut once the submitter is known.
+	if task.ExecutorType != model.ExecutorTypeWorker {
 		return "", false
 	}
 	sub, err := l.cache.getSubmission(ctx, l.store, task.SubmissionID)
