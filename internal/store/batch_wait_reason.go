@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -55,6 +56,11 @@ type batchWaitWorker struct {
 // fillBatchWaitReasons sets the wait reason of every entry of waits, from
 // one read (in tx) of the online batch workers of their groups.
 func fillBatchWaitReasons(ctx context.Context, tx *sqlTx, entries []model.ActiveTaskEntry, waits []batchWait) error {
+	settings, err := listServerSettings(ctx, tx, queuepause.KeyPrefix)
+	if err != nil {
+		return err
+	}
+	pause := queuepause.Parse(settings)
 	var groups []string
 	for _, w := range waits {
 		if !slices.Contains(groups, w.group) {
@@ -66,7 +72,7 @@ func fillBatchWaitReasons(ctx context.Context, tx *sqlTx, entries []model.Active
 		args[i] = g
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT worker_group, route_labels, exclusive_labels, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, gpu_enabled, gpus
+		`SELECT worker_group, route_labels, exclusive_labels, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, gpu_enabled, gpus, paused
 		 FROM workers
 		 WHERE service_mode = 0 AND state = 'online'
 		   AND worker_group IN (`+strings.TrimSuffix(strings.Repeat("?, ", len(groups)), ", ")+`)`, args...)
@@ -79,8 +85,8 @@ func fillBatchWaitReasons(ctx context.Context, tx *sqlTx, entries []model.Active
 		var group, hostID string
 		var route, exclusive, gpus sql.NullString
 		var maxCPUs, maxMem, hostCPUs, hostMem sql.NullInt64
-		var gpuEnabled bool
-		if err := rows.Scan(&group, &route, &exclusive, &maxCPUs, &maxMem, &hostID, &hostCPUs, &hostMem, &gpuEnabled, &gpus); err != nil {
+		var gpuEnabled, paused bool
+		if err := rows.Scan(&group, &route, &exclusive, &maxCPUs, &maxMem, &hostID, &hostCPUs, &hostMem, &gpuEnabled, &gpus, &paused); err != nil {
 			return fmt.Errorf("list workers: scan: %w", err)
 		}
 		var ww batchWaitWorker
@@ -91,7 +97,7 @@ func fillBatchWaitReasons(ctx context.Context, tx *sqlTx, entries []model.Active
 		if exclusive.Valid && exclusive.String != "" && json.Unmarshal([]byte(exclusive.String), &ww.exclusive) != nil {
 			continue
 		}
-		ww.w.HostID, ww.w.GPUEnabled = hostID, gpuEnabled
+		ww.w.HostID, ww.w.GPUEnabled, ww.w.Paused = hostID, gpuEnabled, paused
 		if maxCPUs.Valid {
 			v := int(maxCPUs.Int64)
 			ww.w.MaxCPUs = &v
@@ -117,9 +123,31 @@ func fillBatchWaitReasons(ctx context.Context, tx *sqlTx, entries []model.Active
 		return fmt.Errorf("list workers: %w", err)
 	}
 	for _, w := range waits {
-		entries[w.idx].WaitReason = batchWaitReason(w.group, w.labels, w.req, byGroup[w.group])
+		reason := queuePauseReason(pause, w.group)
+		if reason == "" {
+			reason = pausedBatchWaitReason(w.group, w.labels, w.req, byGroup[w.group])
+		}
+		entries[w.idx].WaitReason = reason
 	}
 	return nil
+}
+
+// pausedBatchWaitReason is batchWaitReason of the workers that are not
+// paused. When those cannot take the task, a cause that also holds with the
+// paused workers is named, else that the workers are paused.
+func pausedBatchWaitReason(group, taskLabels string, req batchRequest, workers []batchWaitWorker) string {
+	active := slices.DeleteFunc(slices.Clone(workers), func(ww batchWaitWorker) bool { return ww.w.Paused })
+	if len(active) == 0 && len(workers) > 0 {
+		return fmt.Sprintf(waitWorkersPaused, group)
+	}
+	reason := batchWaitReason(group, taskLabels, req, active)
+	if reason == "" || len(active) == len(workers) {
+		return reason
+	}
+	if reason = batchWaitReason(group, taskLabels, req, workers); reason != "" {
+		return reason
+	}
+	return fmt.Sprintf(waitTakeWorkerPaused, group)
 }
 
 // batchGPULimit is the largest GPU count CheckoutTask gives a batch worker's

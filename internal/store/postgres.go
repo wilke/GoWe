@@ -53,7 +53,8 @@ func NewPostgresStore(ctx context.Context, cfg PostgresConfig, logger *slog.Logg
 
 	db := stdlib.OpenDB(*connCfg)
 	// One connection, as for SQLite: the store's transactions and its
-	// CheckoutTask rely on statements never running concurrently.
+	// CheckoutTask rely on statements never running concurrently, and so does
+	// "gowe admin queue pause --wait" (see NewSQLiteStore).
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(time.Hour)

@@ -4,6 +4,20 @@ Version-specific operator guidance. Routine upgrades (stop server, replace binar
 restart) need no special steps — schema migrations run automatically at startup. Entries
 below cover the exceptions.
 
+## 0.45.x → next
+
+- **New**: server admins can pause the hand-out of worker tasks (server, worker group or worker) and stop new
+  submissions: `gowe admin queue`, `GET`/`PUT /api/v1/admin/queue`, the admin fleet page. See
+  [Queue pause](tools/server.md#queue-pause) and the
+  [worker upgrade steps](PRODUCTION.md#upgrading-workers-without-losing-work). Only the server and the CLI need the new
+  version, not the workers.
+- New columns `workers.paused`, `workers.paused_by` and `workers.paused_at` are added at start-up, on SQLite and
+  PostgreSQL; no manual steps.
+- **Downgrade**: an older server ignores the pauses. It hands out tasks and accepts submissions at once, whatever is
+  paused. The settings stay in the database and apply again after the next upgrade; check `gowe admin queue status`
+  then.
+- A worker whose record the server cannot read at checkout gets an error (`500`) instead of possibly a task.
+
 ## 0.45.0 → 0.45.1
 
 - **Behaviour change**: 0.45.0 refused service identities (`<name>@service.gowe`) on every worker group whose rule

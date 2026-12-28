@@ -25,6 +25,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/stepinput"
 	"github.com/me/gowe/internal/store"
@@ -161,6 +162,8 @@ type Loop struct {
 
 	// Cached per-tick: structured worker capability snapshot.
 	cachedWorkerCaps *WorkerCapabilities
+	// Cached per-tick: the queue pause switches (see pause).
+	cachedPause *queuepause.State
 
 	// deferredSteps tracks how many ticks each step has been deferred due to
 	// pre-flight check failure (no capable worker). Key = stepInstanceID.
@@ -517,6 +520,7 @@ func (l *Loop) Tick(ctx context.Context) error {
 	defer func() { l.metrics.ObserveTickPhase("total", time.Since(tickStart)) }()
 
 	l.cachedWorkerCaps = nil          // Reset per-tick worker capability cache.
+	l.cachedPause = nil               // Reset per-tick queue pause cache.
 	l.cache = newTickCache()          // Reset per-tick entity cache.
 	affected := make(map[string]bool) // submissionIDs touched this tick
 
@@ -1117,6 +1121,20 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		execType = model.ExecutorTypeWorker
 	}
 
+	// A container step that is not on the worker executor only because no
+	// worker is online waits while the server or its group is paused: the
+	// workers may be stopped for a rollout, and it must not run elsewhere (or
+	// be refused there) meanwhile. It stays READY, before anything is
+	// created, so after the pause its executor is chosen as usual.
+	if execType != model.ExecutorTypeWorker && !isSubWorkflow(tmpTask.Tool) && !isExpressionTool(tmpTask.Tool) &&
+		l.promotable(step) && l.workerCapabilities().OnlineCount == 0 {
+		if group := resolveWorkerGroup(tmpTask.RuntimeHints, step, sub); l.pause().Covers(group) {
+			l.logger.Debug("holding container step: queue paused and no worker online",
+				"si_id", si.ID, "step_id", si.StepID, "group", group)
+			return nil
+		}
+	}
+
 	// A server host executor (local, container, apptainer, unknown types)
 	// runs the step as a process of the server account: only admins, and
 	// the anonymous user for the types --anonymous-executors lists, may use
@@ -1170,7 +1188,7 @@ func (l *Loop) dispatchStep(ctx context.Context, si *model.StepInstance, wf *mod
 		}
 		canMatch, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask))
 		if !canMatch {
-			return l.deferOrFailPreflight(ctx, si, reason)
+			return l.deferOrFailPreflight(ctx, si, resolveWorkerGroup(tmpTask.RuntimeHints, step, sub), reason)
 		}
 		// Worker can match — clear any prior deferral.
 		delete(l.deferredSteps, si.ID)
@@ -1586,8 +1604,17 @@ func (l *Loop) adoptServiceTask(ctx context.Context, si *model.StepInstance) (ad
 
 // deferOrFailPreflight records one more preflight deferral for si. Below
 // PreflightDeferralTicks the step stays READY for the next tick; at the
-// bound it is FAILED with the reason.
-func (l *Loop) deferOrFailPreflight(ctx context.Context, si *model.StepInstance, reason string) error {
+// bound it is FAILED with the reason. While the server or group (the step's
+// worker group) is paused the step stays READY without counting, and the
+// count starts again after the pause: the group's workers may be stopped for
+// a rollout.
+func (l *Loop) deferOrFailPreflight(ctx context.Context, si *model.StepInstance, group, reason string) error {
+	if l.pause().Covers(group) {
+		delete(l.deferredSteps, si.ID)
+		l.logger.Debug("deferring step dispatch: queue paused",
+			"si_id", si.ID, "step_id", si.StepID, "group", group, "reason", reason)
+		return nil
+	}
 	l.deferredSteps[si.ID]++
 	count := l.deferredSteps[si.ID]
 	if count >= l.config.PreflightDeferralTicks {
@@ -1713,7 +1740,7 @@ func (l *Loop) dispatchScatterStep(ctx context.Context, si *model.StepInstance, 
 					}
 				}
 				if ok, reason := canMatchTask(caps, l.preflightHints(tmpTask, step, sub, caps, req), populateErr == nil && needsHostTools(tmpTask)); !ok {
-					return l.deferOrFailPreflight(ctx, si, fmt.Sprintf("scatter iteration %d: %s", i, reason))
+					return l.deferOrFailPreflight(ctx, si, resolveWorkerGroup(tmpTask.RuntimeHints, step, sub), fmt.Sprintf("scatter iteration %d: %s", i, reason))
 				}
 			}
 			delete(l.deferredSteps, si.ID)
@@ -2405,7 +2432,7 @@ func (l *Loop) determineExecutorType(step *model.Step, sub *model.Submission) mo
 	// Auto-promote container tasks to worker when workers are available.
 	// (A service step does not depend on this: dispatchStep makes its
 	// executor worker.)
-	if step.Hints != nil && step.Hints.DockerImage != "" {
+	if l.promotable(step) {
 		if l.workerCapabilities().OnlineCount > 0 {
 			return model.ExecutorTypeWorker
 		}
@@ -2415,6 +2442,29 @@ func (l *Loop) determineExecutorType(step *model.Step, sub *model.Submission) mo
 		return model.ExecutorType(l.config.DefaultExecutor)
 	}
 	return model.ExecutorTypeLocal
+}
+
+// promotable reports whether step goes to the worker executor when a worker is
+// online (OnlineCount > 0), whatever the default executor: it names a
+// container image, and neither the server nor the step forces an executor.
+func (l *Loop) promotable(step *model.Step) bool {
+	return l.config.ForceExecutor == "" && step.Hints != nil && step.Hints.DockerImage != "" &&
+		(step.Hints.ExecutorType == "" || step.Hints.ExecutorType == model.ExecutorTypeContainer)
+}
+
+// pause returns the queue pause switches, read once per tick. When they
+// cannot be read, everything counts as paused for this tick, so that no step
+// or task is failed for missing workers during a pause.
+func (l *Loop) pause() queuepause.State {
+	if l.cachedPause == nil {
+		st, err := queuepause.Load(context.Background(), l.store)
+		if err != nil {
+			l.logger.Warn("queue pause unknown: treated as paused for this tick", "error", err)
+			st = queuepause.State{Server: true}
+		}
+		l.cachedPause = &st
+	}
+	return *l.cachedPause
 }
 
 // workerCapabilities returns a cached snapshot of online worker capabilities.
@@ -2436,19 +2486,12 @@ func (l *Loop) workerCapabilities() *WorkerCapabilities {
 		return caps
 	}
 	for _, w := range workers {
-		if w.State != model.WorkerStateOnline {
-			continue
-		}
-		// A service-mode worker takes service tasks only (CheckoutTask): it
-		// is no capacity for ordinary tasks, which every field describes.
-		if w.ServiceMode {
-			continue
-		}
-		// An exclusive worker takes labelled tasks only: no capacity for
-		// ordinary tasks either (kept apart for canMatchTask's labelled
-		// tasks).
-		if len(w.ExclusiveLabels) > 0 {
-			caps.ExclusiveWorkers = append(caps.ExclusiveWorkers, w)
+		if !w.IsBatchCapacity() {
+			// An exclusive worker takes labelled tasks only: kept apart for
+			// canMatchTask's labelled tasks.
+			if w.State == model.WorkerStateOnline && !w.ServiceMode {
+				caps.ExclusiveWorkers = append(caps.ExclusiveWorkers, w)
+			}
 			continue
 		}
 		caps.OnlineCount++
@@ -3705,7 +3748,8 @@ func formatChildError(child *model.Submission) string {
 // The message of a key is logged at the threshold, then at most once per
 // stuckLogInterval while the key has queued tasks (progress does not reset
 // it), except at once when its kind is more severe than the last logged;
-// the fail action is not rate limited.
+// the fail action is not rate limited. A key whose worker group is paused
+// (or the server) is not judged; its stale ticks start again after the pause.
 func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) error {
 	queuedTasks, err := l.store.GetTasksByState(ctx, model.TaskStateQueued)
 	if err != nil {
@@ -3734,6 +3778,12 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 	runningRead := false
 
 	for key, count := range currentCounts {
+		if l.pause().Covers(key.WorkerGroup) {
+			l.stuck.lastCounts[key] = count
+			l.stuck.staleTicks[key] = 0
+			delete(l.stuck.freeSlotTicks, key)
+			continue
+		}
 		lastCount, existed := l.stuck.lastCounts[key]
 		if existed && count >= lastCount {
 			// No progress (count didn't decrease).
@@ -3894,9 +3944,13 @@ func (l *Loop) detectStuckTasks(ctx context.Context, affected map[string]bool) e
 // not report slots runs one task at a time). running is
 // CountRunningTasksByWorker's map. Only the slot count is looked at: a
 // worker with a free slot whose cores, RAM or GPUs are taken counts as free.
+// A paused worker takes nothing, so it has no free slot.
 func anyFreeSlot(caps *WorkerCapabilities, hints *model.RuntimeHints, hostTool bool, running map[string]int) bool {
 	_, workers, _ := matchWorkers(caps, hints, hostTool, true)
 	for _, w := range workers {
+		if w.Paused {
+			continue
+		}
 		slots := 1
 		if w.Slots != nil {
 			slots = *w.Slots

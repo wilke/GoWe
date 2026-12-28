@@ -99,12 +99,30 @@ type Worker struct {
 	// of them (AcceptedSets). Not the degraded-mode Labels map.
 	RouteLabels     []string `json:"route_labels,omitempty"`
 	ExclusiveLabels []string `json:"exclusive_labels,omitempty"`
+	// Paused: a server admin paused this worker (SetWorkerPaused), so
+	// CheckoutTask hands it nothing; its running tasks are not touched. Kept
+	// until resumed or until the row is removed. PausedBy and PausedAt say
+	// who and when; only the admin queue status and the admin fleet page
+	// show them.
+	Paused   bool       `json:"paused,omitempty"`
+	PausedBy string     `json:"-"`
+	PausedAt *time.Time `json:"-"`
 	// Incarnation is the value the server issued to the process that last
 	// registered this service-mode row with "resumable": true (empty: none,
 	// every row of a worker that does not send the field). While it is set,
 	// every /workers/{id}/* request must carry it in the X-Worker-Incarnation
 	// header. Never serialized: only the registration answer returns it.
 	Incarnation string `json:"-"`
+}
+
+// IsBatchCapacity reports whether the worker is online capacity for ordinary
+// tasks: not a service-mode worker (it takes services only) and not an
+// exclusive one (it takes only tasks with its labels). The scheduler promotes
+// a container step to the worker executor only while there is such a worker,
+// and a queue resume asks for one (server.SetQueuePause). A paused worker
+// counts: it is online.
+func (w *Worker) IsBatchCapacity() bool {
+	return w.State == WorkerStateOnline && !w.ServiceMode && len(w.ExclusiveLabels) == 0
 }
 
 // FleetView returns a new Worker holding only the fields of the fleet roster

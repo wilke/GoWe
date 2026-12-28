@@ -278,6 +278,15 @@ func (m *mockStore) GetServerSetting(context.Context, string) (string, bool, err
 	return "", false, nil
 }
 func (m *mockStore) SetServerSetting(context.Context, string, string, string) error { return nil }
+func (m *mockStore) ListServerSettings(context.Context, string) ([]model.ServerSetting, error) {
+	return nil, nil
+}
+func (m *mockStore) SetWorkerPaused(context.Context, string, bool, string) (bool, error) {
+	return false, nil
+}
+func (m *mockStore) CountRunningTasks(context.Context) (*model.RunningTaskCounts, error) {
+	return &model.RunningTaskCounts{}, nil
+}
 
 func (m *mockStore) GetUser(context.Context, string) (*model.User, error) { return nil, nil }
 func (m *mockStore) GetOrCreateUser(context.Context, string, model.AuthProvider) (*model.User, error) {

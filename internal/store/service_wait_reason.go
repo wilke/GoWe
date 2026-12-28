@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/pkg/model"
 )
 
@@ -82,6 +84,10 @@ func (s *SQLStore) serviceWaitReasons(ctx context.Context, out []model.ServiceLi
 }
 
 func (s *SQLStore) fillServiceWaitReasons(ctx context.Context, out []model.ServiceListEntry, waits []serviceWait) error {
+	pause, err := queuepause.Load(ctx, s)
+	if err != nil {
+		return err
+	}
 	groupSet := map[string]bool{}
 	for _, w := range waits {
 		groupSet[w.group] = true
@@ -186,13 +192,33 @@ func (s *SQLStore) fillServiceWaitReasons(ctx context.Context, out []model.Servi
 		if e.Reason != "" {
 			continue
 		}
-		reason, err := serviceWaitReason(wt, byGroup[wt.group], gpuOf)
-		if err != nil {
+		if e.Reason = queuePauseReason(pause, wt.group); e.Reason != "" {
+			continue
+		}
+		if e.Reason, err = pausedServiceWaitReason(wt, byGroup[wt.group], gpuOf); err != nil {
 			return err
 		}
-		e.Reason = reason
 	}
 	return nil
+}
+
+// pausedServiceWaitReason is serviceWaitReason of the workers that are not
+// paused. When those cannot take the service, a cause that also holds with
+// the paused workers is named, else that the workers are paused.
+func pausedServiceWaitReason(wt serviceWait, workers []*waitWorker, gpuOf func(*waitWorker) error) (string, error) {
+	active := slices.DeleteFunc(slices.Clone(workers), func(ww *waitWorker) bool { return ww.w.Paused })
+	if len(active) == 0 && len(workers) > 0 {
+		return fmt.Sprintf(waitWorkersPaused, wt.group), nil
+	}
+	reason, err := serviceWaitReason(wt, active, gpuOf)
+	if err != nil || reason == waitNeutral || len(active) == len(workers) {
+		return reason, err
+	}
+	reason, err = serviceWaitReason(wt, workers, gpuOf)
+	if err != nil || reason != waitNeutral {
+		return reason, err
+	}
+	return fmt.Sprintf(waitTakeWorkerPaused, wt.group), nil
 }
 
 // gpuCapacity is how many GPUs CheckoutTask could ever give a task declaring

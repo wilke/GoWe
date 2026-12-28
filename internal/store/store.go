@@ -379,6 +379,19 @@ type Store interface {
 	GetServerSetting(ctx context.Context, key string) (value string, found bool, err error)
 	// SetServerSetting creates or replaces the value of key.
 	SetServerSetting(ctx context.Context, key, value, updatedBy string) error
+	// ListServerSettings returns the settings whose key starts with prefix,
+	// sorted by key.
+	ListServerSettings(ctx context.Context, prefix string) ([]model.ServerSetting, error)
+
+	// Queue pause (#458). The server, group and submission switches are
+	// server settings (internal/queuepause); a worker's is on its row.
+	// SetWorkerPaused sets or clears the pause of worker row id; false (no
+	// error) when there is no such row. No other write changes it.
+	SetWorkerPaused(ctx context.Context, id string, paused bool, by string) (bool, error)
+	// CountRunningTasks counts the RUNNING tasks a drain waits for (batch
+	// worker tasks) and those of the other executors. Services and
+	// sub-workflow proxies are left out.
+	CountRunningTasks(ctx context.Context) (*model.RunningTaskCounts, error)
 
 	// User operations
 	GetUser(ctx context.Context, username string) (*model.User, error)

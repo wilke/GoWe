@@ -653,6 +653,9 @@ var templates = map[string]string{
         DEV MODE (--token-blessing=dev): tools that request your provider token receive it WITHOUT an administrator blessing. Do not run production workloads on this server.
     </div>
     {{end}}
+    {{range .QueueBanner}}
+    <div class="bg-amber-500 text-white text-center text-sm font-semibold px-4 py-2" role="status">{{.}}</div>
+    {{end}}
     {{if .Session}}
     <nav class="bg-white shadow-sm border-b">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">

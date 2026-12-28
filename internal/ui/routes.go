@@ -120,6 +120,8 @@ func (ui *UI) RegisterRoutes(r chi.Router) {
 
 			// Worker fleet (full listing, unpaginated, admin-only).
 			r.Get("/fleet", ui.HandleAdminFleet)
+			// Queue pause controls of the fleet page.
+			r.Post("/queue", ui.HandleAdminQueuePost)
 
 			// Worker keys.
 			r.Get("/worker-keys", ui.HandleAdminWorkerKeys)

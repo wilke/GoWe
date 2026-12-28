@@ -40,6 +40,43 @@ const adminFleetTemplate = `{{define "content"}}
         </p>
     </div>
 
+    {{if .Queue}}
+    <div id="fleet-queue" class="mb-8">
+        <h2 class="text-lg font-medium text-gray-900">Queue</h2>
+        <p class="mt-1 mb-4 text-sm text-gray-500">A pause holds worker tasks that are not yet handed out. Running tasks and services go on. Tasks of other executors are not paused.</p>
+        <div class="bg-white shadow rounded-lg table-responsive">
+            <table class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-50">
+                    <tr>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Scope</th>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">State</th>
+                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Running batch tasks</th>
+                        <th class="px-6 py-3"></th>
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200">
+                    {{range .Queue}}
+                    <tr>
+                        <td class="px-6 py-3 whitespace-nowrap text-sm font-medium text-gray-900">{{.Label}}</td>
+                        <td class="px-6 py-3 whitespace-nowrap text-sm {{if .Paused}}font-medium text-amber-700{{else}}text-gray-500{{end}}">{{.State}}{{if and .Paused .ChangedBy}} <span class="font-normal text-gray-500">by {{.ChangedBy}}{{with .ChangedAt}}, {{timeAgo .}}{{end}}</span>{{end}}</td>
+                        <td class="px-6 py-3 whitespace-nowrap text-sm text-gray-500">{{if ge .Running 0}}{{.Running}}{{else}}-{{end}}</td>
+                        <td class="px-6 py-3 whitespace-nowrap text-right">
+                            <form method="POST" action="{{base}}/admin/queue">
+                                <input type="hidden" name="scope" value="{{.Scope}}">
+                                <input type="hidden" name="name" value="{{.Name}}">
+                                {{if .CanForce}}<label class="mr-2 text-xs text-gray-500"><input type="checkbox" name="force" value="true"> resume without workers</label>{{end}}
+                                <input type="hidden" name="paused" value="{{not .Paused}}">
+                                <button type="submit" class="inline-flex items-center px-3 py-1 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">{{.Action}}</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {{end}}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {{end}}
+
     {{if .Hosts}}
     <div id="fleet-hosts" class="mb-8">
         <h2 class="text-lg font-medium text-gray-900 mb-4">Hosts</h2>
@@ -128,6 +165,7 @@ const adminFleetTemplate = `{{define "content"}}
                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Current Task</th>
                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Version</th>
                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Last Seen</th>
+                    {{if .Queue}}<th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Queue</th>{{end}}
                 </tr>
             </thead>
             <tbody class="bg-white divide-y divide-gray-200">
@@ -162,6 +200,17 @@ const adminFleetTemplate = `{{define "content"}}
                     </td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400 font-mono">{{if .Version}}{{truncate .Version 12}}{{else}}-{{end}}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{timeAgo .LastSeen}}</td>
+                    {{if $.Queue}}
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        <form method="POST" action="{{base}}/admin/queue">
+                            <input type="hidden" name="scope" value="worker">
+                            <input type="hidden" name="name" value="{{.ID}}">
+                            <input type="hidden" name="paused" value="{{not .Paused}}">
+                            <button type="submit" class="inline-flex items-center px-3 py-1 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">{{if .Paused}}Resume{{else}}Pause{{end}}</button>
+                            {{if .Paused}}<span class="ml-1 font-medium text-amber-700"{{with .PausedBy}} title="by {{.}}"{{end}}>paused, {{(index $.QueueWorkers .ID).Running}} running</span>{{end}}
+                        </form>
+                    </td>
+                    {{end}}
                 </tr>
                 {{end}}
             </tbody>

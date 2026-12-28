@@ -454,6 +454,11 @@ func (s *Server) handleCreateSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Submissions stopped by an administrator (admins included).
+	if s.submissionsStopped(w, r, reqID) {
+		return
+	}
+
 	if inputValidationMode == validate.ModeEnforce && len(inputValidationErrs) > 0 {
 		details := make([]model.FieldError, len(inputValidationErrs))
 		for i, fe := range inputValidationErrs {
@@ -969,6 +974,11 @@ func (s *Server) handleRetrySubmission(w http.ResponseWriter, r *http.Request) {
 			Code:    model.ErrValidation,
 			Message: "cannot retry submission in state " + string(sub.State) + "; only FAILED submissions can be retried",
 		})
+		return
+	}
+
+	// A retry restarts the submission: refused while submissions are stopped.
+	if s.submissionsStopped(w, r, reqID) {
 		return
 	}
 
