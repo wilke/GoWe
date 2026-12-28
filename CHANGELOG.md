@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.0](https://github.com/wilke/GoWe/compare/v0.45.1...v0.46.0) (2026-12-28)
+
+
+### Features
+
+* pause the worker queue and stop submissions for rollouts ([#460](https://github.com/wilke/GoWe/issues/460)) ([410e5e7](https://github.com/wilke/GoWe/commit/410e5e7283d62e0688ef9105e50acec4f6ccf547))
+
 ## [0.45.1](https://github.com/wilke/GoWe/compare/v0.45.0...v0.45.1) (2026-12-22)
 
 
