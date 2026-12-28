@@ -167,7 +167,9 @@ points are.
 ./scripts/stop-server.sh
 ```
 
-Sends SIGTERM to workers first (lets them finish current tasks), waits 2 seconds for deregistration, then stops the server. Force-kills after 10 seconds if processes don't exit.
+Sends SIGTERM to the workers first, waits 2 seconds, then stops the server. Force-kills with SIGKILL what is still running 10 seconds later (`TIMEOUT`).
+
+**Stopping a worker does not let it finish its current task.** The worker cancels its running tasks, their tools are terminated, and the server requeues the tasks: they start again from the beginning. There is no drain mode, so stop workers when none of their tasks is running (see [Shutdown](tools/worker.md)).
 
 ## Health Check
 
@@ -533,7 +535,8 @@ tr '\0' ' ' < /proc/$SERVER_PID/cmdline > /tmp/server_cmdline   # keep the exact
 kill -TERM $SERVER_PID && sleep 3
 nohup $(cat /tmp/server_cmdline) > /scout/wf/gowe/logs/server-v$VER.log 2>&1 &
 until curl -sf http://localhost:8091/api/v1/health > /dev/null; do sleep 1; done
-# then SIGTERM each gowe-worker (it finishes its current task) and relaunch it with its
+# then, when a gowe-worker has no running task, SIGTERM it (a running task is killed and
+# starts again from the beginning on another worker) and relaunch it with its
 # previous cmdline — capture it from /proc the same way; per-worker flags are in docs/STATUS.md
 
 # 4. Verify: every worker registers with the new version
@@ -621,7 +624,7 @@ the SQLite file as the rollback: there is no tool for the reverse direction.
 **Server won't start — port already in use:**
 ```bash
 pgrep -af 'gowe-server'       # Find existing processes
-./scripts/stop-server.sh       # Graceful stop
+./scripts/stop-server.sh       # Stop (running tasks start again)
 ```
 
 **Worker fails to register:**

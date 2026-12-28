@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 #
-# Stop GoWe server and workers gracefully.
+# Stop GoWe server and workers.
+#
+# Running tasks are not finished: a stopped worker cancels them, and the server
+# requeues them to start again from the beginning. Run it when nothing is running.
 #
 # Usage:
 #   ./scripts/stop-server.sh               # defaults: base=/scout/wf
@@ -21,7 +24,7 @@ fi
 
 stopped=0
 
-# Stop workers first (let them finish current tasks gracefully)
+# Stop workers first, so that they can deregister (their running tasks are requeued)
 for pidfile in "$PID_DIR"/worker-*.pid; do
     [[ -f "$pidfile" ]] || continue
     pid=$(cat "$pidfile")
@@ -36,7 +39,7 @@ for pidfile in "$PID_DIR"/worker-*.pid; do
     rm -f "$pidfile"
 done
 
-# Give workers time to deregister gracefully
+# Give workers time to deregister
 if [[ $stopped -gt 0 ]]; then
     echo "Waiting for workers to deregister..."
     sleep 2
