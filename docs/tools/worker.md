@@ -48,6 +48,7 @@ gowe-worker [flags]
 | `--stage-mode` | `copy` | File staging mode (`copy`, `symlink`, `reference`) |
 | `--keep-task-dirs` | `false` | Retain task working directories after successful completion (failed tasks are always kept) |
 | `--kept-task-dir-ttl` | `0` | Remove kept task directories (failed, cancelled, `--debug`, `--keep-task-dirs`, `.attempt-N`) whose `<dir>.kept` marker is older than this, at start-up and hourly. `0` never removes them; otherwise at least `1h` (e.g. `720h`). See [Removing kept directories](#removing-kept-directories) |
+| `--report-retry-window` | `10m` | How long the worker keeps trying to report a task's result while the server is away; at least `30s`. See "Reporting results while the server is away" under [Concurrency](#concurrency) |
 | `--docker-host-path-map` | `""` | Path mapping for DinD (env: `DOCKER_HOST_PATH_MAP`) |
 | `--docker-volume` | `""` | Named Docker volume shared with tool containers (env: `DOCKER_VOLUME`) |
 | `--input-path-map` | `""` | Input path mapping (env: `INPUT_PATH_MAP`) |
@@ -94,7 +95,9 @@ Startup errors: `--concurrency` below 1; `--concurrency` above the effective CPU
 
 **Older server.** A server that does not echo `default_task_cores` in the registration response cannot account for several tasks: the worker logs a WARN and runs with concurrency 1 and the whole budget per task. Likewise, if a checked-out task arrives without `charged_cores` (a server rolled back under a running worker), the worker logs a WARN once and runs one task at a time for the rest of the process; tasks already running continue. On a multi-task `--gpu` worker, a task without `charged_gpus` (a server that does not count GPUs) has the same effect; tasks still get only their own devices from then on.
 
-**Shutdown** (SIGINT/SIGTERM). The worker stops polling and cancels the running tasks: their tools get SIGTERM on the process group, then SIGKILL after 10 s. It waits up to 60 s for the task goroutines (logging a WARN with the ids of tasks still running when that expires), then deregisters; the server requeues the worker's RUNNING tasks. A task interrupted while staging in, running or staging out is not reported and is requeued; a task that had already finished and staged all its outputs is still reported. A task cancelled by the server in any of those phases is reported SKIPPED. A second signal ends the worker immediately.
+**Reporting results while the server is away.** A result that cannot be delivered (no connection, or HTTP 5xx, 429 or 408) is sent again until `--report-retry-window` (default 10 min) has passed since the first attempt, with a delay that grows from 0.5 s to 10 s. Any other 4xx answer is final. Until then the task keeps its slot (and a service its GPUs and port) and stays in the heartbeats, so the server does not requeue it when it is back. The worker logs a WARN at the first failure, then at most one a minute, and one line when the report succeeds or the worker gives up. After giving up, the task directory is kept, the next heartbeats no longer list the task, and the server runs it again (a service is marked FAILED). A `409` on a later attempt also ends the report: the server has already stored the result and only its answer was lost, or it gave the task to another worker; the task directory is kept in both cases.
+
+**Shutdown** (SIGINT/SIGTERM). The worker stops polling and cancels the running tasks: their tools get SIGTERM on the process group, then SIGKILL after 10 s. It waits up to 60 s for the task goroutines (logging a WARN with the ids of tasks still running when that expires), then deregisters; the server requeues the worker's RUNNING tasks. A task interrupted while staging in, running or staging out is not reported and is requeued; a task that had already finished and staged all its outputs is still reported, but a shutdown ends a longer retry of a report: at most 3 more attempts within 30 s, whatever is left of `--report-retry-window`. A result not delivered by then is lost and the task runs again. A task cancelled by the server in any of those phases is reported SKIPPED. A second signal ends the worker immediately.
 
 **Draining.** The worker has no drain mode of its own; the server pauses it. A server admin runs `gowe admin queue pause --worker <id> --wait` (or `--group <group>`): the worker gets no new task, its running tasks go on, and the command returns when none is left. Then stop the worker. To stop all workers of a group, pause the group: only then are the group's waiting steps and tasks not failed for missing workers. A batch worker's own pause ends when it stops, because it registers as a new worker; a group pause stays until `gowe admin queue resume --group <group>`. See [Queue pause](server.md#queue-pause).
 
@@ -1055,7 +1058,7 @@ sha256, pid, `ready_at` and the last health error as `detail`):
 | `unhealthy` | `health.failure_threshold` consecutive checks failed after it was ready. The service is **not** stopped (the router decides); the next good check makes it `ready` again |
 | `stopping` | Being stopped, or its process has exited and the report is under way |
 
-**How a service ends** (always reported through `/complete`, with the usual retries; the task dir is always kept,
+**How a service ends** (always reported through `/complete`, retried for `--report-retry-window` like any result; the task dir is always kept,
 with a `failed` or `cancelled` kept-dir marker, never removed as after a success):
 
 | Event | Report |

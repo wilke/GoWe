@@ -178,6 +178,7 @@ func TestKeptMarker_RunOutcomes(t *testing.T) {
 	t.Run("success the server did not accept writes no marker", func(t *testing.T) {
 		_, url := newStateServer(t, http.StatusInternalServerError)
 		w := newKeptTestWorker(t, url, NewBareRuntime())
+		w.reportWindow = 50 * time.Millisecond
 		if err := w.executeTask(context.Background(), keptLegacyTask("task_rej", "true")); err == nil {
 			t.Fatal("expected an error from the rejected report")
 		}

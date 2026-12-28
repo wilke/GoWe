@@ -572,9 +572,12 @@ gowe admin queue status                       # nothing left paused
   taken up again, also while the queue is paused.
 - For the whole server leave out `--group`. To keep new work out as well, run `gowe admin queue pause --submissions`,
   and `gowe admin queue resume --submissions` afterwards.
-- A server restart does not need a drain: tools keep running and the pauses are kept. A task that ends while the
-  server is down can still lose its result and run again, because the worker gives up reporting after about 1.5 s. With
-  the queue drained first, no batch task can.
+- A server restart does not need a drain: tools keep running and the pauses are kept. The result of a task that ends
+  while the server is down is sent again until the server is back, for up to 10 min (worker flag
+  `--report-retry-window`); after a longer outage the task runs again. During its first 30 s the server marks no
+  worker offline and requeues none of their tasks for a missed heartbeat. Do not stop workers while the server is
+  down: a result still waiting to be reported is then lost. Workers older than this version give up after about 1.5 s;
+  drain the queue first while any are in use.
 - Tasks of the BV-BRC and server-side executors are not paused. `gowe admin queue status` shows how many run.
 
 ### Server flags added in 0.15.0

@@ -1,12 +1,15 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"github.com/me/gowe/internal/hostres"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,6 +95,8 @@ type Worker struct {
 	workerIDUnsaved   atomic.Bool              // --keep-services: worker.json could not be written, so no service is kept (keepsServices)
 	superseded        atomic.Bool              // a newer process of this worker took up its row (409 WorkerRowTakenOver)
 	stopRun           context.CancelFunc       // cancels Run's context (set by Run; shutdown of a superseded process)
+	stopping          <-chan struct{}          // closed when the worker shuts down (Run's context; nil until Run)
+	reportWindow      time.Duration            // How long a result report is retried (--report-retry-window; 0 = default)
 	logger            *slog.Logger
 }
 
@@ -184,6 +189,11 @@ type Config struct {
 	// once their marker is older than this (--kept-task-dir-ttl). 0 never
 	// removes them; otherwise at least 1h (ValidateKeptTaskDirTTL).
 	KeptTaskDirTTL time.Duration
+
+	// ReportRetryWindow is how long the worker keeps trying to report a
+	// task's result while the server is away (--report-retry-window). 0 means
+	// DefaultReportRetryWindow.
+	ReportRetryWindow time.Duration
 
 	// InheritHostEnv makes tools that run directly on the host (local and the
 	// legacy bare runtime) inherit the worker's full environment instead of
@@ -587,6 +597,7 @@ func New(cfg Config, logger *slog.Logger) (*Worker, error) {
 		envVars:           cfg.EnvVars,
 		keepTaskDirs:      cfg.KeepTaskDirs,
 		keptTaskDirTTL:    cfg.KeptTaskDirTTL,
+		reportWindow:      cfg.ReportRetryWindow,
 		inheritHostEnv:    cfg.InheritHostEnv,
 		allowHostTools:    cfg.AllowHostTools,
 		routeLabels:       cfg.RouteLabels,
@@ -770,6 +781,7 @@ func (w *Worker) Run(ctx context.Context, cfg Config) error {
 	ctx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	w.stopRun = stopRun
+	w.stopping = ctx.Done()
 	// Lock on the workdir for the life of the process, with or without
 	// --kept-task-dir-ttl: the owner lock if no other worker process holds it,
 	// otherwise the sharer lock, which the owner's sweep sees and skips
@@ -1722,9 +1734,40 @@ func mergeSecretsForRedaction(a, b map[string]string) map[string]string {
 	return merged
 }
 
-// reportRetryBackoff is the base delay between report attempts (attempt n
-// waits (n-1)×this). A variable so tests can shrink it.
-var reportRetryBackoff = 500 * time.Millisecond
+// DefaultReportRetryWindow is how long a worker keeps trying to report a
+// result while the server is away (--report-retry-window).
+const DefaultReportRetryWindow = 10 * time.Minute
+
+// minReportRetryWindow is the smallest --report-retry-window: the timeout of
+// one request.
+const minReportRetryWindow = 30 * time.Second
+
+// ValidateReportRetryWindow checks --report-retry-window.
+func ValidateReportRetryWindow(d time.Duration) error {
+	if d < minReportRetryWindow {
+		return fmt.Errorf("--report-retry-window must be at least %s (got %s)", minReportRetryWindow, d)
+	}
+	return nil
+}
+
+// Timing of the report attempts. Variables so tests can shrink them.
+var (
+	// reportRetryBackoff is the first delay between attempts; it doubles up
+	// to reportRetryMaxBackoff. Each delay is shortened at random by up to
+	// half, so the workers of a fleet do not all report at the same moment.
+	reportRetryBackoff    = 500 * time.Millisecond
+	reportRetryMaxBackoff = 10 * time.Second
+	// reportRetryLogInterval is the least time between two WARNs about the
+	// same report.
+	reportRetryLogInterval = time.Minute
+	// reportShutdownWait bounds a report from the worker's shutdown on. It
+	// must stay below shutdownTaskWait and be part of serviceShutdownWait.
+	reportShutdownWait = 30 * time.Second
+)
+
+// reportShutdownAttempts is how many attempts a report gets once the worker
+// shuts down.
+const reportShutdownAttempts = 3
 
 // errReportDeclined marks a report the server deliberately refused (HTTP 409):
 // the task is already terminal, or it is owned by another worker (it was
@@ -1734,17 +1777,31 @@ var reportRetryBackoff = 500 * time.Millisecond
 var errReportDeclined = errors.New("server declined report")
 
 // reportComplete reports a final task result, detaching from ctx cancellation so a
-// cancelled or killed task can still be reported (bounded by a short timeout).
-// Transient failures (network errors, 5xx, 429, 408) are retried up to 3
-// attempts with a short backoff; a 409 is a deliberate server-side drop and
-// is never retried.
+// cancelled or killed task can still be reported. Transient failures (network
+// errors, 5xx, 429, 408) are retried until the report window
+// (--report-retry-window) ends; each attempt has the client's own timeout. A
+// 409 is a deliberate server-side drop and is never retried, nor is any other
+// 4xx. The caller keeps the task in w.active and its slot meanwhile, so the
+// heartbeats go on listing it and the server does not requeue it.
+//
+// Once the worker shuts down (w.stopping) a report gets at most
+// reportShutdownAttempts more attempts, within reportShutdownWait.
+//
+// The result carries the task's retry_count as checked out, so that a report
+// repeated after a lost answer is never taken for the result of a later
+// attempt under the same task id. The report needs none of the task's
+// credentials: they are scrubbed first, not held for the window (callers
+// redact, and use them, before).
 //
 // Every final result of a run passes here, so it records the run's outcome
 // for the kept-dir marker (markUnsuccessfulRun) before reporting: SUCCESS
 // (cleanupTaskDir decides; a SUCCESS the server did not accept stays without a
 // marker, as the server may still hold it with outputs in place), SKIPPED
 // ("cancelled") or FAILED ("failed").
-func (w *Worker) reportComplete(ctx context.Context, taskID string, result TaskResult) error {
+func (w *Worker) reportComplete(ctx context.Context, task *model.Task, result TaskResult) error {
+	taskID := task.ID
+	result.RetryCount = &task.RetryCount
+	scrubTaskCredentials(task)
 	switch result.State {
 	case model.TaskStateSuccess:
 		w.active.setOutcome(taskID, runOutcomeSuccess)
@@ -1754,57 +1811,97 @@ func (w *Worker) reportComplete(ctx context.Context, taskID string, result TaskR
 		w.active.setOutcome(taskID, keptReasonFailed)
 	}
 
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	window := cmp.Or(w.reportWindow, DefaultReportRetryWindow)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), window)
 	defer cancel()
-
-	const attempts = 3
-	var lastErr error
-	for i := 1; i <= attempts; i++ {
-		if i > 1 {
-			select {
-			case <-time.After(time.Duration(i-1) * reportRetryBackoff):
-			case <-rctx.Done():
-				return lastErr
-			}
+	shutdownWait := reportShutdownWait
+	go func() {
+		// Also cuts an attempt that is in flight when the shutdown begins.
+		select {
+		case <-w.stopping:
+		case <-rctx.Done():
+			return
 		}
+		select {
+		case <-time.After(shutdownWait):
+			cancel()
+		case <-rctx.Done():
+		}
+	}()
+
+	var (
+		start            = time.Now()
+		backoff          = reportRetryBackoff
+		shutdownAttempts = 0 // failed since the shutdown began
+		lastErr          error
+		lastLog          time.Time
+	)
+	for attempt := 1; ; attempt++ {
 		err := w.client.ReportComplete(rctx, taskID, result)
 		if err == nil {
+			if attempt > 1 {
+				w.logger.Info("result reported after retries", "task_id", taskID,
+					"attempts", attempt, "after", time.Since(start).Round(time.Millisecond))
+			}
 			return nil
 		}
 		var se *StatusError
-		if errors.As(err, &se) {
-			if se.StatusCode == http.StatusConflict {
-				if w.noteSuperseded(err) {
-					// A newer process of this worker owns the row (and the
-					// service): this one shuts down.
-					return fmt.Errorf("%w: %s", errReportDeclined, WorkerRowTakenOver)
-				}
-				// Deliberate drop: keep the task dir, drop the result.
-				w.logger.Info("server declined report: dropping result, keeping task dir",
-					"task_id", taskID, "detail", se.Body)
-				return fmt.Errorf("%w: %s", errReportDeclined, se.Body)
+		if errors.As(err, &se) && se.StatusCode == http.StatusConflict {
+			if w.noteSuperseded(err) {
+				// A newer process of this worker owns the row (and the
+				// service): this one shuts down.
+				return fmt.Errorf("%w: %s", errReportDeclined, WorkerRowTakenOver)
 			}
-			if se.StatusCode < 500 && se.StatusCode != http.StatusTooManyRequests && se.StatusCode != http.StatusRequestTimeout {
-				// Other 4xx (e.g. 404): retrying cannot help. 429 and 408 are
-				// transient (rate limiting, request timeout) and fall through
-				// to the retry below alongside network errors and 5xx.
-				return err
-			}
+			// Deliberate drop, or an earlier attempt was stored and its answer
+			// lost: keep the task dir, drop the result.
+			w.logger.Info("server declined report: dropping result, keeping task dir",
+				"task_id", taskID, "attempts", attempt, "detail", se.Body)
+			return fmt.Errorf("%w: %s", errReportDeclined, se.Body)
 		}
-		lastErr = err
-		if i < attempts {
-			w.logger.Warn("report failed, will retry", "task_id", taskID,
-				"attempt", i, "max_attempts", attempts, "error", err)
+		var ue *url.Error
+		if (se == nil && !errors.As(err, &ue)) || !retryableRequestError(err) {
+			// Another 4xx (e.g. 404), or a result that cannot be encoded:
+			// retrying cannot help.
+			return err
+		}
+		if lastErr == nil || rctx.Err() == nil {
+			lastErr = err // not the error of an attempt cut by the window's end
+		}
+
+		shutdown := w.stopping
+		if isClosed(w.stopping) {
+			if shutdownAttempts == 0 {
+				backoff = reportRetryBackoff
+			}
+			shutdownAttempts++
+			shutdown = nil // seen: must not cut the waits below
+		}
+		if rctx.Err() == nil && shutdownAttempts < reportShutdownAttempts {
+			if lastLog.IsZero() || time.Since(lastLog) >= reportRetryLogInterval {
+				lastLog = time.Now()
+				w.logger.Warn("report failed, will retry", "task_id", taskID,
+					"attempt", attempt, "window", window, "error", err)
+			}
+			select {
+			case <-time.After(backoff/2 + rand.N(backoff/2+1)):
+			case <-shutdown: // try again at once
+			case <-rctx.Done():
+			}
+			backoff = min(2*backoff, reportRetryMaxBackoff)
+		}
+		if rctx.Err() != nil || shutdownAttempts >= reportShutdownAttempts {
+			// Logged by the caller.
+			return fmt.Errorf("result not reported, giving up after %d attempts in %s: %w",
+				attempt, time.Since(start).Round(time.Millisecond), lastErr)
 		}
 	}
-	return lastErr
 }
 
 // reportCancelled reports a task as SKIPPED (the scheduler's terminal state for a
 // cancelled task), used when the server has cancelled the task mid-execution.
 func (w *Worker) reportCancelled(ctx context.Context, task *model.Task) error {
 	exitCode := -1
-	err := w.reportComplete(ctx, task.ID, TaskResult{
+	err := w.reportComplete(ctx, task, TaskResult{
 		State:    model.TaskStateSkipped,
 		ExitCode: &exitCode,
 		Stderr:   "task cancelled by server",
@@ -1928,7 +2025,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 		if result != nil {
 			// This attempt did stage in (we got as far as running the tool),
 			// so attach StageInMs to the report even though it's a failure.
-			return w.reportComplete(ctx, task.ID, TaskResult{
+			return w.reportComplete(ctx, task, TaskResult{
 				State:     model.TaskStateFailed,
 				ExitCode:  &result.ExitCode,
 				Stdout:    result.Stdout,
@@ -1973,9 +2070,10 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	// shutdown that lands after every output staged changes nothing: the
 	// finished task is reported below. The Shock nodes this attempt
 	// uploaded are deleted (best effort) whenever it does not end in SUCCESS.
-	if walker.failed > 0 || w.active.wasCancelled(task.ID) {
+	if w.active.wasCancelled(task.ID) || (walker.failed > 0 && ctx.Err() != nil) {
+		// Before the report, which scrubs the credential the deletion needs.
+		w.deleteShockUploads(ctx, task, walker.uploaded)
 		if handled, cerr := w.handleExecCancellation(ctx, task); handled {
-			w.deleteShockUploads(ctx, task, walker.uploaded)
 			return cerr
 		}
 	}
@@ -1986,7 +2084,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	// would fail identically: report it as permanent.
 	if stageErr := walker.err(); stageErr != nil {
 		w.deleteShockUploads(ctx, task, walker.uploaded)
-		return w.reportComplete(ctx, task.ID, TaskResult{
+		return w.reportComplete(ctx, task, TaskResult{
 			State:      model.TaskStateFailed,
 			ExitCode:   &result.ExitCode,
 			Stdout:     result.Stdout,
@@ -2004,7 +2102,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 	// the local location.
 	if walker.failed > 0 && hasShockDestination(task) {
 		w.deleteShockUploads(ctx, task, walker.uploaded)
-		return w.reportComplete(ctx, task.ID, TaskResult{
+		return w.reportComplete(ctx, task, TaskResult{
 			State:      model.TaskStateFailed,
 			ExitCode:   &result.ExitCode,
 			Stdout:     result.Stdout,
@@ -2015,7 +2113,7 @@ func (w *Worker) executeWithCWLTool(ctx context.Context, task *model.Task, taskD
 		})
 	}
 
-	if err := w.reportComplete(ctx, task.ID, TaskResult{
+	if err := w.reportComplete(ctx, task, TaskResult{
 		State:      model.TaskStateSuccess,
 		ExitCode:   &result.ExitCode,
 		Stdout:     result.Stdout,
@@ -2402,7 +2500,7 @@ func (w *Worker) executeLegacy(ctx context.Context, task *model.Task, taskDir st
 		state = model.TaskStateFailed
 	}
 
-	if err := w.reportComplete(ctx, task.ID, TaskResult{
+	if err := w.reportComplete(ctx, task, TaskResult{
 		State:    state,
 		ExitCode: &result.ExitCode,
 		Stdout:   result.Stdout,
@@ -2428,7 +2526,7 @@ func (w *Worker) reportFailure(ctx context.Context, task *model.Task, execErr er
 		execErr = newRedactedError(execErr, mask)
 	}
 	exitCode := -1
-	reportErr := w.reportComplete(ctx, task.ID, TaskResult{
+	reportErr := w.reportComplete(ctx, task, TaskResult{
 		State:     model.TaskStateFailed,
 		ExitCode:  &exitCode,
 		Stderr:    execErr.Error(),

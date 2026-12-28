@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/me/gowe/pkg/model"
 	"github.com/me/gowe/pkg/staging"
@@ -305,6 +306,7 @@ func TestExecuteTaskCleanupWiring(t *testing.T) {
 		}))
 		defer srv.Close()
 		w, workDir := newTestWorker(t, srv.URL)
+		w.reportWindow = 50 * time.Millisecond
 
 		if err := w.executeTask(context.Background(), legacyTask("task_rej", "true")); err == nil {
 			t.Fatal("expected error from rejected report")

@@ -1326,9 +1326,10 @@ curl -X PUT http://localhost:8080/api/v1/workers/wrk_abc123/tasks/task_456/compl
 Returns `409 Conflict` (`error.code: CONFLICT`) instead of applying the report when:
 - **already-terminal** — the task has already reached a terminal state, e.g. a concurrent cancel fan-out already SKIPPED it, or the task was reaped as stuck and FAILED, or another report already landed.
 - **not-owner** — the task's `external_id` no longer matches this worker's id, e.g. the task was reaped/requeued and re-checked-out by a different worker while this worker was still running it.
+- **another attempt** — the report carries `retry_count` (the task's value when this worker checked it out) and the task's is different now: the task was retried under the same id after an earlier report was stored and its answer lost. Reports of older workers have no `retry_count` and are not compared.
 - the terminalizing compare-and-set write loses a race against a concurrent terminal write between the read and the write.
 
-A worker that gets a 409 from `/complete` drops its result and keeps the task's working directory on disk (it does not retry and does not clean up) — see the worker protocol note above. Its retryable-vs-declined classification is in `reportComplete` (`internal/worker/worker.go`): network errors, 5xx, 429, and 408 are retried up to 3 attempts; a 409 is never retried.
+A worker that gets a 409 from `/complete` drops its result and keeps the task's working directory on disk (it does not retry and does not clean up) — see the worker protocol note above. Its retryable-vs-declined classification is in `reportComplete` (`internal/worker/worker.go`): network errors, 5xx, 429, and 408 are retried until the worker's `--report-retry-window` (default 10 min) ends; a 409 is never retried.
 
 #### `DELETE /api/v1/workers/{id}`
 
@@ -1357,7 +1358,9 @@ and admins, so give access to them accordingly.
 
 A worker that sends no heartbeat for 30 s is marked offline by the reaper (its RUNNING tasks are requeued) and its
 row **stays listed**, so operators see which worker stopped. "Offline" does not mean stopped: a worker that only
-missed heartbeats becomes online again with its next one. Removing the row is an explicit action:
+missed heartbeats becomes online again with its next one. In its first 30 s after a start, and for 30 s after a pass
+that failed (database away), the reaper marks no worker offline, so that workers can send a heartbeat and report the
+tasks that ended meanwhile. Removing the row is an explicit action:
 
 - managers of the group and server admins: `DELETE /api/v1/worker-groups/{group}/workers/{id}`
   (`gowe worker-groups remove-worker <group> <worker-id>`), or the *Remove* buttons of the group's page

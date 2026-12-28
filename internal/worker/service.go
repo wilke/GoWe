@@ -1076,7 +1076,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 				msg += "; SIGKILL was needed after the grace period"
 			}
 			code := h.ExitCode()
-			return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+			return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 
 		case <-startC:
 			if tracker.everReady() {
@@ -1091,7 +1091,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 			}
 			msg += serviceLogSection(h, mask)
 			code := h.ExitCode()
-			return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+			return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 
 		case <-ticker.C:
 			if !checking {
@@ -1142,7 +1142,7 @@ func (w *Worker) superviseService(ctx context.Context, task *model.Task, spec mo
 				w.stopService(task.ID, h, "another process holds its port", spec.StopGraceSeconds)
 				msg := fmt.Sprintf("another process holds port %d", port) + serviceLogSection(h, mask)
 				code := h.ExitCode()
-				return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+				return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 			}
 		}
 	}
@@ -1175,7 +1175,7 @@ func (w *Worker) reportServiceStopped(ctx context.Context, task *model.Task, h t
 		msg += "; SIGKILL was needed after the grace period"
 	}
 	code := h.ExitCode()
-	return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateSkipped, ExitCode: &code, Stderr: msg})
+	return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateSkipped, ExitCode: &code, Stderr: msg})
 }
 
 // reportServiceExited reports a service whose process exited on its own:
@@ -1187,13 +1187,13 @@ func (w *Worker) reportServiceExited(ctx context.Context, task *model.Task, h to
 	w.logger.Warn("service exited", "task_id", task.ID, "pid", h.PID(), "exit_code", code)
 	if _, adopted := h.(*adoptedHandle); adopted {
 		msg := adoptedExitNote + serviceLogSection(h, mask)
-		return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+		return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 	}
 	tail := readServiceLogTail(h.StderrLog(), mask)
 	if tail == "" {
 		tail = fmt.Sprintf("service exited with code %d and wrote nothing to stderr", code)
 	}
-	return w.reportComplete(ctx, task.ID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: tail})
+	return w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: tail})
 }
 
 // serviceLogSection is what a FAILED report says about the service's stderr
@@ -1222,7 +1222,7 @@ func (w *Worker) endServiceBeforeLaunch(ctx context.Context, task *model.Task, e
 	case ctx.Err() != nil:
 		w.logger.Info("worker shutting down before the service started, reporting FAILED", "task_id", task.ID)
 		exitCode := -1
-		return w.reportComplete(ctx, task.ID, TaskResult{
+		return w.reportComplete(ctx, task, TaskResult{
 			State:    model.TaskStateFailed,
 			ExitCode: &exitCode,
 			Stderr:   "worker shut down before the service started",

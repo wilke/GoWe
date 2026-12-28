@@ -303,3 +303,50 @@ func TestListSubmissionsAwaitingOutputStaging(t *testing.T) {
 		t.Errorf("got %s, want %s", got[0].ID, eligible.ID)
 	}
 }
+
+// TerminalizeTaskAttempt writes only while the task is not terminal and its
+// stored retry_count is the snapshot's.
+func TestTerminalizeTaskAttempt(t *testing.T) {
+	tests := []struct {
+		name         string
+		stored       model.TaskState
+		storedCount  int
+		reportsCount int
+		want         bool
+	}{
+		{"same attempt", model.TaskStateRunning, 1, 1, true},
+		{"later attempt", model.TaskStateRunning, 1, 0, false},
+		{"terminal", model.TaskStateSkipped, 1, 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := testStore(t)
+			ctx := context.Background()
+			wf := sampleWorkflow()
+			if err := st.CreateWorkflow(ctx, wf); err != nil {
+				t.Fatal(err)
+			}
+			sub := sampleSubmission(wf.ID)
+			if err := st.CreateSubmission(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			task := sampleTask(sub.ID)
+			task.State, task.RetryCount = tt.stored, tt.storedCount
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			task.State, task.RetryCount = model.TaskStateFailed, tt.reportsCount
+			applied, err := st.TerminalizeTaskAttempt(ctx, task)
+			if err != nil || applied != tt.want {
+				t.Fatalf("applied = %v, %v, want %v", applied, err, tt.want)
+			}
+			got, err := st.GetTask(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wantState := map[bool]model.TaskState{true: model.TaskStateFailed, false: tt.stored}[tt.want]; got.State != wantState || got.RetryCount != tt.storedCount {
+				t.Errorf("stored = %s retry_count %d, want %s, %d", got.State, got.RetryCount, wantState, tt.storedCount)
+			}
+		})
+	}
+}

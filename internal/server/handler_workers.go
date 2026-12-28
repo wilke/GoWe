@@ -1376,6 +1376,9 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 		// validate.ErrInputValidation. Absent (an older worker, or a normal
 		// failure) leaves retry behavior unchanged.
 		Permanent bool `json:"permanent"`
+		// RetryCount is the task's retry_count when the worker checked it
+		// out. Absent from an older worker: not compared.
+		RetryCount *int `json:"retry_count"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, reqID, http.StatusBadRequest, &model.APIError{
@@ -1422,6 +1425,17 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 		respondError(w, reqID, http.StatusConflict, &model.APIError{
 			Code:    model.ErrConflict,
 			Message: "task " + tid + " is not assigned to worker " + workerID,
+		})
+		return
+	}
+
+	// A report the worker repeats because the answer was lost may arrive after
+	// the scheduler retried the task under the same id and the same worker
+	// checked it out again: it is the result of the earlier attempt.
+	if req.RetryCount != nil && *req.RetryCount != task.RetryCount {
+		respondError(w, reqID, http.StatusConflict, &model.APIError{
+			Code:    model.ErrConflict,
+			Message: fmt.Sprintf("result is of another attempt of task %s (retry_count %d, now %d)", tid, *req.RetryCount, task.RetryCount),
 		})
 		return
 	}
@@ -1514,7 +1528,12 @@ func (s *Server) handleWorkerTaskComplete(w http.ResponseWriter, r *http.Request
 	// double report is applied exactly once. A requeue + re-checkout landing in
 	// that same statements-wide window would still be accepted (the ownership
 	// check above covers the practical, tick-wide races — F-K).
-	applied, err := s.store.TerminalizeTask(r.Context(), task)
+	// With a retry_count the write also requires the attempt to be unchanged.
+	terminalize := s.store.TerminalizeTask
+	if req.RetryCount != nil {
+		terminalize = s.store.TerminalizeTaskAttempt
+	}
+	applied, err := terminalize(r.Context(), task)
 	if err != nil {
 		s.respondInternal(w, r, reqID,
 			model.NewInternalError(err.Error()))
