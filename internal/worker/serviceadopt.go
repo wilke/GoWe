@@ -416,14 +416,14 @@ func (w *Worker) adoptServices(ctx context.Context, ts *taskSlots, assigned []mo
 			w.logger.Warn("a service kept across the worker restart ended with an earlier boot of this host; reporting it FAILED", "task_id", task.ID, "pid", st.PID)
 			ends = append(ends, startupEnd{
 				stop:   func() { removeState(task.ID) },
-				report: w.failTakenUpService(ctx, task.ID, "process gone while the worker was down"),
+				report: w.failTakenUpService(ctx, task, "process gone while the worker was down"),
 			})
 			continue
 		}
 		if !ok || w.stateWriterOf(st) == stateWriterElsewhere {
 			w.logger.Warn("the server holds a running service of this worker that has no state file in this work directory: a process may still run that this worker cannot find; reporting it FAILED",
 				"task_id", task.ID)
-			ends = append(ends, startupEnd{report: w.failTakenUpService(ctx, task.ID, "no state file: this worker cannot manage it")})
+			ends = append(ends, startupEnd{report: w.failTakenUpService(ctx, task, "no state file: this worker cannot manage it")})
 			continue
 		}
 		if !serviceProcessRuns(st) {
@@ -436,7 +436,7 @@ func (w *Worker) adoptServices(ctx context.Context, ts *taskSlots, assigned []mo
 					logGroupLeftovers(w.logger.With("task_id", task.ID), st.PGID, killed, left)
 					removeState(task.ID)
 				},
-				report: w.failTakenUpService(ctx, task.ID, "process gone while the worker was down"),
+				report: w.failTakenUpService(ctx, task, "process gone while the worker was down"),
 			})
 			continue
 		}
@@ -445,7 +445,7 @@ func (w *Worker) adoptServices(ctx context.Context, ts *taskSlots, assigned []mo
 			name := task.ID + serviceStateSuffix
 			ends = append(ends, startupEnd{
 				stop:   func() { w.sweepServiceState(name) },
-				report: w.failTakenUpService(ctx, task.ID, "not taken up after the worker restart: "+err.Error()+"; the service was stopped"),
+				report: w.failTakenUpService(ctx, task, "not taken up after the worker restart: "+err.Error()+"; the service was stopped"),
 			})
 			continue
 		}
@@ -492,14 +492,14 @@ func (w *Worker) adoptServices(ctx context.Context, ts *taskSlots, assigned []mo
 	return nil
 }
 
-// failTakenUpService returns a func that reports the service of taskID
+// failTakenUpService returns a func that reports the service of task
 // FAILED with msg (exit code -1) after a worker restart.
-func (w *Worker) failTakenUpService(ctx context.Context, taskID, msg string) func() {
+func (w *Worker) failTakenUpService(ctx context.Context, task *model.Task, msg string) func() {
 	return func() {
 		code := -1
-		err := w.reportComplete(ctx, taskID, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
+		err := w.reportComplete(ctx, task, TaskResult{State: model.TaskStateFailed, ExitCode: &code, Stderr: msg})
 		if err != nil && !errors.Is(err, errReportDeclined) {
-			w.logger.Error("service FAILED report not sent", "task_id", taskID, "error", err)
+			w.logger.Error("service FAILED report not sent", "task_id", task.ID, "error", err)
 		}
 	}
 }

@@ -1757,3 +1757,32 @@ func TestKeepServices_AdoptSharedGPU(t *testing.T) {
 		})
 	}
 }
+
+// A service taken up after a restart that ends while the server cannot store
+// its report stays in the heartbeats until the report is accepted.
+func TestKeepServices_AdoptedListedWhileReportRetried(t *testing.T) {
+	shrinkServiceTimers(t)
+	shrinkBackoff(t)
+	setHook(t, &adoptedPollInterval, 20*time.Millisecond)
+	fs := newFakeServer(t, regRespResumed)
+	fs.completeDown.Store(true)
+	w := keepTestWorker(t, fs, 1, &syncBuffer{})
+	lo, _ := freePortRange(t, 1)
+	cmd, _ := startGroupLeader(t)
+	keptState(t, w, "svc_a", cmd.Process.Pid, lo)
+	fs.assigned = []model.AssignedService{assignedService("svc_a")}
+	run := startWorker(t, w)
+
+	waitLong(t, "adopted", func() bool { return w.active.has("svc_a") })
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitLong(t, "more than 3 failed reports", func() bool { return fs.failedReports.Load() > 3 })
+	heartbeatLists(t, fs, "svc_a")
+	fs.completeDown.Store(false)
+	waitLong(t, "report", func() bool { _, ok := fs.result("svc_a"); return ok })
+	if res, _ := fs.result("svc_a"); res.State != model.TaskStateFailed {
+		t.Errorf("result = %s, want FAILED", res.State)
+	}
+	_ = run.stop()
+}

@@ -124,6 +124,10 @@ type Store interface {
 	// TerminalizeTask is UpdateTask guarded by a compare-and-set: the write is
 	// skipped (applied=false, no error) when the task is already terminal.
 	TerminalizeTask(ctx context.Context, task *model.Task) (bool, error)
+	// TerminalizeTaskAttempt is TerminalizeTask that also requires the stored
+	// retry_count to be the task's: applied=false when the task was retried
+	// since the caller read it.
+	TerminalizeTaskAttempt(ctx context.Context, task *model.Task) (bool, error)
 	// TerminalizeTaskFrom is UpdateTask guarded by a compare-and-set against a
 	// single exact state: the write is skipped (applied=false, no error)
 	// unless the task is still in `from`. Use this instead of TerminalizeTask

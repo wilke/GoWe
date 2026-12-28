@@ -400,6 +400,11 @@ type TaskResult struct {
 	// when set. Omitted (false) preserves normal retry behavior, including
 	// for an older worker that never sets this field.
 	Permanent bool `json:"permanent,omitempty"`
+
+	// RetryCount is the task's retry_count as checked out: which attempt the
+	// result is of. The server declines (409) the result of another attempt;
+	// an older server ignores the field.
+	RetryCount *int `json:"retry_count,omitempty"`
 }
 
 // ReportComplete sends the final task result.

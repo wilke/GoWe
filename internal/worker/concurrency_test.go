@@ -65,6 +65,11 @@ type fakeServer struct {
 	onHeartbeat    func(body []byte)
 	beforeComplete func(taskID string)
 
+	// completeDown answers every completion 503 (nothing recorded) while
+	// set; failedReports counts those answers.
+	completeDown  atomic.Bool
+	failedReports atomic.Int32
+
 	// --keep-services: assigned is the answer of GET /workers/{id}/services
 	// (event "services"; a servicesStatus other than 0 is answered instead,
 	// with an error body); onServices, when set, runs first (it may block).
@@ -163,6 +168,9 @@ func (fs *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		fs.mu.Unlock()
 		data, _ := json.Marshal(task)
 		fmt.Fprintf(w, `{"status":"ok","data":%s}`, data)
+	case r.Method == http.MethodPut && strings.HasSuffix(path, "/complete") && fs.completeDown.Load():
+		fs.failedReports.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case r.Method == http.MethodPut && strings.HasSuffix(path, "/complete"):
 		var res TaskResult
 		_ = json.Unmarshal(body, &res)

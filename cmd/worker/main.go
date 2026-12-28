@@ -48,6 +48,7 @@ func main() {
 	expressionTimeout := flag.Duration("expression-timeout", cwlexpr.DefaultTimeLimit, "Wall-clock time limit for one CWL JavaScript expression evaluation (expressionLib included); an evaluation over it fails (0 = no limit)")
 	flag.BoolVar(&cfg.KeepTaskDirs, "keep-task-dirs", false, "Retain task working directories after successful completion (failed tasks are always kept)")
 	flag.DurationVar(&cfg.KeptTaskDirTTL, "kept-task-dir-ttl", 0, "Remove kept task directories (failed, cancelled, debug, --keep-task-dirs, earlier attempts) whose <dir>.kept marker is older than this, checked at start-up and hourly (0 = never; otherwise at least 1h, e.g. 720h)")
+	flag.DurationVar(&cfg.ReportRetryWindow, "report-retry-window", worker.DefaultReportRetryWindow, "How long to keep trying to report a task's result while the server is away; the task keeps its slot meanwhile (at least 30s)")
 
 	// Staging mode flags.
 	var stageMode string
@@ -248,6 +249,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := worker.ValidateKeptTaskDirTTL(cfg.KeptTaskDirTTL); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if err := worker.ValidateReportRetryWindow(cfg.ReportRetryWindow); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}

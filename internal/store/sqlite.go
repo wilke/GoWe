@@ -2289,6 +2289,22 @@ func (s *SQLStore) TerminalizeTask(ctx context.Context, task *model.Task) (bool,
 	return n > 0, nil
 }
 
+// TerminalizeTaskAttempt is TerminalizeTask with one more condition: the
+// stored retry_count is still task.RetryCount, so the result of one attempt
+// is never written over a later attempt of the same task id.
+func (s *SQLStore) TerminalizeTaskAttempt(ctx context.Context, task *model.Task) (bool, error) {
+	s.logger.Debug("sql", "op", "terminalize_attempt", "table", "tasks", "id", task.ID, "retry_count", task.RetryCount)
+
+	n, err := s.execTaskUpdate(ctx, s.db, task, ` WHERE id=? AND state NOT IN (?, ?, ?) AND retry_count=?`,
+		task.ID,
+		string(model.TaskStateSuccess), string(model.TaskStateFailed), string(model.TaskStateSkipped),
+		task.RetryCount)
+	if err != nil {
+		return false, fmt.Errorf("terminalize task %s: %w", task.ID, err)
+	}
+	return n > 0, nil
+}
+
 // TerminalizeTaskFrom writes the same field set as UpdateTask, but only while
 // the task is still in the exact `from` state — a tighter compare-and-set
 // than TerminalizeTask's "not already terminal" guard. Use it when the

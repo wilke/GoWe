@@ -379,36 +379,52 @@ var workerRemovalSilence = model.WorkerRemovalSilence(defaultWorkerTimeout)
 // StartWorkerReaper runs a background loop that marks workers as offline
 // when their heartbeat times out, and requeues their running tasks.
 func (s *Server) StartWorkerReaper(ctx context.Context) {
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+	go s.reapWorkers(ctx, 10*time.Second, defaultWorkerTimeout)
+}
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				// One transaction: on failure nothing is marked offline,
-				// so the next tick retries.
-				reaped, stranded, err := s.store.ReapStaleWorkers(ctx, defaultWorkerTimeout)
-				if err != nil {
-					s.logger.Error("worker reaper: reap stale workers", "error", err)
-					continue
-				}
-				for _, rw := range reaped {
-					w := rw.Worker
-					s.logger.Warn("worker marked offline (heartbeat timeout)",
-						"id", w.ID, "name", w.Name, "last_seen", w.LastSeen)
-					if rw.Requeued > 0 {
-						s.logger.Info("requeued tasks from offline worker", "worker_id", w.ID, "count", rw.Requeued)
-					}
-				}
-				if stranded > 0 {
-					s.logger.Warn("requeued tasks stranded on offline workers", "count", stranded)
+// reapWorkers is the reaper loop: a pass every interval over the workers
+// silent for timeout. It reaps nothing during the first timeout after its
+// start, nor for one timeout after a failed pass (the database was away, so
+// heartbeats could not be stored either): the workers' silence is then the
+// server's own, and they must get the time to heartbeat and to report the
+// tasks that ended meanwhile before those are requeued.
+func (s *Server) reapWorkers(ctx context.Context, interval, timeout time.Duration) {
+	graceStart := time.Now()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if time.Since(graceStart) < timeout {
+				continue
+			}
+			// One transaction: on failure nothing is marked offline,
+			// so a later tick retries.
+			reaped, stranded, err := s.store.ReapStaleWorkers(ctx, timeout)
+			if err != nil {
+				s.logger.Error("worker reaper: reap stale workers", "error", err)
+				graceStart = time.Now()
+				// Ticks count from here: else the last tick of the grace
+				// comes just too early and it lasts one interval longer.
+				ticker.Reset(interval)
+				continue
+			}
+			for _, rw := range reaped {
+				w := rw.Worker
+				s.logger.Warn("worker marked offline (heartbeat timeout)",
+					"id", w.ID, "name", w.Name, "last_seen", w.LastSeen)
+				if rw.Requeued > 0 {
+					s.logger.Info("requeued tasks from offline worker", "worker_id", w.ID, "count", rw.Requeued)
 				}
 			}
+			if stranded > 0 {
+				s.logger.Warn("requeued tasks stranded on offline workers", "count", stranded)
+			}
 		}
-	}()
+	}
 }
 
 // ServeHTTP implements http.Handler.
