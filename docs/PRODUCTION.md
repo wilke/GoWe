@@ -169,7 +169,7 @@ points are.
 
 Sends SIGTERM to the workers first, waits 2 seconds, then stops the server. Force-kills with SIGKILL what is still running 10 seconds later (`TIMEOUT`).
 
-**Stopping a worker does not let it finish its current task.** The worker cancels its running tasks, their tools are terminated, and the server requeues the tasks: they start again from the beginning. There is no drain mode, so stop workers when none of their tasks is running (see [Shutdown](tools/worker.md)).
+**Stopping a worker does not let it finish its current task.** The worker cancels its running tasks, their tools are terminated, and the server requeues the tasks: they start again from the beginning. Drain the workers first, see [Upgrading workers without losing work](#upgrading-workers-without-losing-work).
 
 ## Health Check
 
@@ -535,8 +535,8 @@ tr '\0' ' ' < /proc/$SERVER_PID/cmdline > /tmp/server_cmdline   # keep the exact
 kill -TERM $SERVER_PID && sleep 3
 nohup $(cat /tmp/server_cmdline) > /scout/wf/gowe/logs/server-v$VER.log 2>&1 &
 until curl -sf http://localhost:8091/api/v1/health > /dev/null; do sleep 1; done
-# then, when a gowe-worker has no running task, SIGTERM it (a running task is killed and
-# starts again from the beginning on another worker) and relaunch it with its
+# then drain each worker group (see "Upgrading workers without losing work" below), SIGTERM its
+# workers (a running task is killed and starts again from the beginning) and relaunch each with its
 # previous cmdline — capture it from /proc the same way; per-worker flags are in docs/STATUS.md
 
 # 4. Verify: every worker registers with the new version
@@ -547,6 +547,35 @@ curl -s http://localhost:8091/api/v1/workers | python3 -c \
 Restart the server before the workers: the server owns the schema migrations and the API
 surface. A restarted worker re-registers on start; any task it was running is requeued by
 the server (it no longer appears in the worker's heartbeat) and re-dispatched from scratch.
+
+### Upgrading workers without losing work
+
+Pause the group, wait until none of its batch tasks runs, replace the workers, resume. Server admins only.
+
+```bash
+G=default
+gowe admin queue pause --group $G --wait      # returns when no batch task of the group runs
+# stop the group's workers (SIGTERM), start them again with the new binary
+curl -s -H "Authorization: $TOKEN" http://localhost:8091/api/v1/fleet   # are they online?
+gowe admin queue resume --group $G
+gowe admin queue status                       # nothing left paused
+```
+
+- Pause the group, not each worker: only a server or group pause keeps waiting steps and tasks from being failed
+  while no worker is online.
+- Start the workers first, then resume. The resume is refused while no worker of the group, or no batch worker on the
+  whole server, is online: waiting steps with a container image would otherwise run on the default executor or fail at
+  once. Use `--force` only when that is what you want.
+- The wait is as long as the longest running task. With `--timeout` the command gives up after that time; the pause
+  stays.
+- Service workers (`--service-mode --keep-services`) need no drain: their services run on during the restart and are
+  taken up again, also while the queue is paused.
+- For the whole server leave out `--group`. To keep new work out as well, run `gowe admin queue pause --submissions`,
+  and `gowe admin queue resume --submissions` afterwards.
+- A server restart does not need a drain: tools keep running and the pauses are kept. A task that ends while the
+  server is down can still lose its result and run again, because the worker gives up reporting after about 1.5 s. With
+  the queue drained first, no batch task can.
+- Tasks of the BV-BRC and server-side executors are not paused. `gowe admin queue status` shows how many run.
 
 ### Server flags added in 0.15.0
 

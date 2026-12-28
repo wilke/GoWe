@@ -46,6 +46,22 @@ func (ui *UI) HandleAdminFleet(w http.ResponseWriter, r *http.Request) {
 	}
 	hosts := model.AggregateHosts(workers, running, charged, time.Now())
 
+	// Queue pause (#458): the switches and the running tasks, shown when the
+	// server gives the UI its operations.
+	var queueRows []queueRow
+	queueWorkers := map[string]model.QueuePausedWorker{}
+	if ui.groups != nil {
+		st, err := ui.groups.QueueStatus(r.Context(), actorFromContext(r.Context()))
+		if err != nil {
+			ui.renderGroupError(w, r, err)
+			return
+		}
+		queueRows = queueRowsOf(st, workers)
+		for _, wk := range st.Workers {
+			queueWorkers[wk.ID] = wk
+		}
+	}
+
 	var online, offline, draining, gpu int
 	for _, wk := range workers {
 		switch wk.State {
@@ -72,6 +88,8 @@ func (ui *UI) HandleAdminFleet(w http.ResponseWriter, r *http.Request) {
 		"GPUCount":       gpu,
 		"TaskSubmission": taskSubmission,
 		"Hosts":          hosts,
+		"Queue":          queueRows,
+		"QueueWorkers":   queueWorkers,
 	}
 	ui.render(w, "admin/fleet", data)
 }

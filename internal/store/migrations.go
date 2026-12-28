@@ -192,7 +192,8 @@ var schema = []string{
 	)`,
 
 	// Server-wide settings changed at runtime by admins, one row per key
-	// (today only worker_groups.default_deny = 'true' / 'false').
+	// (worker_groups.default_deny, worker_auth.required and the queue pause
+	// switches of internal/queuepause, each 'true' / 'false').
 	`CREATE TABLE IF NOT EXISTS server_settings (
 		key        TEXT PRIMARY KEY,
 		value      TEXT NOT NULL,
@@ -744,6 +745,25 @@ var alterStatements = []struct {
 		table:    "workers",
 		column:   "exclusive_labels",
 		alterSQL: "ALTER TABLE workers ADD COLUMN exclusive_labels TEXT",
+	},
+	// paused = 1 while a server admin has paused the worker (#458):
+	// CheckoutTask hands it nothing. paused_by / paused_at: who and when.
+	// Written by SetWorkerPaused only (0 at insert, kept by every other
+	// write). Not a worker state: heartbeats and the reaper rewrite that.
+	{
+		table:    "workers",
+		column:   "paused",
+		alterSQL: "ALTER TABLE workers ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+	},
+	{
+		table:    "workers",
+		column:   "paused_by",
+		alterSQL: "ALTER TABLE workers ADD COLUMN paused_by TEXT NOT NULL DEFAULT ''",
+	},
+	{
+		table:    "workers",
+		column:   "paused_at",
+		alterSQL: "ALTER TABLE workers ADD COLUMN paused_at TEXT",
 	},
 	// Queue order (#419). submissions.priority: the admin-set queue priority
 	// of a top-level submission (-100..100), copied to every submission of

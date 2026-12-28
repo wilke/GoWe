@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/internal/scheduler"
 	"github.com/me/gowe/pkg/model"
 )
@@ -31,6 +32,8 @@ type healthResponse struct {
 	// TokenBlessing is the provider-token policy mode: "enforce" or the loud
 	// "dev" (unblessed tools that request the token are granted it).
 	TokenBlessing string `json:"token_blessing,omitempty"`
+	// Queue is what is paused: the server, worker groups, new submissions.
+	Queue *queuepause.State `json:"queue,omitempty"`
 }
 
 func (s *Server) executorStatus() map[string]string {
@@ -106,7 +109,7 @@ func (s *Server) schedulerStatus() string {
 
 // handleHealth answers status and version to every caller (probes, start
 // scripts). The rest (Go version, uptime, scheduler, executors, worker
-// summary with group names, token-blessing mode) goes only to an
+// summary with group names, token-blessing mode, queue pause) goes only to an
 // authenticated caller: a request carrying credentials is authenticated as
 // on every other API route (bad credentials: 401), and the anonymous user
 // of --allow-anonymous counts as unauthenticated.
@@ -134,6 +137,11 @@ func (s *Server) writeHealth(w http.ResponseWriter, r *http.Request) {
 		resp.Executors = s.executorStatus()
 		resp.Workers = s.workerSummary(r.Context())
 		resp.TokenBlessing = s.tokenBlessingMode()
+		if st, err := queuepause.Load(r.Context(), s.store); err != nil {
+			s.logger.Warn("health: queue pause not read", "error", err)
+		} else {
+			resp.Queue = &st
+		}
 	}
 	respondOK(w, reqID, resp)
 }

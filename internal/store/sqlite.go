@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/internal/tokencrypt"
 	"github.com/me/gowe/pkg/model"
 
@@ -176,6 +177,9 @@ func NewSQLiteStore(dbPath string, logger *slog.Logger) (*SQLStore, error) {
 
 	// Configure connection pool for SQLite.
 	// SQLite handles one writer at a time, so limit connections to avoid "database is locked" errors.
+	// "gowe admin queue pause --wait" depends on it too: with one connection a
+	// checkout either committed before the pause was written (its task counts
+	// as running) or sees the pause.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(time.Hour)
@@ -3086,7 +3090,7 @@ func (s *SQLStore) CreateWorker(ctx context.Context, w *model.Worker) error {
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO workers (`+workerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', NULL)`,
 		w.ID, w.Name, w.Hostname, group, string(w.State), string(w.Runtime),
 		string(labelsJSON), formatTime(w.LastSeen),
 		w.CurrentTask, formatTime(w.RegisteredAt),
@@ -3125,8 +3129,9 @@ func nullableStringsJSON(v []string) (*string, error) {
 }
 
 // workerColumns is the single column list for workers reads/inserts; its order
-// must match scanWorker and the CreateWorker argument list.
-const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels"
+// must match scanWorker and the CreateWorker argument list. (CreateWorker
+// inserts a new row as not paused; only SetWorkerPaused changes that.)
+const workerColumns = "id, name, hostname, worker_group, state, runtime, labels, last_seen, current_task, registered_at, gpu_enabled, gpu_device, datasets, version, key_id, max_cpus, max_mem_mb, host_id, host_cpus, host_mem_mb, slots, cgroup_cpu, cgroup_memory, gpus, host_usage, host_usage_at, default_task_cores, default_task_ram_mb, peer_addr, service_mode, incarnation, gpu_share, host_tools, artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels, paused, paused_by, paused_at"
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -3147,17 +3152,18 @@ func (e *corruptWorkerRowError) Unwrap() error { return e.err }
 func scanWorker(sc rowScanner) (*model.Worker, error) {
 	var w model.Worker
 	var state, runtime, labelsJSON, datasetsJSON, lastSeen, registeredAt string
-	var gpuEnabled, serviceMode, gpuShare int
+	var gpuEnabled, serviceMode, gpuShare, paused int
 	var maxCPUs, maxMem sql.NullInt64
 	var hostCPUs, hostMem, slots, cgroupCPU, cgroupMem, hostTools, artifactFetch sql.NullInt64
 	var defaultCores, defaultMem sql.NullInt64
-	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON, formatsJSON, routeJSON, exclusiveJSON *string
+	var gpusJSON, usageJSON, usageAt, incarnation, shockHostsJSON, formatsJSON, routeJSON, exclusiveJSON, pausedAt *string
 	if err := sc.Scan(&w.ID, &w.Name, &w.Hostname, &w.Group, &state, &runtime,
 		&labelsJSON, &lastSeen, &w.CurrentTask, &registeredAt, &gpuEnabled, &w.GPUDevice,
 		&datasetsJSON, &w.Version, &w.KeyID, &maxCPUs, &maxMem,
 		&w.HostID, &hostCPUs, &hostMem, &slots, &cgroupCPU, &cgroupMem, &gpusJSON,
 		&usageJSON, &usageAt, &defaultCores, &defaultMem, &w.PeerAddr, &serviceMode, &incarnation, &gpuShare, &hostTools,
-		&artifactFetch, &shockHostsJSON, &formatsJSON, &routeJSON, &exclusiveJSON); err != nil {
+		&artifactFetch, &shockHostsJSON, &formatsJSON, &routeJSON, &exclusiveJSON,
+		&paused, &w.PausedBy, &pausedAt); err != nil {
 		return nil, err
 	}
 	if incarnation != nil {
@@ -3168,6 +3174,7 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 	w.GPUEnabled = gpuEnabled != 0
 	w.ServiceMode = serviceMode != 0
 	w.GPUShare = gpuShare != 0
+	w.Paused = paused != 0
 	if maxCPUs.Valid {
 		v := int(maxCPUs.Int64)
 		w.MaxCPUs = &v
@@ -3263,6 +3270,9 @@ func scanWorker(sc rowScanner) (*model.Worker, error) {
 		return nil, &corruptWorkerRowError{w.ID, err}
 	}
 	if w.RegisteredAt, err = parseTimeOrZero(registeredAt); err != nil {
+		return nil, &corruptWorkerRowError{w.ID, err}
+	}
+	if w.PausedAt, err = scanTimePtr(pausedAt); err != nil {
 		return nil, &corruptWorkerRowError{w.ID, err}
 	}
 	return &w, nil
@@ -3691,6 +3701,11 @@ func (s *SQLStore) ListWorkerGroups(ctx context.Context) ([]string, error) {
 //     fresh usage report, its reported free memory); charged_gpus stays the
 //     device count. Every other row is unchanged and never gets an
 //     assignment.
+//   - Pause (#458): nothing is handed out while the server or the worker's
+//     group is paused (server settings, internal/queuepause) or the worker
+//     itself is (workers.paused). Read in the first statement of the
+//     transaction, batch and service-mode workers alike; a failed read is
+//     returned, never treated as not paused.
 //   - Hold (only with SetCheckoutHoldAfter > 0): when the first task in queue
 //     order that this worker could take but for the free capacity on its own
 //     worker gate has waited longer than the hold-after duration, and would
@@ -3723,23 +3738,33 @@ func (s *SQLStore) CheckoutTask(ctx context.Context, workerID string, workerGrou
 	var workerHostTools, workerArtifactFetch sql.NullBool
 	var workerShockHostsJSON, workerFormatsJSON sql.NullString
 	var workerRouteJSON, workerExclusiveJSON sql.NullString
+	var workerPaused bool
+	var pauseSettings int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT datasets, gpu_enabled, max_cpus, max_mem_mb, host_id, key_id,
 		        host_cpus, host_mem_mb, default_task_cores, default_task_ram_mb, gpus, service_mode, gpu_share, host_tools,
-		        artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels
-		 FROM workers WHERE id = ?`, workerID).
+		        artifact_fetch, shock_hosts, artifact_formats, route_labels, exclusive_labels, paused,
+		        (SELECT COUNT(*) FROM server_settings WHERE key IN (?, ?) AND value = 'true')
+		 FROM workers WHERE id = ?`, queuepause.ServerKey, queuepause.GroupKey(workerGroup), workerID).
 		Scan(&workerDatasetsJSON, &workerGPUEnabled, &workerMaxCPUs, &workerMaxMem, &workerHostID, &workerKeyID,
 			&workerHostCPUs, &workerHostMem, &workerDefaultCores, &workerDefaultMem, &workerGPUsJSON, &workerServiceMode, &workerGPUShare, &workerHostTools,
-			&workerArtifactFetch, &workerShockHostsJSON, &workerFormatsJSON, &workerRouteJSON, &workerExclusiveJSON); err != nil {
+			&workerArtifactFetch, &workerShockHostsJSON, &workerFormatsJSON, &workerRouteJSON, &workerExclusiveJSON,
+			&workerPaused, &pauseSettings); err != nil {
 		if err == sql.ErrNoRows {
 			// No such worker (it may have been removed after the caller's
 			// read): hand out nothing and change no task.
 			s.logger.Debug("sql", "op", "checkout_task_no_worker", "worker_id", workerID)
 			return nil, nil
 		}
-		s.logger.Warn("sql", "op", "checkout_task_load_worker", "worker_id", workerID, "error", err)
-		workerDatasets = map[string]string{}
-	} else if err := json.Unmarshal([]byte(workerDatasetsJSON), &workerDatasets); err != nil {
+		// Fail closed: without this row it is unknown whether the queue is
+		// paused.
+		return nil, fmt.Errorf("load worker %s: %w", workerID, err)
+	}
+	if workerPaused || pauseSettings > 0 {
+		s.logger.Debug("sql", "op", "checkout_task_paused", "worker_id", workerID, "group", workerGroup)
+		return nil, nil
+	}
+	if err := json.Unmarshal([]byte(workerDatasetsJSON), &workerDatasets); err != nil {
 		s.logger.Warn("sql", "op", "checkout_task_parse_worker_datasets", "worker_id", workerID, "error", err)
 		workerDatasets = map[string]string{}
 	}

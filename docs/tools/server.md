@@ -620,6 +620,49 @@ the order by task priority, then task age. The keys are copied onto each task wh
 Only server admins change a submission's priority (`PUT /api/v1/admin/submissions/{id}/priority`,
 `gowe admin set-priority`, the control on the UI submission page); see [Admin](#admin).
 
+#### Queue pause
+
+A server admin can stop the hand-out of worker tasks, for example to upgrade workers without losing work (#458):
+`gowe admin queue pause`, `PUT /api/v1/admin/queue`, or the *Queue* panel of the admin page `/admin/fleet`. Workers need
+no upgrade for it.
+
+| Scope | Effect | Stored in | Ends |
+|-------|--------|-----------|------|
+| server | no worker gets a task | setting `queue.paused` | on resume |
+| group | no worker of the group gets a task | setting `queue.paused.group:<group>` | on resume |
+| worker | this worker gets no task | `workers.paused` | on resume, or when its record is removed (a batch worker that stops) |
+| submissions | no submission is created or restarted | setting `queue.submissions_stopped` | on resume |
+
+- The pauses are independent: a worker gets tasks only when neither the server, nor its group, nor itself is paused.
+  They survive a server restart.
+- **Running work goes on.** A pause touches no running task or service. Heartbeats, results and cancels work as usual.
+  For services it stops new starts only.
+- **Not paused:** tasks of the local, server-side container and BV-BRC executors, ExpressionTools and other work the
+  scheduler does itself.
+- While the server or a step's group is paused, the scheduler does not fail the step or its queued tasks for missing
+  workers, so all workers may be stopped. The pause of a single worker gives no such protection.
+- A step with a container image runs on the worker executor only while a batch worker is online. When none is, such a
+  step waits during the pause (it stays `READY`, no task is created) instead of running on the default executor. This
+  also holds on a server that has no workers at all.
+- **Start the workers before the resume.** With no batch worker online, a waiting step with a container image runs on
+  the default executor right after the resume, or fails for good when its submitter may not use that executor. Steps
+  and tasks that are for the worker executor anyway get the usual times from zero (`--preflight-deferral`,
+  `--stuck-task-threshold`) before they are failed for missing workers.
+- A resume of the server or of a group is therefore refused (`409`) while no batch worker is online on the whole server
+  (service-mode workers and workers with exclusive labels do not count), and a resume of a group also while no worker
+  of the group is online (any kind counts). Paused workers count as online. `"force": true`, `gowe admin queue resume
+  --force` or the box *resume without workers* resumes anyway, for example on a server without workers. Resuming
+  something that is not paused changes nothing and is never refused.
+- When the settings cannot be read, nothing is handed out and the scheduler acts as if the queue were paused.
+- A queued task or service held by a pause says so in its wait reason.
+- **Submissions stopped:** creating a submission (REST and web UI) and restarting an ended one (retry; resume and
+  recompute in the web UI) answer `503` `UNAVAILABLE`, for admins too. Dry runs, workflow registration, uploads, cancel
+  and delete work. Running submissions go on, with their child submissions, retries and recomputes. A request that is
+  handled at the moment of the change may still get its submission in.
+- The web UI shows a banner to signed-in users while the server, a group or submissions are paused. An authenticated
+  `GET /api/v1/health` has the same in `queue`.
+- An older server ignores all pauses (see [Upgrading](../upgrading.md)).
+
 ## API Reference
 
 All endpoints are prefixed with `/api/v1`. All responses use a standard JSON envelope:
@@ -679,7 +722,8 @@ Worker endpoints use `X-Worker-Key` header (once worker authentication is on: st
 Server health and version. No auth required: without credentials (and as the
 anonymous user of `--allow-anonymous`) the answer holds only `status` and
 `version`. An authenticated caller also gets the Go version, uptime, scheduler
-state, executors, the worker summary (with group names) and `token_blessing`.
+state, executors, the worker summary (with group names), `token_blessing` and
+`queue` (`paused`, `paused_groups`, `submissions_stopped`; see [Queue pause](#queue-pause)).
 A request with credentials is authenticated as on every other API route, so
 invalid credentials answer 401.
 
@@ -1402,7 +1446,7 @@ Response (`data`):
   with enough free memory for the share (naming the declared and the largest free amount), or every GPU held whole.
   When nothing blocks it the text is `waiting for a worker`, which claims nothing (a service just queued shows it
   until a worker polls; the checkout's other gates, such as cores, memory or the container runtime, are not
-  repeated).
+  repeated). While the server, the group or the workers that could take it are paused, the text says that instead.
 - A service task whose submission row is gone (the case force release handles for admins only) is listed to server
   admins only.
 
@@ -1795,6 +1839,41 @@ curl -X PUT http://localhost:8080/api/v1/admin/submissions/sub_3c4d/priority \
 
 ```json
 {"submission_id": "sub_3c4d", "old_priority": 0, "priority": 10}
+```
+
+#### `GET /api/v1/admin/queue`
+
+What is paused and how many tasks run ([Queue pause](#queue-pause)).
+
+```json
+{
+  "server": {"paused": false, "changed_by": "root", "changed_at": "2026-12-28T10:00:00Z"},
+  "submissions": {"paused": false},
+  "groups": [{"group": "gpu", "paused": true, "changed_by": "root", "changed_at": "2026-12-28T11:00:00Z", "running": 2}],
+  "workers": [{"id": "wrk_1a2b", "name": "gpu01", "group": "gpu", "state": "online", "paused": true,
+               "changed_by": "root", "changed_at": "2026-12-28T11:05:00Z", "running": 1}],
+  "running": {"total": 5, "groups": {"default": 3, "gpu": 2}, "other_executors": 1}
+}
+```
+
+`groups` and `workers` list only what is paused by name. `changed_by` and `changed_at` name the last change of a switch,
+a resume included; they are absent when it was never changed. `running` counts `RUNNING` tasks: batch worker tasks in
+`total` and, by the worker's group, in `groups`; tasks of the other executors in `other_executors`. Services and
+sub-workflow proxies are not counted.
+
+#### `PUT /api/v1/admin/queue`
+
+Set one switch: `scope` is `server`, `group`, `worker` or `submissions`; `name` is the group or the worker id (only for
+those two scopes); `paused` is required; `force` (optional) resumes the server or a group without online workers and is
+ignored otherwise. Answers the status after the change; for `server` and `group` with
+`online_batch_workers`, the number of batch workers of the scope that are online and not paused themselves. `400` for an
+invalid body, `404` for an unknown worker, `409` for a resume without online workers and without `force`, `403` for a caller who is not a server admin. The change is logged (`queue
+pause changed`, with `admin`, `scope`, `name` and `paused`).
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/admin/queue \
+  -H "Authorization: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"scope": "group", "name": "gpu", "paused": true}'
 ```
 
 #### `POST /api/v1/admin/worker-keys`

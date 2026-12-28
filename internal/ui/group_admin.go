@@ -83,6 +83,15 @@ type GroupAdmin interface {
 	// its top-level submission). The change is logged with the actor, the
 	// old and the new value.
 	SetSubmissionPriority(ctx context.Context, actor GroupActor, submissionID string, priority int) (*SubmissionPriorityChange, error)
+	// QueueStatus returns what is paused (#458) and how many tasks run,
+	// server admins only.
+	QueueStatus(ctx context.Context, actor GroupActor) (*model.QueueStatus, error)
+	// SetQueuePause pauses or resumes the server, a worker group or a
+	// worker, or stops or resumes new submissions, server admins only, and
+	// returns the status after the change. The change is logged with the
+	// actor. A resume of the server or a group without an online worker is a
+	// conflict unless req.Force is set.
+	SetQueuePause(ctx context.Context, actor GroupActor, req model.QueuePauseRequest) (*model.QueueStatus, error)
 }
 
 // SubmissionPriorityChange is the answer of SetSubmissionPriority.

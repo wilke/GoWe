@@ -66,6 +66,7 @@ func newAdminCmd() *cobra.Command {
 		newAdminServiceTokensCmd(),
 		newAdminForceReleaseServiceCmd(),
 		newAdminSetPriorityCmd(),
+		newAdminQueueCmd(),
 	)
 	return cmd
 }

@@ -94,7 +94,9 @@ Startup errors: `--concurrency` below 1; `--concurrency` above the effective CPU
 
 **Older server.** A server that does not echo `default_task_cores` in the registration response cannot account for several tasks: the worker logs a WARN and runs with concurrency 1 and the whole budget per task. Likewise, if a checked-out task arrives without `charged_cores` (a server rolled back under a running worker), the worker logs a WARN once and runs one task at a time for the rest of the process; tasks already running continue. On a multi-task `--gpu` worker, a task without `charged_gpus` (a server that does not count GPUs) has the same effect; tasks still get only their own devices from then on.
 
-**Shutdown** (SIGINT/SIGTERM). The worker stops polling and cancels the running tasks: their tools get SIGTERM on the process group, then SIGKILL after 10 s. It waits up to 60 s for the task goroutines (logging a WARN with the ids of tasks still running when that expires), then deregisters; the server requeues the worker's RUNNING tasks. A task interrupted while staging in, running or staging out is not reported and is requeued; a task that had already finished and staged all its outputs is still reported. A task cancelled by the server in any of those phases is reported SKIPPED. A second signal ends the worker immediately. There is no drain mode.
+**Shutdown** (SIGINT/SIGTERM). The worker stops polling and cancels the running tasks: their tools get SIGTERM on the process group, then SIGKILL after 10 s. It waits up to 60 s for the task goroutines (logging a WARN with the ids of tasks still running when that expires), then deregisters; the server requeues the worker's RUNNING tasks. A task interrupted while staging in, running or staging out is not reported and is requeued; a task that had already finished and staged all its outputs is still reported. A task cancelled by the server in any of those phases is reported SKIPPED. A second signal ends the worker immediately.
+
+**Draining.** The worker has no drain mode of its own; the server pauses it. A server admin runs `gowe admin queue pause --worker <id> --wait` (or `--group <group>`): the worker gets no new task, its running tasks go on, and the command returns when none is left. Then stop the worker. To stop all workers of a group, pause the group: only then are the group's waiting steps and tasks not failed for missing workers. A batch worker's own pause ends when it stops, because it registers as a new worker; a group pause stays until `gowe admin queue resume --group <group>`. See [Queue pause](server.md#queue-pause).
 
 #### Host Identity
 
@@ -1113,6 +1115,11 @@ the unit even if the worker could not stop it. (With `--keep-services` this is d
 
 **Logs.** The worker logs at INFO when a service is launched (task, port, pid, devices, image, log dir), becomes
 ready, changes state, is being stopped and has stopped; a service that exits or needs SIGKILL is logged at WARN.
+
+**Pause.** A [queue pause](server.md#queue-pause) of the server, the group or the worker stops new services only. Running
+services stay, `gowe admin queue pause --wait` does not wait for them, and a worker restarted with `--keep-services`
+takes its services up again during the pause. The pause of a service worker that takes up its worker record again stays
+until an admin resumes it (`gowe admin queue resume --worker <id>`).
 
 ### Keeping services across a restart
 

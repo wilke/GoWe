@@ -436,7 +436,24 @@ gowe admin remove-worker <worker-id>
 gowe admin service-tokens create|list|revoke ...            # see below
 gowe admin force-release-service <submission-id> <task-id>
 gowe admin set-priority <submission-id> <priority>     # negative: <submission-id> -- -10
+gowe admin queue status
+gowe admin queue pause  [--group G | --worker ID | --submissions] [--wait [--timeout 1h]]
+gowe admin queue resume [--group G | --worker ID | --submissions] [--force]
 ```
+
+**queue** pauses the hand-out of worker tasks, for the whole server (no flag), one worker group or one
+worker, or stops new submissions (`--submissions`), through `GET` / `PUT /api/v1/admin/queue`. See
+[Queue pause](server.md#queue-pause) for what each does. Server admins only; the server logs who changed what.
+
+- `pause --wait` returns when no batch task runs in the scope. It polls every 5 s and needs two reads in a row
+  that show none. Services are not waited for. It ends with an error when `--timeout` is over (default: no
+  limit; the pause stays), when the scope is resumed meanwhile, or when a worker waited for is gone. It asks
+  again when the server cannot be reached. It cannot be combined with `--submissions`.
+- `resume` ends one pause. A group stays paused while the server is, and a worker while its group is. Start
+  the workers first: a resume of the server or a group is refused while no worker is online for it, unless
+  `--force` is given (see [Queue pause](server.md#queue-pause)). It warns when no batch worker of the scope takes
+  tasks, for example because each is paused itself.
+- `status` shows each switch with its last change, the paused groups and workers, and how many tasks run.
 
 **set-priority** sets the queue priority of a top-level submission (-100..100, default 0)
 through `PUT /api/v1/admin/submissions/{id}/priority`. Workers take queued tasks by the

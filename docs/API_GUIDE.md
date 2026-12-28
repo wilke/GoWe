@@ -544,7 +544,8 @@ A submission that carried no `secrets` and no `cwltool:Secrets`-declared input o
 PUT /api/v1/submissions/{id}/retry
 ```
 
-Only submissions in state `FAILED` can be retried. What "retry" resets depends on *why* it
+Only submissions in state `FAILED` can be retried, and not while an administrator has stopped
+submissions (`503`, see [Check System Health](#9-check-system-health)). What "retry" resets depends on *why* it
 failed:
 
 - **Ordinary failure** (a step/task failed, inputs already staged): FAILED steps/tasks are
@@ -857,10 +858,21 @@ only `status` and `version`; an authenticated caller gets the full answer:
       "offline": 0,
       "runtimes": ["apptainer"],
       "groups": ["default"]
+    },
+    "queue": {
+      "paused": false,
+      "paused_groups": [],
+      "submissions_stopped": false
     }
   }
 }
 ```
+
+`queue` says what an administrator has paused. While `paused` is `true`, or a
+submission's worker group is in `paused_groups`, its queued worker tasks wait.
+While `submissions_stopped` is `true`, creating or retrying a submission answers
+`503` with the code `UNAVAILABLE`: try again later. Dry runs still work. Admins
+change it with `PUT /api/v1/admin/queue` (see [server.md](tools/server.md#queue-pause)).
 
 ---
 

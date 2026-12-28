@@ -601,6 +601,9 @@ func (s *Server) routes() {
 				r.Use(requireAdmin(s.logger))
 				r.Get("/tasks/active", s.handleListActiveTasks)
 				r.Put("/tasks/{tid}/priority", s.handleSetTaskPriority)
+				// Queue pause (#458): server, group, worker, submissions.
+				r.Get("/queue", s.handleGetQueue)
+				r.Put("/queue", s.handleSetQueue)
 				r.Route("/submissions/{id}", func(r chi.Router) {
 					r.Put("/priority", s.handleSetSubmissionPriority)
 					r.Post("/verify-outputs", s.handleAdminVerifyOutputs)

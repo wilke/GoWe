@@ -124,6 +124,19 @@ func (fakeGroupAdmin) SetSubmissionPriority(_ context.Context, actor GroupActor,
 	return &SubmissionPriorityChange{SubmissionID: id, Priority: priority}, nil
 }
 
+// QueueStatus and SetQueuePause answer an admin only (the rule is tested in
+// internal/server).
+func (fakeGroupAdmin) QueueStatus(_ context.Context, actor GroupActor) (*model.QueueStatus, error) {
+	if !actor.IsAdmin {
+		return nil, &GroupError{Kind: GroupErrForbidden, Message: "admin access required"}
+	}
+	return &model.QueueStatus{}, nil
+}
+
+func (g fakeGroupAdmin) SetQueuePause(ctx context.Context, actor GroupActor, _ model.QueuePauseRequest) (*model.QueueStatus, error) {
+	return g.QueueStatus(ctx, actor)
+}
+
 func (fakeGroupAdmin) RemoveGroupWorker(_ context.Context, _ GroupActor, _ string, id string) error {
 	return &GroupError{Kind: GroupErrConflict, Message: "worker " + id + " is online: stop it first"}
 }

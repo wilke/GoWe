@@ -26,6 +26,7 @@ import (
 	"github.com/me/gowe/internal/loadcontents"
 	"github.com/me/gowe/internal/metrics"
 	"github.com/me/gowe/internal/parser"
+	"github.com/me/gowe/internal/queuepause"
 	"github.com/me/gowe/internal/serverfs"
 	"github.com/me/gowe/internal/store"
 	"github.com/me/gowe/internal/timing"
@@ -998,6 +999,17 @@ func (ui *UI) HandleSubmissionCreatePost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Submissions stopped by an administrator (same check as the REST API).
+	if apiErr := queuepause.CheckSubmissions(r.Context(), ui.store); apiErr != nil {
+		msg := apiErr.Message
+		if apiErr.Code != model.ErrUnavailable {
+			ui.logger.Error("submission refused: queue pause not read", "error", msg)
+			msg = "internal error; try again later"
+		}
+		http.Redirect(w, r, ui.href("/submissions/new?workflow_id="+url.QueryEscape(workflowID)+"&error="+url.QueryEscape(string(apiErr.Code)+": "+msg)), http.StatusSeeOther)
+		return
+	}
+
 	// Collect inputs from form fields named inputs[key], building proper CWL
 	// values (File/Directory objects, typed arrays, long/int/float/double/
 	// boolean) per the input's declared type BEFORE validation and storage
@@ -1627,6 +1639,10 @@ func (ui *UI) HandleSubmissionResume(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	// Not while submissions are stopped: this restarts the submission.
+	if ui.refuseWhileStopped(w, r) {
+		return
+	}
 
 	// Reset failed tasks to QUEUED and their parent step instances to DISPATCHED.
 	requeuedCount := 0
@@ -1729,6 +1745,11 @@ func (ui *UI) HandleRecomputeFailed(w http.ResponseWriter, r *http.Request) {
 	// tore down (mirrors the cancel handler's terminal-state gate).
 	if sub.State == model.SubmissionStateCancelled {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	// Not while submissions are stopped: this would restart an ended
+	// submission.
+	if sub.State.IsTerminal() && ui.refuseWhileStopped(w, r) {
 		return
 	}
 
@@ -1855,6 +1876,11 @@ func (ui *UI) HandleTaskRecompute(w http.ResponseWriter, r *http.Request) {
 	// actionable (mirrors the cancel handler's terminal-state gate).
 	if sub.State == model.SubmissionStateCancelled {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	// Not while submissions are stopped: this would restart an ended
+	// submission.
+	if sub.State.IsTerminal() && ui.refuseWhileStopped(w, r) {
 		return
 	}
 	if reason := ui.requeueGroupDenied(sub, task); reason != "" {
@@ -2767,6 +2793,10 @@ func (ui *UI) renderStatus(w http.ResponseWriter, status int, template string, d
 		data["BasePath"] = ui.basePath
 	}
 	data["TokenBlessingDev"] = ui.tokenBlessingDev
+	// The queue pause banner, for signed-in users (it names worker groups).
+	if sess, _ := data["Session"].(*model.Session); sess != nil && ui.store != nil {
+		data["QueueBanner"] = ui.queueBanner()
+	}
 	// The "Worker groups" nav link: for server admins and for users who
 	// manage a group in the live policy, when the pages are available (a
 	// GroupAdmin is configured). Only the link; the pages ask the group
