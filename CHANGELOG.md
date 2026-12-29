@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.1](https://github.com/wilke/GoWe/compare/v0.46.0...v0.46.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* workers keep reporting a finished task while the server is away ([#462](https://github.com/wilke/GoWe/issues/462)) ([c57b252](https://github.com/wilke/GoWe/commit/c57b2525bf968ad71c29d78ad99f330cfdbbb2a3))
+
 ## [0.46.0](https://github.com/wilke/GoWe/compare/v0.45.1...v0.46.0) (2026-12-28)
 
 
